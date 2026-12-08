@@ -3,7 +3,7 @@
 
 #include <systemd/sd-journal.h>
 
-// Initialize journal: open, seek to tail, add filters
+// Initialize journal: open, add filters, then seek to tail
 int ps_journal_watch_init(sd_journal **j);
 
 // Allocate the failed-login tracking table

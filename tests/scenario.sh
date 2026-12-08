@@ -8,6 +8,8 @@
 #      "active" only after sd_notify(READY=1) actually fires).
 #   2. Sudo brute-force scenario (the v0.3.0 pam_unix(sudo:auth) parser
 #      path with local-actor-keyed tracking).
+#   3. Restart regression (issue #52): restarting the daemon must not
+#      replay journal entries recorded before it started.
 #
 # Requires: Debian/Ubuntu host with systemd PID 1, sudo, python3, jq,
 #   openssl, sshpass, openssh-server. The script offers to apt-install
@@ -594,23 +596,27 @@ pass "≥1 login_success event received"
 test "$brute" -ge 1
 pass "≥1 brute_force_detected event received"
 
-# Verify ECS shape on the first sshd login_failure.
-jq -e 'select(.event.action == "login_failure" and .service.name == "sshd")
-        | .["@timestamp"]
-          and .event.module == "pamsignal"
-          and (.event.category | contains(["authentication"]))
-          and .event.severity == 5
-          and .source.ip == "127.0.0.1"
-          and .user.name == "testpamuser"
-          and .pamsignal.auth_method == "password"' \
+# Verify ECS shape on every sshd login_failure. Slurp (-s) and reduce to a
+# single boolean: jq 1.6 (Debian 12) exits 4 under -e whenever the LAST
+# input line yields no output, even if earlier lines matched.
+jq -s -e 'map(select(.event.action == "login_failure" and .service.name == "sshd"))
+          | length > 0 and all(.[];
+              .["@timestamp"]
+              and .event.module == "pamsignal"
+              and (.event.category | contains(["authentication"]))
+              and .event.severity == 5
+              and .source.ip == "127.0.0.1"
+              and .user.name == "testpamuser"
+              and .pamsignal.auth_method == "password")' \
     /tmp/pamsignal-webhook-events.log >/dev/null
 pass "ECS shape verified: @timestamp + event.{module,category,severity} + source.ip + user.name + service.name"
 
 # Verify brute_force_detected ECS shape (event.kind=alert per ECS guidance).
-jq -e 'select(.event.action == "brute_force_detected")
-        | .event.kind == "alert"
-          and .event.severity == 8
-          and .pamsignal.attempts >= 3' \
+jq -s -e 'map(select(.event.action == "brute_force_detected"))
+          | length > 0 and all(.[];
+              .event.kind == "alert"
+              and .event.severity == 8
+              and .pamsignal.attempts >= 3)' \
     /tmp/pamsignal-webhook-events.log >/dev/null
 pass "brute_force_detected: event.kind=alert, severity=8, attempts≥3"
 
@@ -642,9 +648,67 @@ else
     exit 1
 fi
 
-# --- Phase 12: cleanup is exercised by the EXIT trap ------------------
+# --- Phase 12: restart does not replay old events ---------------------
+#
+# Regression for issue #52: a restart re-processed old matching journal
+# entries and re-sent their alerts. By this point the journal holds the
+# sshd and sudo events from phases 8-9. A replayed event is logged by the
+# new invocation but carries its ORIGINAL time, so we flag any event or
+# webhook from after the restart whose own timestamp predates it. Events
+# stamped after the restart are real (this script's own `sudo` calls open
+# sudo sessions) and are not replays.
 
-phase "12. Cleanup deferred to EXIT trap"
+phase "12. Restart does not replay old journal events"
+
+# Print lines whose ISO-8601 timestamp (extracted by the sed expression in
+# $1) is earlier than epoch $2. Reads candidate lines on stdin.
+older_than() {
+    local expr="$1" cutoff="$2" line ts epoch
+    while IFS= read -r line; do
+        ts=$(printf '%s\n' "$line" | sed -nE "$expr")
+        [ -n "$ts" ] || continue
+        epoch=$(date -u -d "$ts" +%s 2>/dev/null) || continue
+        [ "$epoch" -lt "$cutoff" ] && printf '%s\n' "$line"
+    done
+    return 0
+}
+
+# Let the old daemon finish logging and delivering what earlier phases
+# produced (including the sudo sessions of phase 11), so nothing it sends
+# late is mistaken for a replay. Event timestamps have one-second
+# resolution, which this also covers.
+sleep 3
+webhook_before=$(wc -l < /tmp/pamsignal-webhook-events.log 2>/dev/null || echo 0)
+restart_ts=$(date +%s)
+sudo systemctl restart pamsignal
+sleep 5
+systemctl is-active pamsignal >/dev/null
+new_pid=$(systemctl show pamsignal -p MainPID --value)
+info "restarted at epoch $restart_ts, new MainPID=$new_pid"
+
+# Only entries written by the NEW process count; the old one may still log
+# events from just before the restart while systemd is stopping it.
+replayed=$(sudo journalctl _PID="$new_pid" -t pamsignal -o json --no-pager \
+    | jq -r 'select(.EVENT_ACTION != null) | .MESSAGE' \
+    | older_than 's/.* at ([0-9T:+-]+)$/\1/p' "$restart_ts")
+replayed_hooks=$(tail -n +"$((webhook_before + 1))" /tmp/pamsignal-webhook-events.log 2>/dev/null \
+    | older_than 's/.*"@timestamp":"([^"]+)".*/\1/p' "$restart_ts")
+
+if [ -n "$replayed" ]; then
+    echo "  ✗ restart replayed events recorded before it:" >&2
+    printf '%s\n' "$replayed" | sed 's/^/      /' >&2
+    exit 1
+fi
+if [ -n "$replayed_hooks" ]; then
+    echo "  ✗ restart re-sent webhooks for events recorded before it:" >&2
+    printf '%s\n' "$replayed_hooks" | sed 's/^/      /' >&2
+    exit 1
+fi
+pass "restart replayed no event recorded before it (journal and webhook)"
+
+# --- Phase 13: cleanup is exercised by the EXIT trap ------------------
+
+phase "13. Cleanup deferred to EXIT trap"
 info "purge + sshd_config restore + user removal will run on script exit"
 
 PHASE_NAME=""

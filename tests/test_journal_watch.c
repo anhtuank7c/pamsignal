@@ -707,6 +707,104 @@ static void test_trusted_exe_rejects_paths_without_slash(void **state) {
     assert_int_equal(ps_is_trusted_exe("sshd-session"), 0);
 }
 
+// --- Startup gate (issue #52: no replay of pre-start entries) ---
+
+static const sd_id128_t BOOT_A = {{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                   0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                                   0x0f, 0x10}};
+static const sd_id128_t BOOT_B = {{0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+                                   0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+                                   0xff, 0x00}};
+
+static int teardown_gate(void **state) {
+    (void)state;
+    start_gate_armed = 0;
+    start_boot_known = 0;
+    start_mono_usec = 0;
+    stale_skipped = 0;
+    return 0;
+}
+
+static void test_gate_drops_entry_before_start_same_boot(void **state) {
+    (void)state;
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 4999999ULL, BOOT_A, 1, 5000000ULL), 1);
+    assert_int_equal(ps_entry_predates_start(BOOT_A, 0, BOOT_A, 1, 5000000ULL),
+                     1);
+}
+
+static void test_gate_keeps_entry_at_or_after_start_same_boot(void **state) {
+    (void)state;
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 5000000ULL, BOOT_A, 1, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 5000001ULL, BOOT_A, 1, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, UINT64_MAX, BOOT_A, 1, 5000000ULL), 0);
+}
+
+// A previous boot's monotonic clock restarts near zero, but it can also be
+// far larger than ours (long uptime before reboot). Either way it is older.
+static void test_gate_drops_entry_from_other_boot(void **state) {
+    (void)state;
+    assert_int_equal(ps_entry_predates_start(BOOT_B, 1, BOOT_A, 1, 5000000ULL),
+                     1);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_B, UINT64_MAX, BOOT_A, 1, 5000000ULL), 1);
+}
+
+// Under the shipped unit the boot ID is hidden (ProcSubset=pid). The gate
+// then compares monotonic time only: an entry at or after the start point is
+// kept whatever its boot ID, an earlier one is dropped.
+static void test_gate_unknown_boot_compares_monotonic_only(void **state) {
+    (void)state;
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_B, 4999999ULL, BOOT_A, 0, 5000000ULL), 1);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_B, 5000000ULL, BOOT_A, 0, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 5000001ULL, BOOT_A, 0, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 4999999ULL, BOOT_A, 0, 5000000ULL), 1);
+}
+
+// When disarmed the gate must fail open without touching the journal handle.
+static void test_gate_disarmed_accepts_everything(void **state) {
+    (void)state;
+    start_gate_armed = 0;
+    assert_int_equal(ps_entry_is_stale(NULL), 0);
+}
+
+static void test_gate_arm_records_current_boot_and_clock(void **state) {
+    (void)state;
+    stale_skipped = 7;
+
+    struct timespec before;
+    assert_int_equal(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+    uint64_t before_usec = ((uint64_t)before.tv_sec * 1000000ULL) +
+                           ((uint64_t)before.tv_nsec / 1000ULL);
+
+    ps_start_gate_arm();
+
+    assert_int_equal(start_gate_armed, 1);
+    assert_int_equal(start_boot_known, 1);
+    assert_int_equal(stale_skipped, 0);
+    assert_true(start_mono_usec >= before_usec);
+
+    sd_id128_t boot;
+    assert_int_equal(sd_id128_get_boot(&boot), 0);
+    assert_true(sd_id128_equal(boot, start_boot_id));
+
+    // An entry stamped just before arming, in this boot, is stale; one
+    // stamped at the recorded start point is not.
+    assert_int_equal(ps_entry_predates_start(boot, before_usec - 1,
+                                             start_boot_id, 1, start_mono_usec),
+                     1);
+    assert_int_equal(ps_entry_predates_start(boot, start_mono_usec,
+                                             start_boot_id, 1, start_mono_usec),
+                     0);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_init_zero_capacity_rejected, teardown),
@@ -767,6 +865,14 @@ int main(void) {
         cmocka_unit_test(test_trusted_exe_rejects_basename_imposters),
         cmocka_unit_test(test_trusted_exe_rejects_null_and_empty),
         cmocka_unit_test(test_trusted_exe_rejects_paths_without_slash),
+        cmocka_unit_test(test_gate_drops_entry_before_start_same_boot),
+        cmocka_unit_test(test_gate_keeps_entry_at_or_after_start_same_boot),
+        cmocka_unit_test(test_gate_drops_entry_from_other_boot),
+        cmocka_unit_test(test_gate_unknown_boot_compares_monotonic_only),
+        cmocka_unit_test_teardown(test_gate_disarmed_accepts_everything,
+                                  teardown_gate),
+        cmocka_unit_test_teardown(test_gate_arm_records_current_boot_and_clock,
+                                  teardown_gate),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

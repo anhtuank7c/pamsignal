@@ -7,6 +7,7 @@
 #include <syslog.h>
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-journal.h>
+#include <time.h>
 
 #include "config.h"
 #include "init.h"
@@ -481,9 +482,98 @@ static void ps_log_event(const ps_pam_event_t *event) {
     }
 }
 
+// --- Startup gate ----------------------------------------------------
+//
+// The daemon only alerts on entries written after it started. Seeking to
+// the journal tail in ps_journal_watch_init() is the primary mechanism;
+// this gate is defense in depth for anything that would otherwise move the
+// read position backwards (issue #52: a restart replayed old logins).
+//
+// The comparison uses the journal's per-boot monotonic clock instead of
+// wall-clock time, so NTP steps, RTC-less hosts and VM resume cannot make a
+// fresh event look old. A fresh entry from this boot always has a monotonic
+// stamp at or after the start point, so it can never be dropped.
+//
+// The boot ID, when readable, also drops every entry from a previous boot.
+// Under the shipped unit it is not: ProcSubset=pid hides
+// /proc/sys/kernel/random/boot_id. The gate then compares monotonic time
+// alone, which still covers a restart within one boot (the case in #52);
+// a previous-boot entry with a large monotonic stamp is processed rather
+// than dropped. Any other read failure leaves the gate disarmed or the
+// entry accepted: a duplicate alert is preferable to a silently dropped one.
+
+static sd_id128_t start_boot_id;
+static int start_boot_known = 0;
+static uint64_t start_mono_usec = 0;
+static int start_gate_armed = 0;
+static unsigned long stale_skipped = 0;
+
+// Returns 1 when an entry stamped (entry_boot, entry_mono) was recorded
+// before the daemon start point (start_boot, start_mono). When the start
+// boot ID is known, entries from any other boot are necessarily older than
+// this process; when it is not, only the monotonic stamps are compared.
+static int ps_entry_predates_start(sd_id128_t entry_boot, uint64_t entry_mono,
+                                   sd_id128_t start_boot, int boot_known,
+                                   uint64_t start_mono) {
+    if (boot_known && !sd_id128_equal(entry_boot, start_boot))
+        return 1;
+    return entry_mono < start_mono;
+}
+
+static void ps_start_gate_arm(void) {
+    start_gate_armed = 0;
+    start_boot_known = 0;
+    stale_skipped = 0;
+
+    int r = sd_id128_get_boot(&start_boot_id);
+    if (r >= 0) {
+        start_boot_known = 1;
+    } else {
+        // Expected under the shipped unit (ProcSubset=pid), so not a warning.
+        sd_journal_print(LOG_DEBUG,
+                         "pamsignal: boot ID unavailable (%s), startup gate "
+                         "compares monotonic time only",
+                         strerror(-r));
+    }
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: cannot read monotonic clock, startup "
+                         "gate disabled: %s",
+                         strerror(errno));
+        return;
+    }
+
+    start_mono_usec =
+        ((uint64_t)ts.tv_sec * 1000000ULL) + ((uint64_t)ts.tv_nsec / 1000ULL);
+    start_gate_armed = 1;
+}
+
+// Returns 1 when the current journal entry predates daemon start and must
+// be skipped. Fails open (returns 0) when the gate is disarmed or the
+// entry's monotonic timestamp cannot be read.
+static int ps_entry_is_stale(sd_journal *j) {
+    if (!start_gate_armed)
+        return 0;
+
+    uint64_t mono = 0;
+    sd_id128_t boot;
+    if (sd_journal_get_monotonic_usec(j, &mono, &boot) < 0)
+        return 0;
+
+    return ps_entry_predates_start(boot, mono, start_boot_id, start_boot_known,
+                                   start_mono_usec);
+}
+
 static void ps_process_entry(sd_journal *j) {
     const void *data;
     size_t length;
+
+    if (ps_entry_is_stale(j)) {
+        stale_skipped++;
+        return;
+    }
 
     // Extract MESSAGE field
     int r = sd_journal_get_data(j, "MESSAGE", &data, &length);
@@ -598,23 +688,6 @@ int ps_journal_watch_init(sd_journal **j) {
         return PS_ERR_JOURNAL;
     }
 
-    r = sd_journal_seek_tail(*j);
-    if (r < 0) {
-        sd_journal_print(LOG_ERR, "pamsignal: failed to seek to tail: %s",
-                         strerror(-r));
-        sd_journal_close(*j);
-        return PS_ERR_JOURNAL;
-    }
-
-    // Move back one entry so we don't re-process the last existing entry
-    r = sd_journal_previous(*j);
-    if (r < 0) {
-        sd_journal_print(LOG_WARNING,
-                         "pamsignal: failed to step back in journal: %s",
-                         strerror(-r));
-        // Non-fatal: worst case we re-process one entry on startup
-    }
-
     // Add filters: match any of these syslog identifiers.
     // Include both sshd and sshd-session (newer OpenSSH splits them),
     // and both ssh.service (Ubuntu/Debian) and sshd.service (Fedora/RHEL).
@@ -631,6 +704,32 @@ int ps_journal_watch_init(sd_journal **j) {
     sd_journal_add_match(*j, "_SYSTEMD_UNIT=sshd.service", 0);
     sd_journal_add_disjunction(*j);
     sd_journal_add_match(*j, "_SYSTEMD_UNIT=ssh.service", 0);
+
+    // Record the start point before positioning, so anything already in
+    // the journal when we seek is older than the gate.
+    ps_start_gate_arm();
+
+    // Seek only after the match chain is complete: sd_journal_add_match()
+    // detaches the current read position, and seeking first made a restart
+    // replay old matching entries (issue #52).
+    r = sd_journal_seek_tail(*j);
+    if (r < 0) {
+        sd_journal_print(LOG_ERR, "pamsignal: failed to seek to tail: %s",
+                         strerror(-r));
+        sd_journal_close(*j);
+        return PS_ERR_JOURNAL;
+    }
+
+    // seek_tail leaves the cursor after the last entry. Step back onto the
+    // last matching entry so the first next() in the event loop returns
+    // the first entry written after startup.
+    r = sd_journal_previous(*j);
+    if (r < 0) {
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: failed to step back in journal: %s",
+                         strerror(-r));
+        // Non-fatal: the startup gate still filters older entries
+    }
 
     return PS_OK;
 }
@@ -686,6 +785,14 @@ int ps_journal_watch_run(sd_journal *j) {
 
         while (sd_journal_next(j) > 0) {
             ps_process_entry(j);
+        }
+
+        if (stale_skipped > 0) {
+            sd_journal_print(LOG_INFO,
+                             "pamsignal: skipped %lu journal entries "
+                             "recorded before startup",
+                             stale_skipped);
+            stale_skipped = 0;
         }
     }
 
