@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Security
+- [x] **`examples/nodejs-webhook/`: clear Dependabot alert #32** (lockfile + pnpm `overrides` only; PAMSignal itself is C and unaffected). Dev-scope: jest's transitive `cross-spawn` (via `execa`) 7.0.6 → 7.1.2 (GHSA-m6qr-m48x-3xhh, CVE-2026-137198, high: argument injection on Windows via backslashes before a double quote), pinned with an `overrides` entry so a later lockfile refresh cannot fall back below 7.1.0. Build and the example's 66 tests pass.
+
 ### Documentation
 - [x] **Deployment guide: memory usage and journal size** (`docs/deployment.md`, EN + VI). Explains why `MemoryCurrent` and RSS for `pamsignal.service` grow with the size of the journal (sd-journal maps journal files, and the kernel charges page cache to the cgroup that reads it first; it is reclaimable cache, not a leak) and that curl children count toward the service while delivering alerts. Gives figures measured on Debian 12 (12.7 MiB with a 91 MB journal and a cold cache, 1.3 MiB after vacuuming, 7 to 14 MiB peak while delivering alerts), shows a `journald.conf.d` drop-in with `SystemMaxUse=` plus `journalctl --vacuum-size`, warns against shrinking the journal below what an investigation needs, and advises at least `MemoryMax=64M` if a limit is added (the shipped unit sets none). Reported in #52.
 

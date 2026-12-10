@@ -9,3 +9,4 @@ overrides:
   baseline-browser-mapping: ^2.11.0
   handlebars: ^4.7.10
   proxy-addr: ^2.0.8
+  cross-spawn: ^7.1.0
