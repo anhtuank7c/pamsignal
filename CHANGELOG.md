@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Documentation
+- [x] **Deployment guide: memory usage and journal size** (`docs/deployment.md`, EN + VI). Explains why `MemoryCurrent` and RSS for `pamsignal.service` grow with the size of the journal (sd-journal maps journal files, and the kernel charges page cache to the cgroup that reads it first; it is reclaimable cache, not a leak) and that curl children count toward the service while delivering alerts. Gives figures measured on Debian 12 (12.7 MiB with a 91 MB journal and a cold cache, 1.3 MiB after vacuuming, 7 to 14 MiB peak while delivering alerts), shows a `journald.conf.d` drop-in with `SystemMaxUse=` plus `journalctl --vacuum-size`, warns against shrinking the journal below what an investigation needs, and advises at least `MemoryMax=64M` if a limit is added (the shipped unit sets none). Reported in #52.
+
 ## 0.8.1 - 2026-11-25
 
 Patch release. Pretty alerts no longer call a `sudo` or `su` session "Session opened": they read "Sudo to root" (By / Run as) or "Switched to root" (From / Switched to), and the closing alerts "Sudo ended" / "User switch ended". Compact lines, event names and webhook JSON are unchanged. The release pipeline's `.deb` test is fixed, so this is also the first release since 0.7.1 to reach the apt and dnf repositories (0.8.0's publish was skipped).

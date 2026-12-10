@@ -240,6 +240,53 @@ sudo systemctl daemon-reload
 
 Nếu bạn đã cấu hình lại build với `--prefix=/usr --sysconfdir=/etc` để phản chiếu bố cục package, hãy thay `/usr/local/bin`, `/usr/local/lib/systemd/system`, `/usr/local/share/man/man8`, `/usr/local/share/man/man5` và `/usr/local/etc/pamsignal` bằng các đường dẫn `/usr/...` và `/etc/...` tương ứng.
 
+## Mức dùng bộ nhớ và dung lượng journal
+
+Bản thân PAMSignal rất nhẹ: bộ nhớ riêng (anonymous) dưới 1 MiB, phần lớn RSS là thư viện dùng chung. Có hai thứ khác cũng được tính vào các con số bộ nhớ của service (`MemoryCurrent`, dòng `Memory:` trong `systemctl status pamsignal`):
+
+- **Page cache của journal.** Daemon đọc journal qua sd-journal, vốn map các file journal vào bộ nhớ. Kernel tính một trang page cache cho cgroup đọc nó đầu tiên, nên khi file journal chưa có sẵn trong cache, các trang PAMSignal đọc sẽ được tính cho `pamsignal.service` và xuất hiện trong RSS dưới dạng trang ánh xạ từ file (`RssFile` trong `/proc/<pid>/status`). Con số này tăng theo dung lượng journal trên đĩa. Đây là cache, không phải rò rỉ bộ nhớ: kernel sẽ thu hồi khi thiếu bộ nhớ.
+- **Gửi cảnh báo.** Mỗi cảnh báo chạy `curl` như một process con của service, nên curl và các thư viện TLS nó nạp cũng được tính cho service trong lúc chạy.
+
+Số đo trên Debian 12 (systemd 252), page cache trống:
+
+| Tình huống | `MemoryCurrent` |
+|-----------|-----------------|
+| Sau khi khởi động, journal 91 MB | 12.7 MiB |
+| Cùng máy sau `journalctl --vacuum-size=8M` (còn 24 MB) | 1.3 MiB |
+| Đỉnh khi gửi cảnh báo qua TLS (tối đa 20 cảnh báo cùng lúc) | 7 đến 14 MiB |
+
+Một người dùng có khoảng 950 MB journal ghi nhận 53 MiB, giảm còn 0.5 MiB sau khi vacuum.
+
+### Giới hạn dung lượng journal
+
+Để giới hạn journal persistent, thêm một drop-in cho journald rồi vacuum phần đã có trên đĩa:
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/50-size.conf >/dev/null <<'EOF'
+[Journal]
+SystemMaxUse=200M
+EOF
+sudo systemctl restart systemd-journald
+sudo journalctl --vacuum-size=200M
+journalctl --disk-usage
+```
+
+`SystemMaxUse=` giới hạn journal persistent trong `/var/log/journal`; `RuntimeMaxUse=` làm điều tương tự với journal tạm trong `/run/log/journal`. PAMSignal chỉ đọc các entry được ghi sau khi nó khởi động nên không cần lịch sử cũ, nhưng journal cũng là bản ghi các lần đăng nhập trước đây của bạn: hãy chọn dung lượng (hoặc `MaxRetentionSec=`) đủ giữ lịch sử cho việc điều tra, đừng chọn mức nhỏ nhất chỉ để con số bộ nhớ giảm xuống.
+
+### Giới hạn bộ nhớ
+
+Unit đi kèm không đặt `MemoryMax=`. Nếu bạn thêm, hãy chừa chỗ cho page cache của journal và các process curl con, nếu không curl của một cảnh báo có thể bị OOM killer dừng và cảnh báo đó bị mất. Đừng đặt thấp hơn 64M, và nên đặt cao hơn trên máy có journal lớn:
+
+```bash
+sudo systemctl edit pamsignal
+```
+
+```ini
+[Service]
+MemoryMax=64M
+```
+
 ## Hardening bảo mật
 
 Unit đi kèm (`pamsignal.service.in`) đặt các chỉ thị service và bảo mật sau. `systemd-analyze security pamsignal.service` cho biết điểm exposure tương ứng; release workflow sẽ fail nếu điểm này vượt quá 2.0 (ngưỡng nội bộ 20).

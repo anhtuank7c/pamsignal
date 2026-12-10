@@ -240,6 +240,53 @@ sudo systemctl daemon-reload
 
 If you reconfigured the build with `--prefix=/usr --sysconfdir=/etc` to mirror the packaged layout, replace `/usr/local/bin`, `/usr/local/lib/systemd/system`, `/usr/local/share/man/man8`, `/usr/local/share/man/man5`, and `/usr/local/etc/pamsignal` with their `/usr/...` and `/etc/...` counterparts.
 
+## Memory usage and journal size
+
+PAMSignal itself is small: its private (anonymous) memory stays under 1 MiB, and most of its RSS is shared libraries. Two other things show up in the service's memory figures (`MemoryCurrent`, the `Memory:` line of `systemctl status pamsignal`):
+
+- **Journal page cache.** The daemon reads the journal through sd-journal, which maps journal files into memory. The kernel charges a page-cache page to the cgroup that reads it first, so when journal files are not already cached, the pages PAMSignal touches are counted against `pamsignal.service` and appear in its RSS as file-backed pages (`RssFile` in `/proc/<pid>/status`). This grows with the size of the journal on disk. It is cache, not a leak: the kernel reclaims it under memory pressure.
+- **Alert delivery.** Each alert runs `curl` as a child of the service, so curl and the TLS libraries it loads count toward the service while it runs.
+
+Measured on Debian 12 (systemd 252) with a cold page cache:
+
+| Situation | `MemoryCurrent` |
+|-----------|-----------------|
+| After start, 91 MB of journals | 12.7 MiB |
+| Same host after `journalctl --vacuum-size=8M` (24 MB left) | 1.3 MiB |
+| Peak while delivering alerts over TLS (up to 20 at once) | 7 to 14 MiB |
+
+A user with about 950 MB of journals saw 53 MiB, which fell to 0.5 MiB after vacuuming.
+
+### Keep the journal size bounded
+
+To cap the persistent journal, add a journald drop-in and vacuum what is already on disk:
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/50-size.conf >/dev/null <<'EOF'
+[Journal]
+SystemMaxUse=200M
+EOF
+sudo systemctl restart systemd-journald
+sudo journalctl --vacuum-size=200M
+journalctl --disk-usage
+```
+
+`SystemMaxUse=` limits the persistent journal in `/var/log/journal`; `RuntimeMaxUse=` does the same for the volatile one in `/run/log/journal`. PAMSignal only reads entries written after it starts, so it needs no old history, but the journal is also your record of past logins: choose a size (or `MaxRetentionSec=`) that keeps enough history for an investigation, not the smallest one that lowers the memory figure.
+
+### Memory limits
+
+The shipped unit sets no `MemoryMax=`. If you add one, leave room for the journal page cache and the curl children, or an alert's curl can be killed by the OOM killer and the alert lost. Do not go below 64M, and allow more on hosts with a large journal:
+
+```bash
+sudo systemctl edit pamsignal
+```
+
+```ini
+[Service]
+MemoryMax=64M
+```
+
 ## Security hardening
 
 The shipped unit (`pamsignal.service.in`) sets these service and security directives. `systemd-analyze security pamsignal.service` reports the resulting exposure score; the release workflow fails if it rises above 2.0 (internal threshold 20).
