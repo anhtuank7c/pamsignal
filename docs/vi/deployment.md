@@ -327,3 +327,5 @@ Unit đi kèm (`pamsignal.service.in`) đặt các chỉ thị service và bảo
 | `RemoveIPC=yes` | Xóa các đối tượng SysV IPC của service user khi dừng |
 | `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6` | Chỉ local socket, netlink và IPv4/IPv6 (cho tiến trình con curl) |
 | `UMask=0077` | File do daemon tạo ra chỉ owner mới truy cập được |
+
+`ProcSubset=pid` cũng ẩn `/proc/sys/kernel/random/boot_id`, file mà daemon dùng để bỏ qua các entry journal từ những lần boot trước khi khởi động lại. Vì vậy unit truyền cùng giá trị đó qua `Environment=PAMSIGNAL_BOOT_ID=%b` (systemd thay `%b` bằng boot ID hiện tại). Nếu bạn chạy pamsignal bằng unit file riêng có `ProcSubset=pid`, hãy thêm dòng này; nếu thiếu, daemon sẽ ghi một cảnh báo khi khởi động và, với journal lớn chứa nhiều lần boot, có thể gửi lại các lần đăng nhập cũ như cảnh báo mới sau khi restart.

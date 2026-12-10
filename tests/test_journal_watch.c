@@ -805,6 +805,36 @@ static void test_gate_arm_records_current_boot_and_clock(void **state) {
                      0);
 }
 
+// The unit passes the boot ID via %b (32 lowercase hex digits). UUID form
+// is accepted too; anything else, or an all-zero ID, is rejected so a bad
+// value cannot narrow the journal match to a boot that never logs.
+static void test_parse_boot_id_accepts_hex_and_uuid(void **state) {
+    (void)state;
+    sd_id128_t id = {{0}};
+    assert_int_equal(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f10", &id),
+                     0);
+    assert_true(sd_id128_equal(id, BOOT_A));
+    assert_int_equal(
+        ps_parse_boot_id("f1f2f3f4-f5f6-f7f8-f9fa-fbfcfdfeff00", &id), 0);
+    assert_true(sd_id128_equal(id, BOOT_B));
+}
+
+static void test_parse_boot_id_rejects_bad_values(void **state) {
+    (void)state;
+    sd_id128_t id = BOOT_A;
+    assert_true(ps_parse_boot_id(NULL, &id) < 0);
+    assert_true(ps_parse_boot_id("", &id) < 0);
+    assert_true(ps_parse_boot_id("%b", &id) < 0);
+    assert_true(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f", &id) < 0);
+    assert_true(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f1011", &id) <
+                0);
+    assert_true(ps_parse_boot_id("zz02030405060708090a0b0c0d0e0f10", &id) < 0);
+    assert_true(ps_parse_boot_id("00000000000000000000000000000000", &id) < 0);
+    assert_true(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f10", NULL) < 0);
+    // Rejections leave the output untouched.
+    assert_true(sd_id128_equal(id, BOOT_A));
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_init_zero_capacity_rejected, teardown),
@@ -869,6 +899,8 @@ int main(void) {
         cmocka_unit_test(test_gate_keeps_entry_at_or_after_start_same_boot),
         cmocka_unit_test(test_gate_drops_entry_from_other_boot),
         cmocka_unit_test(test_gate_unknown_boot_compares_monotonic_only),
+        cmocka_unit_test(test_parse_boot_id_accepts_hex_and_uuid),
+        cmocka_unit_test(test_parse_boot_id_rejects_bad_values),
         cmocka_unit_test_teardown(test_gate_disarmed_accepts_everything,
                                   teardown_gate),
         cmocka_unit_test_teardown(test_gate_arm_records_current_boot_and_clock,

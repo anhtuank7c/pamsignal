@@ -29,6 +29,12 @@ ExecReload=/bin/kill -HUP $MAINPID
 # closes the gap if the binary is launched directly (not via this unit).
 Environment=PATH=/usr/bin:/bin
 
+# Boot ID for the startup gate (issue #52). ProcSubset=pid below hides
+# /proc/sys/kernel/random/boot_id, so systemd passes the same value via the
+# %b specifier. The daemon uses it to ignore journal entries from earlier
+# boots, which must never be replayed as fresh alerts after a restart.
+Environment=PAMSIGNAL_BOOT_ID=%b
+
 # Runtime directory for PID file (/run/pamsignal/)
 RuntimeDirectory=pamsignal
 ConfigurationDirectory=pamsignal

@@ -327,3 +327,5 @@ The shipped unit (`pamsignal.service.in`) sets these service and security direct
 | `RemoveIPC=yes` | SysV IPC objects of the service user removed on stop |
 | `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6` | Only local sockets, netlink, and IPv4/IPv6 (for the curl child) |
 | `UMask=0077` | Files the daemon creates are owner-only |
+
+`ProcSubset=pid` also hides `/proc/sys/kernel/random/boot_id`, which the daemon uses to ignore journal entries from earlier boots after a restart. The unit therefore passes the same value as `Environment=PAMSIGNAL_BOOT_ID=%b` (systemd expands `%b` to the current boot ID). If you run pamsignal from your own unit file with `ProcSubset=pid`, add that line too; without it the daemon logs a warning at startup and, on a large journal with several boots, can replay old logins as new alerts after a restart.

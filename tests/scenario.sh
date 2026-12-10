@@ -706,6 +706,17 @@ if [ -n "$replayed_hooks" ]; then
 fi
 pass "restart replayed no event recorded before it (journal and webhook)"
 
+# The shipped unit hides /proc/sys/kernel/random/boot_id (ProcSubset=pid)
+# and passes the boot ID via PAMSIGNAL_BOOT_ID=%b instead. Without it the
+# gate falls back to monotonic time only, which lets earlier boots with
+# long uptimes replay on a large journal (issue #52, second report).
+if sudo journalctl _PID="$new_pid" -t pamsignal --no-pager \
+        | grep -q 'compares monotonic time only'; then
+    echo "  ✗ daemon did not get the boot ID under the shipped unit" >&2
+    exit 1
+fi
+pass "startup gate has the boot ID under the shipped unit (PAMSIGNAL_BOOT_ID=%b)"
+
 # --- Phase 13: cleanup is exercised by the EXIT trap ------------------
 
 phase "13. Cleanup deferred to EXIT trap"

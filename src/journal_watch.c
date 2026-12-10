@@ -494,13 +494,19 @@ static void ps_log_event(const ps_pam_event_t *event) {
 // fresh event look old. A fresh entry from this boot always has a monotonic
 // stamp at or after the start point, so it can never be dropped.
 //
-// The boot ID, when readable, also drops every entry from a previous boot.
-// Under the shipped unit it is not: ProcSubset=pid hides
-// /proc/sys/kernel/random/boot_id. The gate then compares monotonic time
-// alone, which still covers a restart within one boot (the case in #52);
-// a previous-boot entry with a large monotonic stamp is processed rather
-// than dropped. Any other read failure leaves the gate disarmed or the
-// entry accepted: a duplicate alert is preferable to a silently dropped one.
+// The boot ID drops every entry from a previous boot, whatever its
+// monotonic stamp, and also narrows the journal match to this boot (see
+// ps_journal_watch_init()). It is read from /proc/sys/kernel/random/boot_id
+// when possible. Under the shipped unit that file is hidden by
+// ProcSubset=pid, so the unit passes the same ID in PAMSIGNAL_BOOT_ID via
+// the %b specifier. Without either source the gate compares monotonic time
+// alone, which only covers a restart within one boot: on systemd 252 with a
+// large multi-boot journal the seek can land near the head, and entries from
+// earlier boots with long uptimes then pass the gate (issue #52, second
+// report). Any other read failure leaves the gate disarmed or the entry
+// accepted: a duplicate alert is preferable to a silently dropped one.
+
+#define PS_BOOT_ID_ENV "PAMSIGNAL_BOOT_ID"
 
 static sd_id128_t start_boot_id;
 static int start_boot_known = 0;
@@ -520,20 +526,54 @@ static int ps_entry_predates_start(sd_id128_t entry_boot, uint64_t entry_mono,
     return entry_mono < start_mono;
 }
 
+// Parses a boot ID passed in the environment (32 hex digits or UUID form,
+// as the unit's %b specifier produces). Returns 0 on success, a negative
+// errno-style value when the value is missing, malformed or all zero.
+static int ps_parse_boot_id(const char *value, sd_id128_t *out) {
+    if (!value || !out || value[0] == '\0')
+        return -ENOENT;
+
+    sd_id128_t id = {{0}};
+    int r = sd_id128_from_string(value, &id);
+    if (r < 0)
+        return r;
+    if (sd_id128_is_null(id))
+        return -EINVAL;
+
+    *out = id;
+    return 0;
+}
+
 static void ps_start_gate_arm(void) {
     start_gate_armed = 0;
     start_boot_known = 0;
     stale_skipped = 0;
 
+    // The kernel's own value wins when readable (foreground runs, units
+    // without ProcSubset=pid); the environment is the fallback for the
+    // shipped unit.
     int r = sd_id128_get_boot(&start_boot_id);
     if (r >= 0) {
         start_boot_known = 1;
     } else {
-        // Expected under the shipped unit (ProcSubset=pid), so not a warning.
-        sd_journal_print(LOG_DEBUG,
-                         "pamsignal: boot ID unavailable (%s), startup gate "
-                         "compares monotonic time only",
-                         strerror(-r));
+        const char *env = getenv(PS_BOOT_ID_ENV);
+        int e = ps_parse_boot_id(env, &start_boot_id);
+        if (e == 0) {
+            start_boot_known = 1;
+        } else if (env && env[0] != '\0') {
+            sd_journal_print(LOG_WARNING,
+                             "pamsignal: ignoring malformed " PS_BOOT_ID_ENV
+                             " (%s), startup gate compares monotonic time "
+                             "only",
+                             strerror(-e));
+        } else {
+            sd_journal_print(
+                LOG_WARNING,
+                "pamsignal: boot ID unavailable (%s) and " PS_BOOT_ID_ENV
+                " unset, startup gate compares monotonic time "
+                "only",
+                strerror(-r));
+        }
     }
 
     struct timespec ts;
@@ -688,6 +728,11 @@ int ps_journal_watch_init(sd_journal **j) {
         return PS_ERR_JOURNAL;
     }
 
+    // Record the start point before positioning, so anything already in
+    // the journal when we seek is older than the gate. This also resolves
+    // the boot ID used for the _BOOT_ID match below.
+    ps_start_gate_arm();
+
     // Add filters: match any of these syslog identifiers.
     // Include both sshd and sshd-session (newer OpenSSH splits them),
     // and both ssh.service (Ubuntu/Debian) and sshd.service (Fedora/RHEL).
@@ -705,9 +750,28 @@ int ps_journal_watch_init(sd_journal **j) {
     sd_journal_add_disjunction(*j);
     sd_journal_add_match(*j, "_SYSTEMD_UNIT=ssh.service", 0);
 
-    // Record the start point before positioning, so anything already in
-    // the journal when we seek is older than the gate.
-    ps_start_gate_arm();
+    // Restrict the chain to the current boot: (identifiers) AND _BOOT_ID.
+    // Entries from earlier boots can never be new, and dropping them here
+    // keeps a large multi-boot journal from being walked on every restart.
+    if (start_boot_known) {
+        char boot_str[SD_ID128_STRING_MAX];
+        char boot_match[sizeof("_BOOT_ID=") + SD_ID128_STRING_MAX];
+        sd_id128_to_string(start_boot_id, boot_str);
+        int n =
+            snprintf(boot_match, sizeof(boot_match), "_BOOT_ID=%s", boot_str);
+        if (n > 0 && (size_t)n < sizeof(boot_match)) {
+            r = sd_journal_add_conjunction(*j);
+            if (r >= 0)
+                r = sd_journal_add_match(*j, boot_match, 0);
+            if (r < 0) {
+                sd_journal_print(LOG_ERR,
+                                 "pamsignal: failed to add boot match: %s",
+                                 strerror(-r));
+                sd_journal_close(*j);
+                return PS_ERR_JOURNAL;
+            }
+        }
+    }
 
     // Seek only after the match chain is complete: sd_journal_add_match()
     // detaches the current read position, and seeking first made a restart
