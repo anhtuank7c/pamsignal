@@ -46,7 +46,7 @@ meson test -C build test_config
 | `test_utils` | `tests/test_utils.c` | PAM message parsing (sshd, sudo, su, login; IPv4/IPv6; session actor), forged-field and log-injection cases, IP and port validation, sanitization, truncation marker, enum-to-string and severity helpers, ISO-8601 timestamps |
 | `test_config` | `tests/test_config.c` | Defaults, file loading, whitespace, range limits, unknown keys, `enable_notification_type` tokens, `message_style`, `success_after_fail_threshold`, `trusted_sources` CIDR parsing, channel validators (token shapes, URL scheme/charset, WhatsApp ids), `webhook_auth_header`, mTLS file checks, config-file permission rejection |
 | `test_notify` | `tests/test_notify.c` | JSON escaping and invalid UTF-8, webhook JSON for every event type (actor, labels, IPv6), compact and pretty chat text with hostile input, login-after-failures and test-alert payloads, notification-type gating, no-channel and cooldown paths |
-| `test_journal_watch` | `tests/test_journal_watch.c` | Brute-force tracker (per-IP and local sudo/su keying, window expiry, eviction), login-after-failures checks, trusted sources still tracked, `_EXE` allowlist (`ps_is_trusted_exe`) |
+| `test_journal_watch` | `tests/test_journal_watch.c` | Brute-force tracker (per-IP and local sudo/su keying, window expiry, eviction), login-after-failures checks, trusted sources still tracked, `_EXE` allowlist (`ps_is_trusted_exe`), startup gate and boot ID parsing, journal diagnosis helpers (cursor parsing, walk statistics, error paths) |
 | `test_integration` | `tests/test_integration.c` | Parse, track and format pipeline end to end: SSH brute force over IPv4 and IPv6, local sudo brute force, interleaved IPs |
 
 ### Writing tests
@@ -223,7 +223,27 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Use alternative config file path |
 | `--check-config` | `-t` | Validate the config file, print enabled channels, exit (0 = valid). Refuses to run as root |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit (0 = all delivered). Refuses to run as root |
+| `--diagnose-journal` | | Rehearse startup against the journal and print where the read position lands, metadata only (0 = at the end, 3 = old entries would be read). `--journal-dir PATH`, `--boot-id ID` and `--start-monotonic USEC` replay a captured layout. Refuses to run as root |
 | `--version` | `-V` | Print version and exit |
 | `--help` | `-h` | Print usage and exit |
 
 Two scripts automate the manual checks: `test_e2e.sh` runs the freshly built binary as the `pamsignal` user and generates events; `tests/scenario.sh` builds and installs the `.deb` on a Debian/Ubuntu host, then runs sshd and sudo brute-force scenarios against a mock webhook (it changes the host and asks before it starts).
+
+## Journal layout lab
+
+Where the daemon starts reading depends on how libsystemd orders entries across journal files, and that depends on the journal of the host: which files exist, which boots and sequence number IDs they hold, what the clocks did. A startup bug of that kind (issue #52) cannot be found by reading the code, and a fix cannot be verified on a developer machine whose journal has a different shape. The lab takes the reporter's machine out of the loop:
+
+1. **Capture.** The reporter runs `pamsignal --diagnose-journal` and `journalctl --header` (see the [deployment guide](deployment.md#old-alerts-after-a-restart)). Both produce metadata only.
+2. **Rebuild.** `tests/journal_lab/gen_entries.py` writes synthetic entries with a chosen boot ID, wall-clock time and monotonic time, and `systemd-journal-remote` turns them into real journal files. `tests/journal_lab/chain.py` gives files a shared sequence number ID and continuing sequence numbers, as journald does across rotations and clean restarts.
+3. **Replay.** `pamsignal --diagnose-journal --journal-dir DIR --boot-id ID --start-monotonic USEC` runs the daemon's own match chain, seek and startup check against that directory, as if it started in boot `ID` at an uptime of `USEC` microseconds.
+4. **Pin.** Add the layout to `tests/journal_lab/run.sh`, change the code until its verdict is `CLEAN`, and keep it there as a regression check.
+
+```bash
+meson compile -C build
+tests/journal_lab/run.sh            # needs python3 and systemd-journal-remote; not as root
+tests/journal_lab/run.sh --strict   # also fail on layouts still marked "known"
+```
+
+`run.sh` ships two control layouts that must stay `CLEAN`, and one layout that reproduces the signature of issue #52 on systemd 252: a restart that keeps the boot ID while the monotonic clock starts again from zero. libsystemd compares entries by sequence number inside one file chain and by monotonic time across chains; on that layout the two disagree, and the outcome depends on the order in which the directory lists the files. The same entries give `WALK` (thousands of skipped entries) or `REPLAY` (old logins alerted again) under different file names, and a comparable layout with a real reboot between the runs is `CLEAN`.
+
+Run the lab on the systemd version named in the report. A Debian 12 container (systemd 252) is enough, since nothing in it needs a running journald.

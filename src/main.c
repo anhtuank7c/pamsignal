@@ -44,6 +44,16 @@ static void print_help(void) {
         "  -T, --test-alert       Send a test message to every configured\n"
         "                         alert channel, print a result per channel,\n"
         "                         and exit (0 = all delivered).\n"
+        "      --diagnose-journal Rehearse startup against the journal "
+        "without\n"
+        "                         sending anything: print where the read\n"
+        "                         position lands and which old entries would\n"
+        "                         be read (metadata only), and exit (0 = at\n"
+        "                         the end of the journal, 3 = old entries\n"
+        "                         would be read). With it: --journal-dir "
+        "PATH,\n"
+        "                         --boot-id ID and --start-monotonic USEC\n"
+        "                         replay a captured journal layout.\n"
         "  -V, --version          Print version and exit.\n"
         "  -h, --help             Print this help message and exit.\n"
         "\n"
@@ -64,14 +74,32 @@ static void print_help(void) {
 typedef enum {
     PS_MODE_DAEMON,
     PS_MODE_CHECK_CONFIG,
-    PS_MODE_TEST_ALERT
+    PS_MODE_TEST_ALERT,
+    PS_MODE_DIAGNOSE_JOURNAL
 } ps_run_mode_t;
 
+// Returns the argument of option argv[*i], advancing *i past it. Exits
+// with status 2 when the argument is missing.
+static const char *option_arg(int argc, char *argv[], int *i,
+                              const char *what) {
+    if (*i + 1 >= argc) {
+        fprintf(stderr,
+                "pamsignal: option '%s' requires %s argument\n"
+                "Try 'pamsignal --help' for more information.\n",
+                argv[*i], what);
+        exit(2);
+    }
+    return argv[++(*i)];
+}
+
 static void parse_args(int argc, char *argv[], int *foreground,
-                       const char **config_path, ps_run_mode_t *mode) {
+                       const char **config_path, ps_run_mode_t *mode,
+                       ps_diagnose_opts_t *diag) {
     *foreground = 0;
     *config_path = PS_DEFAULT_CONFIG_PATH;
     *mode = PS_MODE_DAEMON;
+    memset(diag, 0, sizeof(*diag));
+    const char *diag_only = NULL;
 
     for (int i = 1; i < argc; i++) {
         // --version / --help exit immediately, before any privilege or
@@ -96,16 +124,32 @@ static void parse_args(int argc, char *argv[], int *foreground,
         } else if (strcmp(argv[i], "--test-alert") == 0 ||
                    strcmp(argv[i], "-T") == 0) {
             *mode = PS_MODE_TEST_ALERT;
-        } else if (strcmp(argv[i], "--config") == 0 ||
-                   strcmp(argv[i], "-c") == 0) {
-            if (i + 1 >= argc) {
+        } else if (strcmp(argv[i], "--diagnose-journal") == 0) {
+            *mode = PS_MODE_DIAGNOSE_JOURNAL;
+        } else if (strcmp(argv[i], "--journal-dir") == 0) {
+            diag_only = argv[i];
+            diag->journal_dir = option_arg(argc, argv, &i, "a PATH");
+        } else if (strcmp(argv[i], "--boot-id") == 0) {
+            diag_only = argv[i];
+            diag->boot_id = option_arg(argc, argv, &i, "an ID");
+        } else if (strcmp(argv[i], "--start-monotonic") == 0) {
+            diag_only = argv[i];
+            const char *val = option_arg(argc, argv, &i, "a USEC");
+            char *end = NULL;
+            errno = 0;
+            unsigned long long usec = strtoull(val, &end, 10);
+            if (val[0] < '0' || val[0] > '9' || errno == ERANGE ||
+                *end != '\0') {
                 fprintf(stderr,
-                        "pamsignal: option '%s' requires a PATH argument\n"
-                        "Try 'pamsignal --help' for more information.\n",
-                        argv[i]);
+                        "pamsignal: '%s' is not a number of microseconds\n",
+                        val);
                 exit(2);
             }
-            *config_path = argv[++i];
+            diag->start_mono_usec = (uint64_t)usec;
+            diag->have_start_mono = 1;
+        } else if (strcmp(argv[i], "--config") == 0 ||
+                   strcmp(argv[i], "-c") == 0) {
+            *config_path = option_arg(argc, argv, &i, "a PATH");
         } else {
             // Refuse rather than ignore: a mistyped or not-yet-supported
             // flag (say, a one-shot mode on an older build) must not fall
@@ -116,6 +160,14 @@ static void parse_args(int argc, char *argv[], int *foreground,
                     argv[i]);
             exit(2);
         }
+    }
+
+    if (diag_only && *mode != PS_MODE_DIAGNOSE_JOURNAL) {
+        fprintf(stderr,
+                "pamsignal: option '%s' only applies to --diagnose-journal\n"
+                "Try 'pamsignal --help' for more information.\n",
+                diag_only);
+        exit(2);
     }
 }
 
@@ -221,19 +273,23 @@ int main(int argc, char *argv[]) {
     int foreground;
     const char *config_path;
     ps_run_mode_t mode;
-    parse_args(argc, argv, &foreground, &config_path, &mode);
+    ps_diagnose_opts_t diag;
+    parse_args(argc, argv, &foreground, &config_path, &mode, &diag);
 
     if (geteuid() == 0 && mode != PS_MODE_DAEMON) {
         // Same non-root invariant as the daemon: the ownership checks on the
-        // config and TLS key files are relative to the effective uid, so the
-        // result is only meaningful when run as the service user.
+        // config and TLS key files are relative to the effective uid, and
+        // which journal files are readable depends on it too, so the result
+        // is only meaningful when run as the service user.
         fprintf(stderr,
                 "pamsignal: do not run this check as root. Run it as "
                 "the service user so the\n"
                 "result matches what the daemon will see:\n"
                 "  sudo -u pamsignal pamsignal %s\n",
-                mode == PS_MODE_CHECK_CONFIG ? "--check-config"
-                                             : "--test-alert");
+                mode == PS_MODE_CHECK_CONFIG
+                    ? "--check-config"
+                    : (mode == PS_MODE_TEST_ALERT ? "--test-alert"
+                                                  : "--diagnose-journal"));
         return 1;
     }
 
@@ -248,9 +304,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // The one-shot modes never read the journal, so they do not need the
-    // systemd-journal group.
-    if (mode == PS_MODE_DAEMON && !has_journal_access()) {
+    // The config and alert checks never read the journal, so they do not
+    // need the systemd-journal group; neither does a diagnosis of a journal
+    // directory given on the command line.
+    int needs_journal = mode == PS_MODE_DAEMON ||
+                        (mode == PS_MODE_DIAGNOSE_JOURNAL && !diag.journal_dir);
+    if (needs_journal && !has_journal_access()) {
         const char *user = getenv("USER");
         fprintf(stderr,
                 "pamsignal: current user is not in the systemd-journal "
@@ -262,6 +321,10 @@ int main(int argc, char *argv[]) {
                 user ? user : "(unknown)");
         return 1;
     }
+
+    // The diagnosis reads only the journal: no config, no alert channels.
+    if (mode == PS_MODE_DIAGNOSE_JOURNAL)
+        return ps_journal_diagnose(&diag, stdout);
 
     // Resolve config path to absolute before daemonize calls chdir("/").
     // Failure modes:

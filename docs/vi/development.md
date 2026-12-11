@@ -46,7 +46,7 @@ meson test -C build test_config
 | `test_utils` | `tests/test_utils.c` | PAM message parsing (sshd, sudo, su, login; IPv4/IPv6; session actor), các trường hợp giả mạo field và log injection, kiểm tra IP và port, sanitization, truncation marker, các helper enum-to-string và severity, timestamp ISO-8601 |
 | `test_config` | `tests/test_config.c` | Giá trị mặc định, đọc file, whitespace, giới hạn khoảng giá trị, key không xác định, các token của `enable_notification_type`, `message_style`, `success_after_fail_threshold`, parse CIDR của `trusted_sources`, validator của các kênh (hình dạng token, URL scheme/charset, WhatsApp id), `webhook_auth_header`, kiểm tra file mTLS, từ chối quyền file config |
 | `test_notify` | `tests/test_notify.c` | JSON escaping và UTF-8 không hợp lệ, webhook JSON cho mọi loại sự kiện (actor, label, IPv6), chat text compact và pretty với đầu vào độc hại, payload login-after-failures và test-alert, lọc theo notification type, các nhánh không có kênh và cooldown |
-| `test_journal_watch` | `tests/test_journal_watch.c` | Brute-force tracker (khóa theo IP và theo local sudo/su, hết hạn window, eviction), kiểm tra login-after-failures, trusted source vẫn được theo dõi, `_EXE` allowlist (`ps_is_trusted_exe`) |
+| `test_journal_watch` | `tests/test_journal_watch.c` | Brute-force tracker (khóa theo IP và theo local sudo/su, hết hạn window, eviction), kiểm tra login-after-failures, trusted source vẫn được theo dõi, `_EXE` allowlist (`ps_is_trusted_exe`), startup gate và parse boot ID, các helper chẩn đoán journal (parse cursor, thống kê walk, các nhánh lỗi) |
 | `test_integration` | `tests/test_integration.c` | Toàn bộ pipeline parse, track và format: SSH brute force qua IPv4 và IPv6, local sudo brute force, nhiều IP xen kẽ |
 
 ### Viết test
@@ -215,7 +215,27 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Dùng config file path thay thế |
 | `--check-config` | `-t` | Kiểm tra config file, in ra các kênh đang bật rồi thoát (0 = hợp lệ). Từ chối chạy với quyền root |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát (0 = gửi được hết). Từ chối chạy với quyền root |
+| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal và in ra vị trí đọc, chỉ metadata (0 = ở cuối journal, 3 = sẽ đọc lại entry cũ). `--journal-dir PATH`, `--boot-id ID` và `--start-monotonic USEC` dùng để chạy lại một bố cục đã capture. Từ chối chạy với quyền root |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In hướng dẫn sử dụng rồi thoát |
 
 Hai script tự động hóa các bước kiểm tra thủ công: `test_e2e.sh` chạy binary vừa build dưới user `pamsignal` và tạo sự kiện; `tests/scenario.sh` build và cài `.deb` trên một host Debian/Ubuntu, rồi chạy các kịch bản brute-force sshd và sudo với một mock webhook (script này thay đổi host và sẽ hỏi trước khi bắt đầu).
+
+## Lab bố cục journal
+
+Daemon bắt đầu đọc từ đâu phụ thuộc vào cách libsystemd sắp thứ tự entry giữa các file journal, và điều đó phụ thuộc vào journal của từng host: có những file nào, chúng chứa những boot và sequence number ID nào, đồng hồ đã thay đổi ra sao. Một lỗi khởi động kiểu này (issue #52) không thể tìm ra bằng cách đọc code, và bản sửa không thể kiểm chứng trên máy dev có journal mang hình dạng khác. Lab này đưa máy của người báo lỗi ra khỏi vòng lặp:
+
+1. **Capture.** Người báo lỗi chạy `pamsignal --diagnose-journal` và `journalctl --header` (xem [hướng dẫn deployment](deployment.md#alert-cũ-sau-khi-restart)). Cả hai chỉ sinh ra metadata.
+2. **Rebuild.** `tests/journal_lab/gen_entries.py` ghi các entry tổng hợp với boot ID, thời gian wall-clock và thời gian monotonic tùy chọn, rồi `systemd-journal-remote` biến chúng thành file journal thật. `tests/journal_lab/chain.py` cho các file dùng chung một sequence number ID với sequence number nối tiếp nhau, giống như journald làm qua các lần rotate và restart sạch.
+3. **Replay.** `pamsignal --diagnose-journal --journal-dir DIR --boot-id ID --start-monotonic USEC` chạy đúng chuỗi match, bước seek và bước kiểm tra lúc khởi động của daemon trên thư mục đó, như thể nó khởi động trong boot `ID` tại uptime `USEC` micro giây.
+4. **Pin.** Thêm bố cục vào `tests/journal_lab/run.sh`, sửa code cho tới khi verdict là `CLEAN`, rồi giữ nó ở đó làm regression check.
+
+```bash
+meson compile -C build
+tests/journal_lab/run.sh            # cần python3 và systemd-journal-remote; không chạy bằng root
+tests/journal_lab/run.sh --strict   # fail cả với những bố cục còn đánh dấu "known"
+```
+
+`run.sh` đi kèm hai bố cục đối chứng phải luôn `CLEAN`, và một bố cục tái hiện đúng dấu hiệu của issue #52 trên systemd 252: một lần khởi động lại giữ nguyên boot ID trong khi monotonic clock chạy lại từ 0. libsystemd so sánh entry theo sequence number trong cùng một chuỗi file và theo thời gian monotonic giữa các chuỗi; trên bố cục đó hai cách so sánh mâu thuẫn nhau, và kết quả phụ thuộc vào thứ tự thư mục liệt kê các file. Cùng một bộ entry cho ra `WALK` (hàng nghìn entry bị bỏ qua) hoặc `REPLAY` (đăng nhập cũ bị alert lại) khi đổi tên file, còn một bố cục tương tự nhưng có reboot thật giữa hai lần chạy thì `CLEAN`.
+
+Hãy chạy lab trên đúng phiên bản systemd nêu trong báo cáo. Một container Debian 12 (systemd 252) là đủ, vì không có bước nào cần journald đang chạy.

@@ -177,6 +177,25 @@ body:
       render: text
 
   - type: textarea
+    id: journal_diagnosis
+    attributes:
+      label: Journal diagnosis (old or repeated alerts after a restart)
+      description: |
+        Only if the bug is about alerts for old logins, or about
+        `skipped N journal entries recorded before startup` after a
+        restart, and your build has `--diagnose-journal`:
+        ```
+        sudo -u pamsignal pamsignal --diagnose-journal
+        ```
+        The report is metadata only (journal cursors, boot and sequence
+        IDs, timestamps, PIDs, event types): no message text, user names,
+        addresses or host names. The file list and host facts described
+        in [`docs/deployment.md`](https://github.com/anhtuank7c/pamsignal/blob/main/docs/deployment.md#old-alerts-after-a-restart)
+        let us rebuild your journal layout and test a fix before asking
+        you to try it.
+      render: text
+
+  - type: textarea
     id: drop_ins
     attributes:
       label: Custom systemd unit overrides

@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -544,7 +545,19 @@ static int ps_parse_boot_id(const char *value, sd_id128_t *out) {
     return 0;
 }
 
-static void ps_start_gate_arm(void) {
+// What ps_start_gate_resolve() could not read, for the caller to report.
+typedef struct {
+    int boot_err;    // 0, or the negative errno from the kernel boot ID read
+    int env_err;     // 0, or the negative errno from parsing the env value
+    int env_set;     // 1 when PAMSIGNAL_BOOT_ID is set and non-empty
+    int clock_errno; // 0, or errno from clock_gettime(CLOCK_MONOTONIC)
+} ps_gate_status_t;
+
+// Records the start point (boot ID and monotonic time) in the gate state.
+// Logs nothing: the daemon reports through ps_start_gate_arm(), the
+// read-only diagnosis prints its own findings.
+static void ps_start_gate_resolve(ps_gate_status_t *st) {
+    memset(st, 0, sizeof(*st));
     start_gate_armed = 0;
     start_boot_known = 0;
     stale_skipped = 0;
@@ -557,37 +570,49 @@ static void ps_start_gate_arm(void) {
         start_boot_known = 1;
     } else {
         const char *env = getenv(PS_BOOT_ID_ENV);
-        int e = ps_parse_boot_id(env, &start_boot_id);
-        if (e == 0) {
+        st->boot_err = r;
+        st->env_set = env && env[0] != '\0';
+        st->env_err = ps_parse_boot_id(env, &start_boot_id);
+        if (st->env_err == 0)
             start_boot_known = 1;
-        } else if (env && env[0] != '\0') {
-            sd_journal_print(LOG_WARNING,
-                             "pamsignal: ignoring malformed " PS_BOOT_ID_ENV
-                             " (%s), startup gate compares monotonic time "
-                             "only",
-                             strerror(-e));
-        } else {
-            sd_journal_print(
-                LOG_WARNING,
-                "pamsignal: boot ID unavailable (%s) and " PS_BOOT_ID_ENV
-                " unset, startup gate compares monotonic time "
-                "only",
-                strerror(-r));
-        }
     }
 
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        sd_journal_print(LOG_WARNING,
-                         "pamsignal: cannot read monotonic clock, startup "
-                         "gate disabled: %s",
-                         strerror(errno));
+        st->clock_errno = errno;
         return;
     }
 
     start_mono_usec =
         ((uint64_t)ts.tv_sec * 1000000ULL) + ((uint64_t)ts.tv_nsec / 1000ULL);
     start_gate_armed = 1;
+}
+
+static void ps_start_gate_arm(void) {
+    ps_gate_status_t st;
+    ps_start_gate_resolve(&st);
+
+    if (!start_boot_known && st.env_set) {
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: ignoring malformed " PS_BOOT_ID_ENV
+                         " (%s), startup gate compares monotonic time "
+                         "only",
+                         strerror(-st.env_err));
+    } else if (!start_boot_known) {
+        sd_journal_print(
+            LOG_WARNING,
+            "pamsignal: boot ID unavailable (%s) and " PS_BOOT_ID_ENV
+            " unset, startup gate compares monotonic time "
+            "only",
+            strerror(-st.boot_err));
+    }
+
+    if (st.clock_errno != 0) {
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: cannot read monotonic clock, startup "
+                         "gate disabled: %s",
+                         strerror(st.clock_errno));
+    }
 }
 
 // Returns 1 when the current journal entry predates daemon start and must
@@ -606,23 +631,49 @@ static int ps_entry_is_stale(sd_journal *j) {
                                    start_mono_usec);
 }
 
-static void ps_process_entry(sd_journal *j) {
+// Copies the value of journal field `name` on the current entry into buf
+// as a NUL-terminated string, truncating to fit. Returns 0 on success, -1
+// when the field is absent or malformed.
+static int ps_entry_field(sd_journal *j, const char *name, char *buf,
+                          size_t size) {
     const void *data;
     size_t length;
 
-    if (ps_entry_is_stale(j)) {
-        stale_skipped++;
-        return;
-    }
+    if (!buf || size == 0)
+        return -1;
+    buf[0] = '\0';
+
+    if (sd_journal_get_data(j, name, &data, &length) != 0)
+        return -1;
+
+    const char *val = ps_field_value(data, length);
+    if (!val)
+        return -1;
+
+    size_t vlen = length - (size_t)(val - (const char *)data);
+    if (vlen >= size)
+        vlen = size - 1;
+    memcpy(buf, val, vlen);
+    buf[vlen] = '\0';
+    return 0;
+}
+
+// Reads the auth event carried by the current journal entry. Returns 1 and
+// fills *event when the entry parses as an auth event written by a trusted
+// executable, 0 when it is not an auth event, and -1 when it parses but
+// the source executable is missing or not on the allowlist.
+static int ps_entry_read_event(sd_journal *j, ps_pam_event_t *event) {
+    const void *data;
+    size_t length;
 
     // Extract MESSAGE field
     int r = sd_journal_get_data(j, "MESSAGE", &data, &length);
     if (r < 0)
-        return;
+        return 0;
 
     const char *msg_val = ps_field_value(data, length);
     if (!msg_val)
-        return;
+        return 0;
 
     // Copy message to null-terminated buffer
     size_t msg_len = length - (size_t)(msg_val - (const char *)data);
@@ -633,9 +684,8 @@ static void ps_process_entry(sd_journal *j) {
     message[msg_len] = '\0';
 
     // Parse the message
-    ps_pam_event_t event;
-    if (ps_parse_message(message, &event) != PS_OK)
-        return;
+    if (ps_parse_message(message, event) != PS_OK)
+        return 0;
 
     // Extract additional metadata into null-terminated buffers
     char fieldbuf[256];
@@ -654,68 +704,113 @@ static void ps_process_entry(sd_journal *j) {
             fieldbuf[vlen] = '\0';
 
             if (!ps_is_trusted_exe(fieldbuf)) {
-                return;
+                return -1;
             }
         }
     } else {
         // If _EXE is missing entirely, this is likely spoofed from /dev/log.
+        return -1;
+    }
+
+    if (ps_entry_field(j, "_PID", fieldbuf, sizeof(fieldbuf)) == 0) {
+        char *end;
+        errno = 0;
+        long pid_val = strtol(fieldbuf, &end, 10);
+        if (end != fieldbuf && errno != ERANGE && pid_val >= 0 &&
+            pid_val <= INT_MAX)
+            event->pid = (pid_t)pid_val;
+    }
+
+    if (ps_entry_field(j, "_UID", fieldbuf, sizeof(fieldbuf)) == 0) {
+        char *end;
+        errno = 0;
+        long uid_val = strtol(fieldbuf, &end, 10);
+        if (end != fieldbuf && errno != ERANGE && uid_val >= 0 &&
+            uid_val <= INT_MAX)
+            event->uid = (uid_t)uid_val;
+    }
+
+    if (ps_entry_field(j, "_HOSTNAME", event->hostname,
+                       sizeof(event->hostname)) == 0) {
+        // Sanitize control characters
+        for (char *c = event->hostname; *c; c++) {
+            if (*c < 0x20 || *c == 0x7f)
+                *c = '?';
+        }
+    }
+
+    sd_journal_get_realtime_usec(j, &event->timestamp_usec);
+    return 1;
+}
+
+static void ps_process_entry(sd_journal *j) {
+    if (ps_entry_is_stale(j)) {
+        stale_skipped++;
         return;
     }
 
-    if (sd_journal_get_data(j, "_PID", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t vlen = length - (size_t)(val - (const char *)data);
-            if (vlen >= sizeof(fieldbuf))
-                vlen = sizeof(fieldbuf) - 1;
-            memcpy(fieldbuf, val, vlen);
-            fieldbuf[vlen] = '\0';
-            char *end;
-            errno = 0;
-            long pid_val = strtol(fieldbuf, &end, 10);
-            if (end != fieldbuf && errno != ERANGE && pid_val >= 0 &&
-                pid_val <= INT_MAX)
-                event.pid = (pid_t)pid_val;
-        }
-    }
-
-    if (sd_journal_get_data(j, "_UID", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t vlen = length - (size_t)(val - (const char *)data);
-            if (vlen >= sizeof(fieldbuf))
-                vlen = sizeof(fieldbuf) - 1;
-            memcpy(fieldbuf, val, vlen);
-            fieldbuf[vlen] = '\0';
-            char *end;
-            errno = 0;
-            long uid_val = strtol(fieldbuf, &end, 10);
-            if (end != fieldbuf && errno != ERANGE && uid_val >= 0 &&
-                uid_val <= INT_MAX)
-                event.uid = (uid_t)uid_val;
-        }
-    }
-
-    if (sd_journal_get_data(j, "_HOSTNAME", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t hlen = length - (size_t)(val - (const char *)data);
-            if (hlen >= sizeof(event.hostname))
-                hlen = sizeof(event.hostname) - 1;
-            memcpy(event.hostname, val, hlen);
-            event.hostname[hlen] = '\0';
-            // Sanitize control characters
-            for (char *c = event.hostname; *c; c++) {
-                if (*c < 0x20 || *c == 0x7f)
-                    *c = '?';
-            }
-        }
-    }
-
-    sd_journal_get_realtime_usec(j, &event.timestamp_usec);
+    ps_pam_event_t event;
+    if (ps_entry_read_event(j, &event) != 1)
+        return;
 
     ps_log_event(&event);
     ps_dispatch_event(&event);
+}
+
+// Builds the daemon's match chain on j: any of the PAM-stack identifiers
+// or SSH units, restricted to the current boot when the start boot ID is
+// known. Call after ps_start_gate_arm(). Returns 0 or a negative errno.
+static int ps_journal_add_matches(sd_journal *j) {
+    // Include both sshd and sshd-session (newer OpenSSH splits them),
+    // and both ssh.service (Ubuntu/Debian) and sshd.service (Fedora/RHEL).
+    sd_journal_add_match(j, "SYSLOG_IDENTIFIER=sshd", 0);
+    sd_journal_add_disjunction(j);
+    sd_journal_add_match(j, "SYSLOG_IDENTIFIER=sshd-session", 0);
+    sd_journal_add_disjunction(j);
+    sd_journal_add_match(j, "SYSLOG_IDENTIFIER=sudo", 0);
+    sd_journal_add_disjunction(j);
+    sd_journal_add_match(j, "SYSLOG_IDENTIFIER=su", 0);
+    sd_journal_add_disjunction(j);
+    sd_journal_add_match(j, "SYSLOG_IDENTIFIER=login", 0);
+    sd_journal_add_disjunction(j);
+    sd_journal_add_match(j, "_SYSTEMD_UNIT=sshd.service", 0);
+    sd_journal_add_disjunction(j);
+    sd_journal_add_match(j, "_SYSTEMD_UNIT=ssh.service", 0);
+
+    // Restrict the chain to the current boot: (identifiers) AND _BOOT_ID.
+    // Entries from earlier boots can never be new, and dropping them here
+    // keeps a large multi-boot journal from being walked on every restart.
+    if (!start_boot_known)
+        return 0;
+
+    char boot_str[SD_ID128_STRING_MAX];
+    char boot_match[sizeof("_BOOT_ID=") + SD_ID128_STRING_MAX];
+    sd_id128_to_string(start_boot_id, boot_str);
+    int n = snprintf(boot_match, sizeof(boot_match), "_BOOT_ID=%s", boot_str);
+    if (n <= 0 || (size_t)n >= sizeof(boot_match))
+        return 0;
+
+    int r = sd_journal_add_conjunction(j);
+    if (r >= 0)
+        r = sd_journal_add_match(j, boot_match, 0);
+    return r < 0 ? r : 0;
+}
+
+// Positions j on the last matching entry, so the first next() returns the
+// first entry written after startup. Returns the seek_tail() result;
+// *prev_rc receives the previous() result (1 = stepped onto an entry).
+//
+// Seek only after the match chain is complete: sd_journal_add_match()
+// detaches the current read position, and seeking first made a restart
+// replay old matching entries (issue #52).
+static int ps_journal_seek_start(sd_journal *j, int *prev_rc) {
+    int r = sd_journal_seek_tail(j);
+    if (r < 0)
+        return r;
+
+    // seek_tail leaves the cursor after the last entry: step back onto it.
+    *prev_rc = sd_journal_previous(j);
+    return r;
 }
 
 // --- Public API ---
@@ -730,53 +825,19 @@ int ps_journal_watch_init(sd_journal **j) {
 
     // Record the start point before positioning, so anything already in
     // the journal when we seek is older than the gate. This also resolves
-    // the boot ID used for the _BOOT_ID match below.
+    // the boot ID used for the _BOOT_ID match.
     ps_start_gate_arm();
 
-    // Add filters: match any of these syslog identifiers.
-    // Include both sshd and sshd-session (newer OpenSSH splits them),
-    // and both ssh.service (Ubuntu/Debian) and sshd.service (Fedora/RHEL).
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=sshd", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=sshd-session", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=sudo", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=su", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=login", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "_SYSTEMD_UNIT=sshd.service", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "_SYSTEMD_UNIT=ssh.service", 0);
-
-    // Restrict the chain to the current boot: (identifiers) AND _BOOT_ID.
-    // Entries from earlier boots can never be new, and dropping them here
-    // keeps a large multi-boot journal from being walked on every restart.
-    if (start_boot_known) {
-        char boot_str[SD_ID128_STRING_MAX];
-        char boot_match[sizeof("_BOOT_ID=") + SD_ID128_STRING_MAX];
-        sd_id128_to_string(start_boot_id, boot_str);
-        int n =
-            snprintf(boot_match, sizeof(boot_match), "_BOOT_ID=%s", boot_str);
-        if (n > 0 && (size_t)n < sizeof(boot_match)) {
-            r = sd_journal_add_conjunction(*j);
-            if (r >= 0)
-                r = sd_journal_add_match(*j, boot_match, 0);
-            if (r < 0) {
-                sd_journal_print(LOG_ERR,
-                                 "pamsignal: failed to add boot match: %s",
-                                 strerror(-r));
-                sd_journal_close(*j);
-                return PS_ERR_JOURNAL;
-            }
-        }
+    r = ps_journal_add_matches(*j);
+    if (r < 0) {
+        sd_journal_print(LOG_ERR, "pamsignal: failed to add boot match: %s",
+                         strerror(-r));
+        sd_journal_close(*j);
+        return PS_ERR_JOURNAL;
     }
 
-    // Seek only after the match chain is complete: sd_journal_add_match()
-    // detaches the current read position, and seeking first made a restart
-    // replay old matching entries (issue #52).
-    r = sd_journal_seek_tail(*j);
+    int prev_rc = 0;
+    r = ps_journal_seek_start(*j, &prev_rc);
     if (r < 0) {
         sd_journal_print(LOG_ERR, "pamsignal: failed to seek to tail: %s",
                          strerror(-r));
@@ -784,14 +845,10 @@ int ps_journal_watch_init(sd_journal **j) {
         return PS_ERR_JOURNAL;
     }
 
-    // seek_tail leaves the cursor after the last entry. Step back onto the
-    // last matching entry so the first next() in the event loop returns
-    // the first entry written after startup.
-    r = sd_journal_previous(*j);
-    if (r < 0) {
+    if (prev_rc < 0) {
         sd_journal_print(LOG_WARNING,
                          "pamsignal: failed to step back in journal: %s",
-                         strerror(-r));
+                         strerror(-prev_rc));
         // Non-fatal: the startup gate still filters older entries
     }
 
@@ -870,4 +927,623 @@ void ps_journal_watch_cleanup(sd_journal *j) {
     fail_table = NULL;
     fail_table_count = 0;
     fail_table_capacity = 0;
+}
+
+// --- Journal diagnosis (--diagnose-journal) ---------------------------
+//
+// A read-only rehearsal of daemon startup: same match chain, same seek,
+// same startup gate, but nothing is logged to the journal and nothing is
+// dispatched. It reports where the read position landed and what the first
+// drain of the event loop would have walked, which is the evidence needed
+// to explain a replay on restart (issue #52) without guessing.
+//
+// Output is metadata only: cursors, boot and sequence IDs, timestamps,
+// PIDs, identifier names from the match list and parsed event types. It
+// never prints message text, user names, addresses or host names, so the
+// report can be pasted into a public issue as is.
+
+#define PS_DIAG_MAX_GROUPS 64
+#define PS_DIAG_MAX_PASSED 40
+#define PS_DIAG_EDGE       3
+#define PS_DIAG_CURSOR_MAX 192
+// An entry that passes the gate but is this much older than startup by wall
+// clock was recorded before startup: the gate let a replay through.
+#define PS_DIAG_OLD_SLACK_USEC (5ULL * 1000000ULL)
+
+typedef struct {
+    sd_id128_t seqnum_id;
+    sd_id128_t boot_id;
+    uint64_t seqnum;
+    uint64_t monotonic;
+    uint64_t realtime;
+} ps_cursor_info_t;
+
+static int ps_parse_hex_u64(const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0')
+        return -EINVAL;
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 16);
+    if (errno == ERANGE || end == s || *end != '\0')
+        return -EINVAL;
+
+    *out = (uint64_t)v;
+    return 0;
+}
+
+// Splits a journal cursor ("s=<seqnum id>;i=<seqnum>;b=<boot id>;
+// m=<monotonic>;t=<realtime>;x=<hash>", numbers in hex) into its parts.
+// Returns 0 when all five positional parts were present and well formed.
+static int ps_cursor_parse(const char *cursor, ps_cursor_info_t *out) {
+    if (!cursor || !out)
+        return -EINVAL;
+
+    memset(out, 0, sizeof(*out));
+    unsigned seen = 0;
+
+    for (const char *p = cursor; *p != '\0';) {
+        const char *sep = strchr(p, ';');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        char val[40];
+
+        if (len >= 3 && p[1] == '=' && len - 2 < sizeof(val)) {
+            memcpy(val, p + 2, len - 2);
+            val[len - 2] = '\0';
+
+            switch (p[0]) {
+            case 's':
+                if (sd_id128_from_string(val, &out->seqnum_id) >= 0)
+                    seen |= 1U;
+                break;
+            case 'b':
+                if (sd_id128_from_string(val, &out->boot_id) >= 0)
+                    seen |= 2U;
+                break;
+            case 'i':
+                if (ps_parse_hex_u64(val, &out->seqnum) == 0)
+                    seen |= 4U;
+                break;
+            case 'm':
+                if (ps_parse_hex_u64(val, &out->monotonic) == 0)
+                    seen |= 8U;
+                break;
+            case 't':
+                if (ps_parse_hex_u64(val, &out->realtime) == 0)
+                    seen |= 16U;
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (!sep)
+            break;
+        p = sep + 1;
+    }
+
+    return seen == 31U ? 0 : -EINVAL;
+}
+
+// a - b as a signed value, saturating instead of overflowing: the stamps
+// come from journal files, which --journal-dir lets the caller choose.
+static int64_t ps_usec_diff(uint64_t a, uint64_t b) {
+    if (a >= b) {
+        uint64_t d = a - b;
+        return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
+    }
+
+    uint64_t d = b - a;
+    return d > (uint64_t)INT64_MAX ? INT64_MIN : -(int64_t)d;
+}
+
+// Formats a realtime stamp as UTC ISO 8601. buf must hold 21 bytes.
+static void ps_diag_time(uint64_t usec, char *buf, size_t size) {
+    time_t secs = (time_t)(usec / 1000000ULL);
+    struct tm tm;
+
+    if (size == 0)
+        return;
+    if (!gmtime_r(&secs, &tm) ||
+        strftime(buf, size, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
+        snprintf(buf, size, "?");
+}
+
+// Formats a run start (realtime minus monotonic, may be negative on a
+// machine whose wall clock was never set).
+static void ps_diag_run_time(int64_t usec, char *buf, size_t size) {
+    if (usec < 0)
+        snprintf(buf, size, "before-1970");
+    else
+        ps_diag_time((uint64_t)usec, buf, size);
+}
+
+static uint64_t ps_clock_usec(clockid_t clock) {
+    struct timespec ts;
+    if (clock_gettime(clock, &ts) != 0)
+        return 0;
+    return ((uint64_t)ts.tv_sec * 1000000ULL) +
+           ((uint64_t)ts.tv_nsec / 1000ULL);
+}
+
+// One (sequence ID, boot ID) pair seen during the walk. Entries of one
+// journald run in one boot share both; a second pair means the walk
+// crossed into another file chain or another boot.
+typedef struct {
+    sd_id128_t seqnum_id;
+    sd_id128_t boot_id;
+    unsigned long count;
+    unsigned long passed;
+    uint64_t seqnum_min, seqnum_max;
+    uint64_t mono_min, mono_max;
+    uint64_t rt_min, rt_max;
+    // Realtime minus monotonic: the wall-clock time at which the entry's
+    // monotonic clock read zero. Constant for one run of the system (it
+    // only moves when the wall clock is stepped), so a wide range inside
+    // one boot ID means that boot ID covers more than one run.
+    int64_t run_min, run_max;
+} ps_diag_group_t;
+
+typedef struct {
+    unsigned long walked;
+    unsigned long other_boot;
+    unsigned long older_mono;
+    unsigned long passed;
+    unsigned long passed_old;
+    unsigned long passed_events;
+    unsigned long mono_errors;
+    unsigned long cursor_errors;
+    unsigned long rt_backsteps;
+    unsigned long mono_backsteps;
+    unsigned long seqnum_backsteps;
+    unsigned long groups_dropped;
+    ps_diag_group_t groups[PS_DIAG_MAX_GROUPS];
+    int group_count;
+    ps_cursor_info_t prev;
+    int have_prev;
+    char last[PS_DIAG_EDGE][PS_DIAG_CURSOR_MAX];
+} ps_diag_walk_t;
+
+// Wall-clock time (usec) at which the entry's monotonic clock read zero.
+static int64_t ps_cursor_run_start(const ps_cursor_info_t *ci) {
+    return ps_usec_diff(ci->realtime, ci->monotonic);
+}
+
+static ps_diag_group_t *ps_diag_group(ps_diag_walk_t *w,
+                                      const ps_cursor_info_t *ci) {
+    for (int i = 0; i < w->group_count; i++) {
+        if (sd_id128_equal(w->groups[i].seqnum_id, ci->seqnum_id) &&
+            sd_id128_equal(w->groups[i].boot_id, ci->boot_id))
+            return &w->groups[i];
+    }
+
+    if (w->group_count >= PS_DIAG_MAX_GROUPS)
+        return NULL;
+
+    ps_diag_group_t *g = &w->groups[w->group_count++];
+    memset(g, 0, sizeof(*g));
+    g->seqnum_id = ci->seqnum_id;
+    g->boot_id = ci->boot_id;
+    g->seqnum_min = g->seqnum_max = ci->seqnum;
+    g->mono_min = g->mono_max = ci->monotonic;
+    g->rt_min = g->rt_max = ci->realtime;
+    g->run_min = g->run_max = ps_cursor_run_start(ci);
+    return g;
+}
+
+// Folds one walked entry into the walk statistics. Returns the entry's
+// group, or NULL when the group table is full.
+static ps_diag_group_t *ps_diag_account(ps_diag_walk_t *w,
+                                        const ps_cursor_info_t *ci) {
+    if (w->have_prev) {
+        if (ci->realtime < w->prev.realtime)
+            w->rt_backsteps++;
+        if (sd_id128_equal(ci->boot_id, w->prev.boot_id) &&
+            ci->monotonic < w->prev.monotonic)
+            w->mono_backsteps++;
+        if (sd_id128_equal(ci->seqnum_id, w->prev.seqnum_id) &&
+            ci->seqnum < w->prev.seqnum)
+            w->seqnum_backsteps++;
+    }
+    w->prev = *ci;
+    w->have_prev = 1;
+
+    ps_diag_group_t *g = ps_diag_group(w, ci);
+    if (!g) {
+        w->groups_dropped++;
+        return NULL;
+    }
+
+    g->count++;
+    if (ci->seqnum < g->seqnum_min)
+        g->seqnum_min = ci->seqnum;
+    if (ci->seqnum > g->seqnum_max)
+        g->seqnum_max = ci->seqnum;
+    if (ci->monotonic < g->mono_min)
+        g->mono_min = ci->monotonic;
+    if (ci->monotonic > g->mono_max)
+        g->mono_max = ci->monotonic;
+    if (ci->realtime < g->rt_min)
+        g->rt_min = ci->realtime;
+    if (ci->realtime > g->rt_max)
+        g->rt_max = ci->realtime;
+    int64_t run = ps_cursor_run_start(ci);
+    if (run < g->run_min)
+        g->run_min = run;
+    if (run > g->run_max)
+        g->run_max = run;
+    return g;
+}
+
+// Prints the cursor of the current entry with its wall-clock age, or a
+// placeholder when there is no current entry.
+static void ps_diag_print_position(FILE *out, sd_journal *j, const char *label,
+                                   uint64_t now_rt, uint64_t now_mono,
+                                   ps_cursor_info_t *ci_out, int *have_out) {
+    char *cursor = NULL;
+    ps_cursor_info_t ci;
+
+    *have_out = 0;
+    if (sd_journal_get_cursor(j, &cursor) < 0 || !cursor) {
+        fprintf(out, "%s.cursor: none\n", label);
+        return;
+    }
+
+    fprintf(out, "%s.cursor: %s\n", label, cursor);
+    if (ps_cursor_parse(cursor, &ci) == 0) {
+        char when[32];
+        ps_diag_time(ci.realtime, when, sizeof(when));
+        fprintf(out, "%s.realtime: %s (%" PRId64 " s before now)\n", label,
+                when, ps_usec_diff(now_rt, ci.realtime) / 1000000);
+        fprintf(out, "%s.monotonic_minus_now_usec: %" PRId64 "\n", label,
+                ps_usec_diff(ci.monotonic, now_mono));
+        ps_diag_run_time(ps_cursor_run_start(&ci), when, sizeof(when));
+        fprintf(out, "%s.run_start: %s\n", label, when);
+        *ci_out = ci;
+        *have_out = 1;
+    }
+    free(cursor);
+}
+
+// Returns 1 when an entry of the gate's boot carries a monotonic stamp
+// later than the gate's start point, which no entry recorded before
+// startup in the same boot can have.
+static int ps_diag_future_stamp(const ps_cursor_info_t *ci) {
+    if (!start_gate_armed || !start_boot_known)
+        return 0;
+    if (!sd_id128_equal(ci->boot_id, start_boot_id))
+        return 0;
+    return ps_usec_diff(ci->monotonic, start_mono_usec) >
+           (int64_t)PS_DIAG_OLD_SLACK_USEC;
+}
+
+static const char *ps_diag_wait_str(int r) {
+    switch (r) {
+    case SD_JOURNAL_NOP:
+        return "NOP";
+    case SD_JOURNAL_APPEND:
+        return "APPEND";
+    case SD_JOURNAL_INVALIDATE:
+        return "INVALIDATE";
+    default:
+        return "error";
+    }
+}
+
+// Reports the identifier only when it is one from the match list, so an
+// unexpected value cannot carry free text into the report.
+static const char *ps_diag_identifier(sd_journal *j) {
+    static const char *const known[] = {"sshd", "sshd-session", "sudo", "su",
+                                        "login"};
+    char ident[64];
+
+    if (ps_entry_field(j, "SYSLOG_IDENTIFIER", ident, sizeof(ident)) != 0)
+        return "none";
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(ident, known[i]) == 0)
+            return known[i];
+    }
+    return "other";
+}
+
+// Describes one entry that passed the startup gate.
+static void ps_diag_print_passed(FILE *out, sd_journal *j, const char *cursor,
+                                 const ps_cursor_info_t *ci, uint64_t start_rt,
+                                 int event_rc, const ps_pam_event_t *event) {
+    char run[32];
+    ps_diag_run_time(ps_cursor_run_start(ci), run, sizeof(run));
+
+    char pid[32];
+    if (ps_entry_field(j, "_PID", pid, sizeof(pid)) != 0 ||
+        strspn(pid, "0123456789") != strlen(pid))
+        snprintf(pid, sizeof(pid), "?");
+
+    fprintf(out,
+            "  pass cursor=%s age_s=%" PRId64 " mono_after_start_usec=%" PRId64
+            " run_start=%s ident=%s pid=%s event=%s source=%s\n",
+            cursor, ps_usec_diff(start_rt, ci->realtime) / 1000000,
+            ps_usec_diff(ci->monotonic, start_mono_usec), run,
+            ps_diag_identifier(j), pid,
+            event_rc != 0 ? ps_event_type_str(event->type) : "none",
+            event_rc == 1 ? "trusted" : (event_rc < 0 ? "untrusted" : "n/a"));
+}
+
+// Drains j the way the event loop does and classifies every entry against
+// the startup gate. static_dir: the journal is a fixed directory, so every
+// entry in it was recorded before "startup".
+static void ps_diag_walk(FILE *out, sd_journal *j, ps_diag_walk_t *w,
+                         uint64_t start_rt, int static_dir) {
+    while (sd_journal_next(j) > 0) {
+        char *cursor = NULL;
+        ps_cursor_info_t ci;
+
+        w->walked++;
+        if (sd_journal_get_cursor(j, &cursor) < 0 || !cursor ||
+            ps_cursor_parse(cursor, &ci) != 0) {
+            w->cursor_errors++;
+            free(cursor);
+            continue;
+        }
+
+        if (w->walked <= PS_DIAG_EDGE)
+            fprintf(out, "  first cursor=%s\n", cursor);
+        snprintf(w->last[w->walked % PS_DIAG_EDGE], PS_DIAG_CURSOR_MAX, "%s",
+                 cursor);
+
+        ps_diag_group_t *g = ps_diag_account(w, &ci);
+
+        // Same decision ps_entry_is_stale() makes, split by reason.
+        uint64_t mono = 0;
+        sd_id128_t boot;
+        int stale = 0;
+        if (sd_journal_get_monotonic_usec(j, &mono, &boot) < 0) {
+            w->mono_errors++;
+        } else if (start_boot_known && !sd_id128_equal(boot, start_boot_id)) {
+            w->other_boot++;
+            stale = 1;
+        } else if (mono < start_mono_usec) {
+            w->older_mono++;
+            stale = 1;
+        }
+
+        if (!stale) {
+            ps_pam_event_t event = {0};
+            int event_rc = ps_entry_read_event(j, &event);
+            int old = static_dir || ps_usec_diff(start_rt, ci.realtime) >
+                                        (int64_t)PS_DIAG_OLD_SLACK_USEC;
+
+            w->passed++;
+            if (g)
+                g->passed++;
+            if (old)
+                w->passed_old++;
+            if (old && event_rc == 1)
+                w->passed_events++;
+            if (w->passed <= PS_DIAG_MAX_PASSED)
+                ps_diag_print_passed(out, j, cursor, &ci, start_rt, event_rc,
+                                     &event);
+        }
+
+        free(cursor);
+    }
+}
+
+static void ps_diag_print_walk(FILE *out, const ps_diag_walk_t *w) {
+    if (w->walked > PS_DIAG_EDGE) {
+        unsigned long n = w->walked < 2UL * PS_DIAG_EDGE
+                              ? w->walked - PS_DIAG_EDGE
+                              : (unsigned long)PS_DIAG_EDGE;
+        for (unsigned long i = n; i > 0; i--)
+            fprintf(out, "  last cursor=%s\n",
+                    w->last[(w->walked - i + 1) % PS_DIAG_EDGE]);
+    }
+    if (w->passed > PS_DIAG_MAX_PASSED)
+        fprintf(out, "  (%lu more passing entries not listed)\n",
+                w->passed - PS_DIAG_MAX_PASSED);
+
+    fprintf(out, "walk.entries: %lu\n", w->walked);
+    fprintf(out, "walk.skipped_other_boot: %lu\n", w->other_boot);
+    fprintf(out, "walk.skipped_older_monotonic: %lu\n", w->older_mono);
+    fprintf(out, "walk.passed_gate: %lu\n", w->passed);
+    fprintf(out, "walk.passed_gate_recorded_before_start: %lu\n",
+            w->passed_old);
+    fprintf(out, "walk.passed_gate_would_alert_again: %lu\n", w->passed_events);
+    fprintf(out, "walk.monotonic_read_errors: %lu\n", w->mono_errors);
+    fprintf(out, "walk.cursor_errors: %lu\n", w->cursor_errors);
+    fprintf(out,
+            "walk.order_backsteps: realtime=%lu monotonic_same_boot=%lu "
+            "seqnum_same_id=%lu\n",
+            w->rt_backsteps, w->mono_backsteps, w->seqnum_backsteps);
+
+    for (int i = 0; i < w->group_count; i++) {
+        const ps_diag_group_t *g = &w->groups[i];
+        char sid[SD_ID128_STRING_MAX], bid[SD_ID128_STRING_MAX];
+        char from[32], to[32], run_from[32], run_to[32];
+        sd_id128_to_string(g->seqnum_id, sid);
+        sd_id128_to_string(g->boot_id, bid);
+        ps_diag_time(g->rt_min, from, sizeof(from));
+        ps_diag_time(g->rt_max, to, sizeof(to));
+        ps_diag_run_time(g->run_min, run_from, sizeof(run_from));
+        ps_diag_run_time(g->run_max, run_to, sizeof(run_to));
+        fprintf(out,
+                "walk.group: seqnum_id=%s boot=%s entries=%lu passed=%lu "
+                "seqnum=%" PRIx64 "..%" PRIx64 " monotonic_usec=%" PRIu64
+                "..%" PRIu64 " realtime=%s..%s run_start=%s..%s\n",
+                sid, bid, g->count, g->passed, g->seqnum_min, g->seqnum_max,
+                g->mono_min, g->mono_max, from, to, run_from, run_to);
+    }
+    if (w->groups_dropped > 0)
+        fprintf(out,
+                "walk.group: (%lu entries in groups beyond the first %d)\n",
+                w->groups_dropped, PS_DIAG_MAX_GROUPS);
+}
+
+static int ps_diag_open(sd_journal **j, const char *dir) {
+    if (dir)
+        return sd_journal_open_directory(j, dir, 0);
+    return sd_journal_open(j, SD_JOURNAL_LOCAL_ONLY);
+}
+
+int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
+    if (!opts || !out)
+        return 1;
+
+    uint64_t now_rt = ps_clock_usec(CLOCK_REALTIME);
+    char when[32];
+    ps_diag_time(now_rt, when, sizeof(when));
+
+    fprintf(out, "pamsignal journal diagnosis (format 1)\n");
+    fprintf(out, "version: %s\n", PAMSIGNAL_VERSION);
+    fprintf(out, "journal: %s\n",
+            opts->journal_dir ? opts->journal_dir : "local");
+    fprintf(out, "clock.realtime: %s (%" PRIu64 " usec)\n", when, now_rt);
+    fprintf(out, "clock.monotonic_usec: %" PRIu64 "\n",
+            ps_clock_usec(CLOCK_MONOTONIC));
+    fprintf(out, "clock.boottime_usec: %" PRIu64 "\n",
+            ps_clock_usec(CLOCK_BOOTTIME));
+    ps_diag_run_time(ps_usec_diff(now_rt, ps_clock_usec(CLOCK_MONOTONIC)), when,
+                     sizeof(when));
+    fprintf(out, "clock.run_start: %s\n", when);
+
+    // Boot ID sources, reported separately because the shipped unit and an
+    // interactive shell see different ones.
+    sd_id128_t kernel_boot;
+    char idbuf[SD_ID128_STRING_MAX];
+    int r = sd_id128_get_boot(&kernel_boot);
+    if (r >= 0)
+        fprintf(out, "boot_id.kernel: %s\n",
+                sd_id128_to_string(kernel_boot, idbuf));
+    else
+        fprintf(out, "boot_id.kernel: unreadable (%s)\n", strerror(-r));
+
+    const char *env = getenv(PS_BOOT_ID_ENV);
+    sd_id128_t env_boot;
+    if (!env || env[0] == '\0')
+        fprintf(out, "boot_id.env: unset\n");
+    else if (ps_parse_boot_id(env, &env_boot) == 0)
+        fprintf(out, "boot_id.env: %s\n", sd_id128_to_string(env_boot, idbuf));
+    else
+        fprintf(out, "boot_id.env: malformed\n");
+
+    // The true end of the journal, from a handle with no matches.
+    sd_journal *tail = NULL;
+    ps_cursor_info_t tail_ci, anchor_ci;
+    int have_tail = 0, have_anchor = 0;
+    r = ps_diag_open(&tail, opts->journal_dir);
+    if (r < 0) {
+        fprintf(out, "error: cannot open journal: %s\n", strerror(-r));
+        return 1;
+    }
+    int seek_rc = sd_journal_seek_tail(tail);
+    int prev_rc = seek_rc < 0 ? seek_rc : sd_journal_previous(tail);
+    fprintf(out, "tail.seek_tail: %d\ntail.previous: %d\n", seek_rc, prev_rc);
+
+    // The daemon's handle: arm the gate, add matches, seek.
+    sd_journal *j = NULL;
+    r = ps_diag_open(&j, opts->journal_dir);
+    if (r < 0) {
+        fprintf(out, "error: cannot open journal: %s\n", strerror(-r));
+        sd_journal_close(tail);
+        return 1;
+    }
+
+    ps_gate_status_t gate_status;
+    ps_start_gate_resolve(&gate_status);
+    if (opts->boot_id) {
+        if (ps_parse_boot_id(opts->boot_id, &start_boot_id) != 0) {
+            fprintf(out, "error: malformed boot ID\n");
+            sd_journal_close(j);
+            sd_journal_close(tail);
+            return 1;
+        }
+        start_boot_known = 1;
+    }
+    if (opts->have_start_mono) {
+        start_mono_usec = opts->start_mono_usec;
+        start_gate_armed = 1;
+    }
+
+    fprintf(out, "gate.armed: %d\n", start_gate_armed);
+    fprintf(out, "gate.boot_id: %s%s\n",
+            start_boot_known ? sd_id128_to_string(start_boot_id, idbuf)
+                             : "unknown",
+            opts->boot_id ? " (given on the command line)" : "");
+    fprintf(out, "gate.start_monotonic_usec: %" PRIu64 "%s\n", start_mono_usec,
+            opts->have_start_mono ? " (given on the command line)" : "");
+
+    ps_diag_print_position(out, tail, "tail", now_rt, start_mono_usec, &tail_ci,
+                           &have_tail);
+    sd_journal_close(tail);
+
+    r = ps_journal_add_matches(j);
+    fprintf(out, "anchor.add_matches: %d\n", r);
+    seek_rc = ps_journal_seek_start(j, &prev_rc);
+    fprintf(out, "anchor.seek_tail: %d\nanchor.previous: %d\n", seek_rc,
+            seek_rc < 0 ? 0 : prev_rc);
+    ps_diag_print_position(out, j, "anchor", now_rt, start_mono_usec,
+                           &anchor_ci, &have_anchor);
+    if (have_tail && have_anchor) {
+        fprintf(out, "anchor.same_seqnum_id_as_tail: %s\n",
+                sd_id128_equal(tail_ci.seqnum_id, anchor_ci.seqnum_id) ? "yes"
+                                                                       : "no");
+        fprintf(out, "anchor.same_boot_as_tail: %s\n",
+                sd_id128_equal(tail_ci.boot_id, anchor_ci.boot_id) ? "yes"
+                                                                   : "no");
+    }
+
+    // Within one boot nothing can be stamped later than the current uptime.
+    // An entry that is means the boot ID outlived a restart (some container
+    // platforms) or the monotonic clock went back: neither the boot ID nor
+    // monotonic time can order such a journal.
+    int tail_future = have_tail && ps_diag_future_stamp(&tail_ci);
+    int anchor_future = have_anchor && ps_diag_future_stamp(&anchor_ci);
+    fprintf(out, "anomaly.stamped_after_current_uptime: tail=%s anchor=%s\n",
+            tail_future ? "yes" : "no", anchor_future ? "yes" : "no");
+
+    // The event loop's first wait returns at once; then it drains.
+    r = sd_journal_wait(j, 0);
+    fprintf(out, "wait.first: %s (%d)\n", ps_diag_wait_str(r), r);
+
+    ps_diag_walk_t *w = calloc(1, sizeof(*w));
+    if (!w) {
+        fprintf(out, "error: out of memory\n");
+        sd_journal_close(j);
+        return 1;
+    }
+
+    fprintf(out, "walk:\n");
+    ps_diag_walk(out, j, w, now_rt, opts->journal_dir != NULL);
+    ps_diag_print_walk(out, w);
+
+    int rc = 0;
+    if (w->passed_old > 0) {
+        fprintf(out,
+                "verdict: REPLAY. %lu entries recorded before startup pass "
+                "the startup gate; %lu of them are auth events that would be "
+                "alerted again.\n",
+                w->passed_old, w->passed_events);
+        rc = 3;
+    } else if (w->walked > w->passed) {
+        fprintf(out,
+                "verdict: WALK. The read position is not at the end of the "
+                "journal: %lu older entries were walked, all dropped by the "
+                "startup gate.\n",
+                w->walked - w->passed);
+        rc = 3;
+    } else if (tail_future || anchor_future) {
+        fprintf(out,
+                "verdict: CLOCK. The journal holds entries of the current "
+                "boot ID stamped later than the current uptime, so the boot "
+                "ID was kept across a restart or the monotonic clock went "
+                "back. The read position cannot be trusted on this "
+                "journal.\n");
+        rc = 3;
+    } else {
+        fprintf(out, "verdict: CLEAN. The daemon would start at the end of "
+                     "the journal.\n");
+    }
+
+    free(w);
+    sd_journal_close(j);
+    return rc;
 }

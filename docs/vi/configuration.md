@@ -266,10 +266,11 @@ Xem [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) 
 | `--config PATH` | `-c PATH` | Sử dụng file config ở đường dẫn tùy chỉnh |
 | `--check-config` | `-t` | Kiểm tra file config, in ra các lỗi (nếu có) rồi thoát |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát |
+| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal mà không gửi gì, in ra vị trí đọc (chỉ metadata) rồi thoát. Xem [Alert cũ sau khi restart](deployment.md#alert-cũ-sau-khi-restart) |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In tóm tắt cách dùng rồi thoát |
 
-Daemon, `--check-config` và `--test-alert` đều từ chối chạy với quyền root; `--version` và `--help` chạy được dưới mọi user. Đường dẫn tương đối sẽ được chuyển thành đường dẫn tuyệt đối trước khi daemonize. Một option không được nhận diện, hoặc `-c` thiếu đường dẫn, là lỗi: pamsignal in ra thông báo và thoát với mã `2` thay vì khởi động.
+Daemon, `--check-config`, `--test-alert` và `--diagnose-journal` đều từ chối chạy với quyền root; `--version` và `--help` chạy được dưới mọi user. Đường dẫn tương đối sẽ được chuyển thành đường dẫn tuyệt đối trước khi daemonize. Một option không được nhận diện, hoặc `-c` thiếu đường dẫn, là lỗi: pamsignal in ra thông báo và thoát với mã `2` thay vì khởi động.
 
 ## Kiểm tra config và thử cảnh báo
 

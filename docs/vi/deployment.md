@@ -240,6 +240,35 @@ sudo systemctl daemon-reload
 
 Nếu bạn đã cấu hình lại build với `--prefix=/usr --sysconfdir=/etc` để phản chiếu bố cục package, hãy thay `/usr/local/bin`, `/usr/local/lib/systemd/system`, `/usr/local/share/man/man8`, `/usr/local/share/man/man5` và `/usr/local/etc/pamsignal` bằng các đường dẫn `/usr/...` và `/etc/...` tương ứng.
 
+## Alert cũ sau khi restart
+
+Nếu sau một lần restart, daemon gửi alert cho những lần đăng nhập đã xảy ra từ lâu, hoặc journal có dòng `pamsignal: skipped N journal entries recorded before startup` với `N` lớn ở mỗi lần restart, thì vị trí đọc của daemon đã không nằm ở cuối journal. Vị trí đó phụ thuộc vào cách libsystemd sắp thứ tự entry giữa các file journal trên host, nên nguyên nhân nằm ở bố cục của journal (có những file nào, những boot nào, đồng hồ đã thay đổi ra sao), không nằm ở config alert.
+
+`--diagnose-journal` diễn tập lại quá trình khởi động mà không gửi hay ghi log gì, rồi in ra những gì daemon lẽ ra sẽ đọc:
+
+```bash
+sudo -u pamsignal pamsignal --diagnose-journal > pamsignal-journal.txt
+tail -n 1 pamsignal-journal.txt
+```
+
+| Verdict | Ý nghĩa | Exit status |
+|---------|---------|-------------|
+| `CLEAN` | Vị trí đọc nằm ở cuối journal | `0` |
+| `WALK` | Các entry cũ bị duyệt lại khi khởi động; bước kiểm tra lúc khởi động loại bỏ hết | `3` |
+| `REPLAY` | Có entry được ghi trước lúc khởi động lọt qua bước kiểm tra và sẽ bị alert lại | `3` |
+| `CLOCK` | Có entry mang boot ID hiện tại nhưng được đóng dấu muộn hơn uptime hiện tại: boot ID được giữ nguyên qua một lần khởi động lại, hoặc monotonic clock đã lùi | `3` |
+
+Báo cáo chỉ chứa metadata: journal cursor (sequence ID, boot ID, timestamp), PID, tên identifier trong bộ lọc của chính daemon và loại sự kiện đã parse. Nó không bao giờ in nội dung message, tên user, địa chỉ hay hostname, nên có thể đính kèm nguyên vẹn vào bug report. Hai lệnh nữa sẽ hoàn thiện bức tranh. Lệnh đầu liệt kê mọi file journal kèm boot ID, sequence number ID và khoảng thời gian, với machine ID đã được che:
+
+```bash
+sudo journalctl --header \
+  | grep -E '^(File path|Boot ID|Sequential number ID|State|Head sequential number|Tail sequential number|Head realtime timestamp|Tail realtime timestamp|Tail monotonic timestamp|Entry objects):' \
+  | sed -E 's#/[0-9a-f]{32}/#/MACHINE-ID/#' > pamsignal-journal-files.txt
+{ systemd-detect-virt; cat /proc/uptime; journalctl --list-boots | tail -n 5; } > pamsignal-host.txt 2>&1
+```
+
+Hãy đính kèm ba file này vào issue. Từ chúng, bố cục journal có thể được dựng lại và chạy lại offline (xem [lab bố cục journal](development.md#lab-bố-cục-journal)), nên bản sửa được kiểm chứng trên đúng bố cục của bạn trước khi bạn được nhờ thử.
+
 ## Mức dùng bộ nhớ và dung lượng journal
 
 Bản thân PAMSignal rất nhẹ: bộ nhớ riêng (anonymous) dưới 1 MiB, phần lớn RSS là thư viện dùng chung. Có hai thứ khác cũng được tính vào các con số bộ nhớ của service (`MemoryCurrent`, dòng `Memory:` trong `systemctl status pamsignal`):

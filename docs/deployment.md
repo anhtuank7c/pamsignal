@@ -240,6 +240,35 @@ sudo systemctl daemon-reload
 
 If you reconfigured the build with `--prefix=/usr --sysconfdir=/etc` to mirror the packaged layout, replace `/usr/local/bin`, `/usr/local/lib/systemd/system`, `/usr/local/share/man/man8`, `/usr/local/share/man/man5`, and `/usr/local/etc/pamsignal` with their `/usr/...` and `/etc/...` counterparts.
 
+## Old alerts after a restart
+
+If a restart sends alerts for logins that happened long ago, or the journal shows `pamsignal: skipped N journal entries recorded before startup` with a large `N` on every restart, the daemon's read position did not land at the end of the journal. Where it lands depends on how libsystemd orders entries across the journal files of that host, so the cause is in the layout of the journal (which files, which boots, what the clocks did), not in the alert config.
+
+`--diagnose-journal` rehearses a startup without sending or logging anything, and prints what the daemon would have read:
+
+```bash
+sudo -u pamsignal pamsignal --diagnose-journal > pamsignal-journal.txt
+tail -n 1 pamsignal-journal.txt
+```
+
+| Verdict | Meaning | Exit status |
+|---------|---------|-------------|
+| `CLEAN` | The read position is at the end of the journal | `0` |
+| `WALK` | Older entries are walked on startup; the startup check drops all of them | `3` |
+| `REPLAY` | Entries recorded before startup pass the startup check and would be alerted again | `3` |
+| `CLOCK` | Entries of the current boot ID are stamped later than the current uptime: the boot ID was kept across a restart, or the monotonic clock went back | `3` |
+
+The report holds metadata only: journal cursors (sequence IDs, boot IDs, timestamps), PIDs, identifier names from the daemon's own filter and parsed event types. It never prints message text, user names, addresses or host names, so it can be attached to a bug report as is. Two more commands complete the picture. The first lists every journal file with its boot ID, sequence number ID and time range, with the machine ID masked:
+
+```bash
+sudo journalctl --header \
+  | grep -E '^(File path|Boot ID|Sequential number ID|State|Head sequential number|Tail sequential number|Head realtime timestamp|Tail realtime timestamp|Tail monotonic timestamp|Entry objects):' \
+  | sed -E 's#/[0-9a-f]{32}/#/MACHINE-ID/#' > pamsignal-journal-files.txt
+{ systemd-detect-virt; cat /proc/uptime; journalctl --list-boots | tail -n 5; } > pamsignal-host.txt 2>&1
+```
+
+Attach the three files to the issue. With them the layout can be rebuilt and replayed offline (see the [journal layout lab](development.md#journal-layout-lab)), so a fix is tested against your layout before you are asked to try it.
+
 ## Memory usage and journal size
 
 PAMSignal itself is small: its private (anonymous) memory stays under 1 MiB, and most of its RSS is shared libraries. Two other things show up in the service's memory figures (`MemoryCurrent`, the `Memory:` line of `systemctl status pamsignal`):
