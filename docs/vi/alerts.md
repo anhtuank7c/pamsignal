@@ -199,6 +199,7 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f3b",
     "action": "login_failure",
     "category": ["authentication"],
     "kind": "event",
@@ -225,12 +226,15 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 
 *(Lưu ý: Object `labels` chỉ được đưa vào nếu bạn đã định nghĩa `provider` hoặc `service_name` trong `pamsignal.conf`)*
 
+`event.id` định danh sự kiện. Nếu cùng một sự kiện bị gửi hai lần, ví dụ khi một lần restart đọc lại entry journal cũ, cả hai bản đều có cùng `event.id`, nên receiver lưu trường này với ràng buộc unique có thể bỏ qua bản lặp. ID là duy nhất trong journal của một host; receiver nhận từ nhiều host nên đặt ràng buộc là `(host.hostname, event.id)`, vì các máy chủ clone từ một image đã có sẵn file journal sẽ tiếp tục cùng một chuỗi sequence của journal. ID được tạo từ vị trí của sự kiện trong journal và không chứa thông tin gì về bản thân sự kiện ([kiến trúc](architecture.md#các-trường-journal-có-cấu-trúc)).
+
 **Sự kiện session** (không có `source.*` vì đây không phải sự kiện mạng). `pamsignal.actor` chỉ có mặt ở `session_opened` khi biết được actor (xem [Định dạng văn bản chat](#định-dạng-văn-bản-chat)):
 
 ```json
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f40",
     "action": "session_opened",
     "category": ["authentication", "session"],
     "kind": "event",
@@ -253,6 +257,7 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f47-bf",
     "action": "brute_force_detected",
     "category": ["authentication", "intrusion_detection"],
     "kind": "alert",
@@ -279,6 +284,7 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f4c-bf",
     "action": "brute_force_detected",
     "category": ["authentication", "intrusion_detection"],
     "kind": "alert",
@@ -305,6 +311,7 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 {
   "@timestamp": "2026-03-29T14:24:10+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f52-laf",
     "action": "login_after_failures",
     "category": ["authentication", "intrusion_detection"],
     "kind": "alert",
@@ -424,6 +431,7 @@ Cột cuối cùng là token cần liệt kê trong `enable_notification_type` �
 | Đường dẫn | Kiểu | Có mặt trong | Mô tả |
 |---|---|---|---|
 | `@timestamp` | string | Tất cả | ISO 8601 với timezone offset |
+| `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại). Trùng với trường journal `EVENT_ID` |
 | `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, hoặc `test_alert` |
 | `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"` |
 | `event.kind` | string | Tất cả | `"event"` cho quan sát và test alert, `"alert"` cho brute-force và login-after-failures |

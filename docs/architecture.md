@@ -99,16 +99,29 @@ Every entry is written with `SYSLOG_IDENTIFIER=pamsignal` and a human-readable `
 | `HOST_HOSTNAME` | `web-01` | Server hostname |
 | `PROCESS_PID` | `12345` | The sshd / sudo / su PID associated with the event |
 | `PAMSIGNAL_ACTOR` | `alice` | Session events only: the account that logged in to the session `sudo`/`su` ran from. Empty when it equals `USER_NAME` (an SSH login), for a console login (`LOGIN`), for `session_closed`, or when pam_unix logs no name |
+| `PROCESS_USER_ID` | `0` | UID of the process that wrote the PAM line |
+| `PAMSIGNAL_AUTH_METHOD` | `password` | Login events only: `password`, `publickey`, `keyboard-interactive`, or `unknown` |
 
-Login and session entries use `PRIORITY=5` (notice). The detections pamsignal writes itself carry a different field set and no `PROCESS_PID`:
+Login and session entries use `PRIORITY=5` (notice). The detections pamsignal writes itself carry a different field set:
 
 | Detection | `PRIORITY` | `EVENT_*` values | Other fields |
 |-----------|-----------|------------------|--------------|
-| Brute force, remote (keyed by IP) | 4 (warning) | `brute_force_detected`, `authentication,intrusion_detection`, `alert`, `unknown`, `8` | `USER_NAME` (last username tried), `SOURCE_IP`, `HOST_HOSTNAME` |
-| Brute force, local sudo/su (keyed by actor) | 4 (warning) | same as above | `USER_NAME` (the actor), `USER_TARGET_NAME` (the user the actor tried to become, e.g. `root`), `SERVICE_NAME`, `HOST_HOSTNAME` |
-| Login after failures | 2 (crit) | `login_after_failures`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME` |
+| Brute force, remote (keyed by IP) | 4 (warning) | `brute_force_detected`, `authentication,intrusion_detection`, `alert`, `unknown`, `8` | `USER_NAME` (last username tried), `SOURCE_IP`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
+| Brute force, local sudo/su (keyed by actor) | 4 (warning) | same as above | `USER_NAME` (the actor), `USER_TARGET_NAME` (the user the actor tried to become, e.g. `root`), `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
+| Login after failures | 2 (crit) | `login_after_failures`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_AUTH_METHOD`, `PAMSIGNAL_FAILURES`, `PAMSIGNAL_WINDOW_SEC` |
+
+In a detection, `PROCESS_PID` is the PID from the attempt that crossed the threshold (or the successful login), `PAMSIGNAL_ATTEMPTS` is the number of failures that crossed it, `PAMSIGNAL_FAILURES` is the length of the run before the successful login, and `PAMSIGNAL_WINDOW_SEC` is the configured `fail_window_sec`.
 
 A detection entry is written every time the threshold is crossed; `alert_cooldown_sec` only spaces out the chat and webhook alerts.
+
+Every entry, login, session or detection, also carries identity fields, so a consumer can drop duplicates and notice lost entries ([ADR-0001](adr/0001-reliable-webhook-delivery.md)):
+
+| Field | Example | Description |
+|-------|---------|-------------|
+| `EVENT_ID` | `0102...0f10-0000000000001f3b` | Stable ID of the event, sent as ECS `event.id`. Built from the source PAM entry's journal sequence number ID and sequence number, so the same entry read twice gets the same ID. Detections add `-bf` (brute force) or `-laf` (login after failures) to the ID of the entry that triggered them. If the source position cannot be read the ID is random |
+| `PAMSIGNAL_STREAM` | `5f0c...9a21` | 32 hex digits, chosen at random each time the daemon starts |
+| `EVENT_SEQUENCE` | `42` | 1, 2, 3, ... within the stream. A missing number means a lost entry; a new stream means the daemon restarted |
+| `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | When the source PAM entry was written, in microseconds since the epoch (the webhook's `@timestamp`). The entry's own `__REALTIME_TIMESTAMP` is a little later |
 
 Query examples:
 
@@ -127,6 +140,9 @@ journalctl -t pamsignal EVENT_ACTION=login_after_failures
 
 # Events from a specific IP
 journalctl -t pamsignal SOURCE_IP=203.0.113.45
+
+# One event by its ID (as sent in the webhook's event.id)
+journalctl -t pamsignal EVENT_ID=0102030405060708090a0b0c0d0e0f10-0000000000001f3b
 
 # JSON output (for scripting)
 journalctl -t pamsignal -o json

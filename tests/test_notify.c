@@ -274,6 +274,105 @@ static void test_format_event_json_ipv6(void **state) {
     assert_non_null(strstr(buf, "\"ip\":\"2001:db8::1\""));
 }
 
+// --- event.id ---
+
+static void test_format_event_json_event_id(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_login_failed();
+    snprintf(e.event_id, sizeof(e.event_id), "%s",
+             "0102030405060708090a0b0c0d0e0f10-0000000000001f3b");
+
+    char buf[2048];
+    format_event_json(&cfg, &e, buf, sizeof(buf));
+    assert_non_null(
+        strstr(buf, "\"event\":{\"id\":\"0102030405060708090a0b0c0d0e0f10-"
+                    "0000000000001f3b\",\"action\":\"login_failure\""));
+}
+
+static void test_format_event_json_session_event_id(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_session_open();
+    snprintf(e.event_id, sizeof(e.event_id), "%s", "abc-01");
+
+    char buf[2048];
+    format_event_json(&cfg, &e, buf, sizeof(buf));
+    assert_non_null(strstr(
+        buf, "\"event\":{\"id\":\"abc-01\",\"action\":\"session_opened\""));
+}
+
+static void test_format_detection_json_event_id(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_login_success();
+    char buf[2048];
+
+    format_brute_json(&cfg, "abc-01-bf", "10.0.0.1", 5, 300, "root", "h",
+                      1700000000000000ULL, 1, buf, sizeof(buf));
+    assert_non_null(strstr(
+        buf,
+        "\"event\":{\"id\":\"abc-01-bf\",\"action\":\"brute_force_detected\""));
+
+    format_local_brute_json(&cfg, "abc-02-bf", PS_SERVICE_SUDO, "bob", "root",
+                            5, 300, "h", 1700000000000000ULL, 1, buf,
+                            sizeof(buf));
+    assert_non_null(strstr(
+        buf,
+        "\"event\":{\"id\":\"abc-02-bf\",\"action\":\"brute_force_detected\""));
+
+    format_login_after_failures_json(&cfg, "abc-03-laf", &e, 3, 300, buf,
+                                     sizeof(buf));
+    assert_non_null(strstr(buf, "\"event\":{\"id\":\"abc-03-laf\",\"action\":"
+                                "\"login_after_failures\""));
+
+    // Empty and NULL IDs leave the object exactly as before.
+    format_brute_json(&cfg, "", "10.0.0.1", 5, 300, "root", "h",
+                      1700000000000000ULL, 1, buf, sizeof(buf));
+    assert_null(strstr(buf, "\"id\""));
+    assert_non_null(
+        strstr(buf, "\"event\":{\"action\":\"brute_force_detected\""));
+}
+
+static void test_format_event_id_json_rejects_unexpected(void **state) {
+    (void)state;
+    char buf[PS_EVENT_ID_MAX + 8];
+
+    format_event_id_json("0a1b-00ff-laf", buf, sizeof(buf));
+    assert_string_equal(buf, "\"id\":\"0a1b-00ff-laf\",");
+
+    // Characters no real ID contains: omitted, never escaped or altered.
+    format_event_id_json("a\"b", buf, sizeof(buf));
+    assert_string_equal(buf, "");
+    format_event_id_json("a\\b", buf, sizeof(buf));
+    assert_string_equal(buf, "");
+    format_event_id_json("a b", buf, sizeof(buf));
+    assert_string_equal(buf, "");
+    format_event_id_json("a\xc3\xa9", buf, sizeof(buf));
+    assert_string_equal(buf, "");
+    format_event_id_json(NULL, buf, sizeof(buf));
+    assert_string_equal(buf, "");
+
+    // Longest accepted ID is PS_EVENT_ID_MAX - 1 characters.
+    char id[PS_EVENT_ID_MAX + 1];
+    memset(id, 'a', PS_EVENT_ID_MAX - 1);
+    id[PS_EVENT_ID_MAX - 1] = '\0';
+    format_event_id_json(id, buf, sizeof(buf));
+    assert_int_equal(strlen(buf), PS_EVENT_ID_MAX - 1 + 8);
+    id[PS_EVENT_ID_MAX - 1] = 'a';
+    id[PS_EVENT_ID_MAX] = '\0';
+    format_event_id_json(id, buf, sizeof(buf));
+    assert_string_equal(buf, "");
+
+    // Output buffer too small: omitted, not shortened.
+    char small[12];
+    format_event_id_json("0a1b-00ff", small, sizeof(small));
+    assert_string_equal(small, "");
+}
+
 // --- format_brute_json tests ---
 
 static void test_format_brute_json_basic(void **state) {
@@ -282,7 +381,7 @@ static void test_format_brute_json_basic(void **state) {
     make_cfg_default(&cfg);
 
     char buf[2048];
-    format_brute_json(&cfg, "10.0.0.1", 5, 300, "root", "myhost",
+    format_brute_json(&cfg, NULL, "10.0.0.1", 5, 300, "root", "myhost",
                       1700000000000000ULL, 9999, buf, sizeof(buf));
 
     assert_non_null(strstr(buf, "\"action\":\"brute_force_detected\""));
@@ -305,7 +404,7 @@ static void test_format_brute_json_with_labels(void **state) {
     make_cfg_with_labels(&cfg, "hetzner", "web-cluster");
 
     char buf[2048];
-    format_brute_json(&cfg, "10.0.0.1", 10, 60, "admin", "srv1",
+    format_brute_json(&cfg, NULL, "10.0.0.1", 10, 60, "admin", "srv1",
                       1700000000000000ULL, 42, buf, sizeof(buf));
 
     assert_non_null(strstr(buf, "\"labels\":{\"provider\":\"hetzner\","
@@ -318,7 +417,7 @@ static void test_format_brute_json_ipv6(void **state) {
     make_cfg_default(&cfg);
 
     char buf[2048];
-    format_brute_json(&cfg, "fe80::1", 3, 120, "user", "host",
+    format_brute_json(&cfg, NULL, "fe80::1", 3, 120, "user", "host",
                       1700000000000000ULL, 100, buf, sizeof(buf));
 
     assert_non_null(strstr(buf, "\"ip\":\"fe80::1\""));
@@ -332,7 +431,7 @@ static void test_format_local_brute_json_sudo(void **state) {
     make_cfg_default(&cfg);
 
     char buf[2048];
-    format_local_brute_json(&cfg, PS_SERVICE_SUDO, "bob", "root", 5, 300,
+    format_local_brute_json(&cfg, NULL, PS_SERVICE_SUDO, "bob", "root", 5, 300,
                             "devbox", 1700000000000000ULL, 7777, buf,
                             sizeof(buf));
 
@@ -354,7 +453,7 @@ static void test_format_local_brute_json_su(void **state) {
     make_cfg_default(&cfg);
 
     char buf[2048];
-    format_local_brute_json(&cfg, PS_SERVICE_SU, "carol", "admin", 3, 60,
+    format_local_brute_json(&cfg, NULL, PS_SERVICE_SU, "carol", "admin", 3, 60,
                             "host2", 1700000000000000ULL, 8888, buf,
                             sizeof(buf));
 
@@ -369,7 +468,7 @@ static void test_format_local_brute_json_with_labels(void **state) {
     make_cfg_with_labels(&cfg, "do", "db-prod");
 
     char buf[2048];
-    format_local_brute_json(&cfg, PS_SERVICE_SUDO, "eve", "root", 10, 600,
+    format_local_brute_json(&cfg, NULL, PS_SERVICE_SUDO, "eve", "root", 10, 600,
                             "dbhost", 1700000000000000ULL, 1111, buf,
                             sizeof(buf));
 
@@ -457,7 +556,7 @@ static void test_notify_brute_no_channels(void **state) {
     (void)state;
     ps_config_t cfg;
     make_cfg_default(&cfg);
-    ps_notify_brute_force(&cfg, "192.0.2.99", 5, 60, "alice", "host",
+    ps_notify_brute_force(&cfg, NULL, "192.0.2.99", 5, 60, "alice", "host",
                           1700000000000000ULL, 12345);
 }
 
@@ -479,15 +578,15 @@ static void test_format_json_labels_worst_case_not_truncated(void **state) {
     assert_non_null(strstr(buf, "\\\"\"}}"));
     assert_int_equal(buf[strlen(buf) - 1], '}');
 
-    format_brute_json(&cfg, "10.0.0.1", 5, 300, "root", "h",
+    format_brute_json(&cfg, NULL, "10.0.0.1", 5, 300, "root", "h",
                       1700000000000000ULL, 1, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
 
-    format_local_brute_json(&cfg, PS_SERVICE_SUDO, "alice", "root", 5, 300, "h",
-                            1700000000000000ULL, 1, buf, sizeof(buf));
+    format_local_brute_json(&cfg, NULL, PS_SERVICE_SUDO, "alice", "root", 5,
+                            300, "h", 1700000000000000ULL, 1, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
 
-    format_login_after_failures_json(&cfg, &e, 3, 300, buf, sizeof(buf));
+    format_login_after_failures_json(&cfg, NULL, &e, 3, 300, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
 
     format_test_json(&cfg, "h", 1700000000000000ULL, buf, sizeof(buf));
@@ -804,11 +903,11 @@ static void test_notify_pretty_no_channels(void **state) {
     cfg.alert_cooldown_sec = 0;
     ps_pam_event_t e = make_login_success();
     ps_notify_event(&cfg, &e);
-    ps_notify_brute_force(&cfg, "192.0.2.99", 5, 60, "alice", "host",
+    ps_notify_brute_force(&cfg, NULL, "192.0.2.99", 5, 60, "alice", "host",
                           1700000000000000ULL, 12345);
-    ps_notify_local_brute_force(&cfg, PS_SERVICE_SUDO, "alice", "root", 5, 60,
-                                "host", 1700000000000000ULL, 12345);
-    ps_notify_login_after_failures(&cfg, &e, 5, 300);
+    ps_notify_local_brute_force(&cfg, NULL, PS_SERVICE_SUDO, "alice", "root", 5,
+                                60, "host", 1700000000000000ULL, 12345);
+    ps_notify_login_after_failures(&cfg, NULL, &e, 5, 300);
     assert_int_equal(ps_notify_test(&cfg, "host", 1700000000000000ULL), -1);
 }
 
@@ -1485,7 +1584,7 @@ static void test_format_login_after_failures_json(void **state) {
     ps_pam_event_t e = make_login_success();
 
     char buf[2048];
-    format_login_after_failures_json(&cfg, &e, 7, 300, buf, sizeof(buf));
+    format_login_after_failures_json(&cfg, NULL, &e, 7, 300, buf, sizeof(buf));
 
     assert_non_null(strstr(buf, "\"action\":\"login_after_failures\""));
     assert_non_null(strstr(
@@ -1512,7 +1611,7 @@ static void test_format_login_after_failures_json_escapes(void **state) {
     snprintf(e.username, sizeof(e.username), "%s", "a\"b\\c");
 
     char buf[2048];
-    format_login_after_failures_json(&cfg, &e, 3, 60, buf, sizeof(buf));
+    format_login_after_failures_json(&cfg, NULL, &e, 3, 60, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\"user\":{\"name\":\"a\\\"b\\\\c\"}"));
 }
 
@@ -1521,7 +1620,7 @@ static void test_notify_login_after_failures_no_channels(void **state) {
     ps_config_t cfg;
     make_cfg_default(&cfg);
     ps_pam_event_t e = make_login_success();
-    ps_notify_login_after_failures(&cfg, &e, 5, 300);
+    ps_notify_login_after_failures(&cfg, NULL, &e, 5, 300);
 }
 
 // --- Test alert (--test-alert) ---
@@ -1566,8 +1665,8 @@ static void test_notify_local_brute_no_channels(void **state) {
     (void)state;
     ps_config_t cfg;
     make_cfg_default(&cfg);
-    ps_notify_local_brute_force(&cfg, PS_SERVICE_SUDO, "alice", "root", 5, 60,
-                                "host", 1700000000000000ULL, 12345);
+    ps_notify_local_brute_force(&cfg, NULL, PS_SERVICE_SUDO, "alice", "root", 5,
+                                60, "host", 1700000000000000ULL, 12345);
 }
 
 // --- Per-key cooldown ---
@@ -1755,6 +1854,10 @@ int main(void) {
         cmocka_unit_test(test_json_escape_truncation),
         // format_event_json
         cmocka_unit_test(test_format_event_json_login_failed),
+        cmocka_unit_test(test_format_event_json_event_id),
+        cmocka_unit_test(test_format_event_json_session_event_id),
+        cmocka_unit_test(test_format_detection_json_event_id),
+        cmocka_unit_test(test_format_event_id_json_rejects_unexpected),
         cmocka_unit_test(test_format_event_json_login_success),
         cmocka_unit_test(test_format_event_json_session_open),
         cmocka_unit_test(test_format_event_json_session_actor),

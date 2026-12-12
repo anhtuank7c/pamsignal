@@ -199,6 +199,7 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f3b",
     "action": "login_failure",
     "category": ["authentication"],
     "kind": "event",
@@ -225,12 +226,15 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 
 *(Note: The `labels` object is only included if you have defined `provider` or `service_name` in your `pamsignal.conf`)*
 
+`event.id` identifies the event. If the same event is sent twice, for example when a restart reads an old journal entry again, both copies carry the same `event.id`, so a receiver that stores it under a unique constraint can ignore the repeat. The ID is unique within one host's journal; a receiver that collects from several hosts should make the constraint `(host.hostname, event.id)`, because servers cloned from an image that already held journal files continue the same journal sequence. The ID is built from the event's position in the journal and says nothing about the event itself ([architecture](architecture.md#structured-journal-fields)).
+
 **Session event** (no `source.*` because it's not a network event). `pamsignal.actor` is present only on `session_opened` when the actor is known (see [Chat text format](#chat-text-format)):
 
 ```json
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f40",
     "action": "session_opened",
     "category": ["authentication", "session"],
     "kind": "event",
@@ -253,6 +257,7 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f47-bf",
     "action": "brute_force_detected",
     "category": ["authentication", "intrusion_detection"],
     "kind": "alert",
@@ -279,6 +284,7 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 {
   "@timestamp": "2026-03-29T14:23:01+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f4c-bf",
     "action": "brute_force_detected",
     "category": ["authentication", "intrusion_detection"],
     "kind": "alert",
@@ -305,6 +311,7 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 {
   "@timestamp": "2026-03-29T14:24:10+0000",
   "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f52-laf",
     "action": "login_after_failures",
     "category": ["authentication", "intrusion_detection"],
     "kind": "alert",
@@ -424,6 +431,7 @@ The last column is the token to list in `enable_notification_type` to receive th
 | Path | Type | Present in | Description |
 |---|---|---|---|
 | `@timestamp` | string | All | ISO 8601 with timezone offset |
+| `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force) or `-laf` (login after failures). Matches the `EVENT_ID` journal field |
 | `event.action` | string | All | One of the values in the table above, or `test_alert` |
 | `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"` |
 | `event.kind` | string | All | `"event"` for observations and the test alert, `"alert"` for brute-force and login-after-failures |

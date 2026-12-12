@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+// Room for "<32 hex seqnum id>-<16 hex seqnum>" plus a detection suffix
+// such as "-laf" (see ps_event_id_from_cursor in journal_watch.c).
+#define PS_EVENT_ID_MAX 64
+
 typedef enum {
     PS_EVENT_SESSION_OPEN,
     PS_EVENT_SESSION_CLOSE,
@@ -56,6 +60,9 @@ typedef struct {
     uid_t uid;
     char hostname[256];
     uint64_t timestamp_usec;
+    // Stable ID of the source journal entry (ECS event.id). Filled by the
+    // journal reader after parsing; empty when no ID could be derived.
+    char event_id[PS_EVENT_ID_MAX];
 } ps_pam_event_t;
 
 #endif /* PAM_EVENT_H */
