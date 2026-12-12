@@ -569,25 +569,43 @@ static void test_format_json_labels_worst_case_not_truncated(void **state) {
     memset(quotes, '"', sizeof(quotes) - 1);
     quotes[sizeof(quotes) - 1] = '\0';
 
+    // The longest event ID that is still sent, and a host name where every
+    // byte needs escaping, on top of the labels.
+    char id[PS_EVENT_ID_MAX];
+    memset(id, 'a', sizeof(id) - 1);
+    id[sizeof(id) - 1] = '\0';
+    char host[256];
+    memset(host, '"', sizeof(host) - 1);
+    host[sizeof(host) - 1] = '\0';
+
     ps_config_t cfg;
     make_cfg_with_labels(&cfg, quotes, quotes);
     ps_pam_event_t e = make_login_success();
+    snprintf(e.event_id, sizeof(e.event_id), "%s", id);
+    snprintf(e.hostname, sizeof(e.hostname), "%s", host);
     char buf[2048];
 
     format_event_json(&cfg, &e, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
+    assert_non_null(strstr(buf, id));
     assert_int_equal(buf[strlen(buf) - 1], '}');
 
-    format_brute_json(&cfg, NULL, "10.0.0.1", 5, 300, "root", "h",
+    format_brute_json(&cfg, id, "10.0.0.1", 5, 300, "root", host,
                       1700000000000000ULL, 1, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
+    assert_non_null(strstr(buf, id));
+    assert_int_equal(buf[strlen(buf) - 1], '}');
 
-    format_local_brute_json(&cfg, NULL, PS_SERVICE_SUDO, "alice", "root", 5,
-                            300, "h", 1700000000000000ULL, 1, buf, sizeof(buf));
+    format_local_brute_json(&cfg, id, PS_SERVICE_SUDO, "alice", "root", 5, 300,
+                            host, 1700000000000000ULL, 1, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
+    assert_non_null(strstr(buf, id));
+    assert_int_equal(buf[strlen(buf) - 1], '}');
 
-    format_login_after_failures_json(&cfg, NULL, &e, 3, 300, buf, sizeof(buf));
+    format_login_after_failures_json(&cfg, id, &e, 3, 300, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
+    assert_non_null(strstr(buf, id));
+    assert_int_equal(buf[strlen(buf) - 1], '}');
 
     format_test_json(&cfg, "h", 1700000000000000ULL, buf, sizeof(buf));
     assert_non_null(strstr(buf, "\\\"\"}}"));
