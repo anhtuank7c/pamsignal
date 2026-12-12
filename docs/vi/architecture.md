@@ -99,16 +99,29 @@ Mọi entry đều được ghi với `SYSLOG_IDENTIFIER=pamsignal` và một `M
 | `HOST_HOSTNAME` | `web-01` | Hostname của máy chủ |
 | `PROCESS_PID` | `12345` | PID của sshd / sudo / su liên quan đến sự kiện |
 | `PAMSIGNAL_ACTOR` | `alice` | Chỉ với sự kiện session: tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó. Để trống khi trùng với `USER_NAME` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), với `session_closed`, hoặc khi pam_unix không ghi tên |
+| `PROCESS_USER_ID` | `0` | UID của tiến trình đã ghi dòng PAM |
+| `PAMSIGNAL_AUTH_METHOD` | `password` | Chỉ với sự kiện login: `password`, `publickey`, `keyboard-interactive`, hoặc `unknown` |
 
-Entry login và session dùng `PRIORITY=5` (notice). Các phát hiện do chính pamsignal ghi có bộ trường khác và không có `PROCESS_PID`:
+Entry login và session dùng `PRIORITY=5` (notice). Các phát hiện do chính pamsignal ghi có bộ trường khác:
 
 | Phát hiện | `PRIORITY` | Giá trị `EVENT_*` | Các trường khác |
 |-----------|-----------|------------------|--------------|
-| Brute force từ xa (theo IP) | 4 (warning) | `brute_force_detected`, `authentication,intrusion_detection`, `alert`, `unknown`, `8` | `USER_NAME` (username thử gần nhất), `SOURCE_IP`, `HOST_HOSTNAME` |
-| Brute force cục bộ sudo/su (theo actor) | 4 (warning) | giống như trên | `USER_NAME` (actor), `USER_TARGET_NAME` (người dùng mà actor cố leo thang đến, ví dụ `root`), `SERVICE_NAME`, `HOST_HOSTNAME` |
-| Đăng nhập sau nhiều lần thất bại | 2 (crit) | `login_after_failures`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME` |
+| Brute force từ xa (theo IP) | 4 (warning) | `brute_force_detected`, `authentication,intrusion_detection`, `alert`, `unknown`, `8` | `USER_NAME` (username thử gần nhất), `SOURCE_IP`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
+| Brute force cục bộ sudo/su (theo actor) | 4 (warning) | giống như trên | `USER_NAME` (actor), `USER_TARGET_NAME` (người dùng mà actor cố leo thang đến, ví dụ `root`), `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
+| Đăng nhập sau nhiều lần thất bại | 2 (crit) | `login_after_failures`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_AUTH_METHOD`, `PAMSIGNAL_FAILURES`, `PAMSIGNAL_WINDOW_SEC` |
+
+Trong một phát hiện, `PROCESS_PID` là PID của lần thử đã vượt ngưỡng (hoặc của lần đăng nhập thành công), `PAMSIGNAL_ATTEMPTS` là số lần thất bại đã vượt ngưỡng, `PAMSIGNAL_FAILURES` là độ dài chuỗi thất bại trước lần đăng nhập thành công, và `PAMSIGNAL_WINDOW_SEC` là giá trị `fail_window_sec` đã cấu hình.
 
 Một entry phát hiện được ghi mỗi lần vượt ngưỡng; `alert_cooldown_sec` chỉ giãn cách các cảnh báo chat và webhook.
+
+Mọi entry, dù là login, session hay phát hiện, đều có thêm các trường định danh để bên tiêu thụ bỏ được bản trùng và nhận ra entry bị mất ([ADR-0001](adr/0001-reliable-webhook-delivery.md)):
+
+| Trường | Ví dụ | Mô tả |
+|-------|---------|-------------|
+| `EVENT_ID` | `0102...0f10-0000000000001f3b` | ID ổn định của sự kiện, gửi đi dưới dạng ECS `event.id`. Được tạo từ sequence number ID và sequence number trong journal của entry PAM gốc, nên cùng một entry đọc hai lần cho ra cùng một ID. Các phát hiện thêm `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại) vào ID của entry đã kích hoạt chúng. Nếu không đọc được vị trí của entry gốc thì ID là ngẫu nhiên |
+| `PAMSIGNAL_STREAM` | `5f0c...9a21` | 32 chữ số hex, chọn ngẫu nhiên mỗi lần daemon khởi động |
+| `EVENT_SEQUENCE` | `42` | 1, 2, 3, ... trong stream. Thiếu một số nghĩa là mất một entry; stream mới nghĩa là daemon vừa restart |
+| `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | Thời điểm entry PAM gốc được ghi, tính bằng micro giây từ epoch (là `@timestamp` của webhook). `__REALTIME_TIMESTAMP` của chính entry này muộn hơn một chút |
 
 Ví dụ query:
 
@@ -127,6 +140,9 @@ journalctl -t pamsignal EVENT_ACTION=login_after_failures
 
 # Events from a specific IP
 journalctl -t pamsignal SOURCE_IP=203.0.113.45
+
+# One event by its ID (as sent in the webhook's event.id)
+journalctl -t pamsignal EVENT_ID=0102030405060708090a0b0c0d0e0f10-0000000000001f3b
 
 # JSON output (for scripting)
 journalctl -t pamsignal -o json

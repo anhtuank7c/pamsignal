@@ -10,12 +10,15 @@
 // Send alert for a PAM event (login success/fail, session open/close).
 void ps_notify_event(const ps_config_t *cfg, const ps_pam_event_t *event);
 
+// event_id, where taken, is the detection's ECS event.id (journal field
+// EVENT_ID); pass NULL or "" to omit it from the webhook JSON.
+
 // Send alert for brute-force detection. last_pid is the failing sshd auth
 // child from the breaching attempt, included for forensic context, even
 // though the process is typically already reaped by the time the alert
 // reaches the operator.
-void ps_notify_brute_force(const ps_config_t *cfg, const char *source_ip,
-                           int attempts, int window_sec,
+void ps_notify_brute_force(const ps_config_t *cfg, const char *event_id,
+                           const char *source_ip, int attempts, int window_sec,
                            const char *last_username, const char *hostname,
                            uint64_t timestamp_usec, pid_t last_pid);
 
@@ -23,7 +26,8 @@ void ps_notify_brute_force(const ps_config_t *cfg, const char *source_ip,
 // remote source IP. actor_username is the user pressing keys (`ruser=` in
 // the pam_unix message); target_username is the user being elevated to
 // (`user=`). service distinguishes sudo vs su in the alert payload.
-void ps_notify_local_brute_force(const ps_config_t *cfg, ps_service_t service,
+void ps_notify_local_brute_force(const ps_config_t *cfg, const char *event_id,
+                                 ps_service_t service,
                                  const char *actor_username,
                                  const char *target_username, int attempts,
                                  int window_sec, const char *hostname,
@@ -33,6 +37,7 @@ void ps_notify_local_brute_force(const ps_config_t *cfg, ps_service_t service,
 // same source IP: a likely guessed password. event is the LOGIN_SUCCESS
 // event; failures is the length of the run that preceded it.
 void ps_notify_login_after_failures(const ps_config_t *cfg,
+                                    const char *event_id,
                                     const ps_pam_event_t *event, int failures,
                                     int window_sec);
 
