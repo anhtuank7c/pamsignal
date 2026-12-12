@@ -46,14 +46,15 @@ static void print_help(void) {
         "                         and exit (0 = all delivered).\n"
         "      --diagnose-journal Rehearse startup against the journal "
         "without\n"
-        "                         sending anything: print where the read\n"
-        "                         position lands and which old entries would\n"
-        "                         be read (metadata only), and exit (0 = at\n"
-        "                         the end of the journal, 3 = old entries\n"
-        "                         would be read). With it: --journal-dir "
-        "PATH,\n"
-        "                         --boot-id ID and --start-monotonic USEC\n"
-        "                         replay a captured journal layout.\n"
+        "                         sending anything: print which journal\n"
+        "                         files would be read and which old entries\n"
+        "                         the first read returns (metadata only), and\n"
+        "                         exit (0 = nothing old, 3 = old entries\n"
+        "                         would be read). --follow SECONDS keeps\n"
+        "                         reading and counts new entries. With it:\n"
+        "                         --journal-dir PATH, --boot-id ID,\n"
+        "                         --start-monotonic USEC and --start-realtime\n"
+        "                         USEC replay a captured journal layout.\n"
         "  -V, --version          Print version and exit.\n"
         "  -h, --help             Print this help message and exit.\n"
         "\n"
@@ -90,6 +91,18 @@ static const char *option_arg(int argc, char *argv[], int *i,
         exit(2);
     }
     return argv[++(*i)];
+}
+
+// Parses a non-negative decimal integer or exits with status 2.
+static uint64_t usec_arg(const char *val) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long usec = strtoull(val, &end, 10);
+    if (val[0] < '0' || val[0] > '9' || errno == ERANGE || *end != '\0') {
+        fprintf(stderr, "pamsignal: '%s' is not a non-negative integer\n", val);
+        exit(2);
+    }
+    return (uint64_t)usec;
 }
 
 static void parse_args(int argc, char *argv[], int *foreground,
@@ -134,19 +147,23 @@ static void parse_args(int argc, char *argv[], int *foreground,
             diag->boot_id = option_arg(argc, argv, &i, "an ID");
         } else if (strcmp(argv[i], "--start-monotonic") == 0) {
             diag_only = argv[i];
-            const char *val = option_arg(argc, argv, &i, "a USEC");
-            char *end = NULL;
-            errno = 0;
-            unsigned long long usec = strtoull(val, &end, 10);
-            if (val[0] < '0' || val[0] > '9' || errno == ERANGE ||
-                *end != '\0') {
+            diag->start_mono_usec =
+                usec_arg(option_arg(argc, argv, &i, "a USEC"));
+            diag->have_start_mono = 1;
+        } else if (strcmp(argv[i], "--follow") == 0) {
+            diag_only = argv[i];
+            uint64_t sec = usec_arg(option_arg(argc, argv, &i, "a SECONDS"));
+            if (sec == 0 || sec > 3600) {
                 fprintf(stderr,
-                        "pamsignal: '%s' is not a number of microseconds\n",
-                        val);
+                        "pamsignal: --follow takes 1 to 3600 seconds\n");
                 exit(2);
             }
-            diag->start_mono_usec = (uint64_t)usec;
-            diag->have_start_mono = 1;
+            diag->follow_sec = (unsigned)sec;
+        } else if (strcmp(argv[i], "--start-realtime") == 0) {
+            diag_only = argv[i];
+            diag->start_rt_usec =
+                usec_arg(option_arg(argc, argv, &i, "a USEC"));
+            diag->have_start_rt = 1;
         } else if (strcmp(argv[i], "--config") == 0 ||
                    strcmp(argv[i], "-c") == 0) {
             *config_path = option_arg(argc, argv, &i, "a PATH");
@@ -429,8 +446,8 @@ int main(int argc, char *argv[]) {
         return ret;
     }
 
-    sd_journal *j = NULL;
-    ret = ps_journal_watch_init(&j);
+    ps_journal_watch_t *watch = NULL;
+    ret = ps_journal_watch_init(&watch);
     if (ret != PS_OK) {
         sd_journal_print(LOG_ERR, "pamsignal: journal init failed with code %d",
                          ret);
@@ -446,10 +463,10 @@ int main(int argc, char *argv[]) {
     // systemd, test runs) sd_notify is a no-op and returns 0.
     sd_notify(0, "READY=1");
 
-    ret = ps_journal_watch_run(j);
+    ret = ps_journal_watch_run(watch);
 
     sd_journal_print(LOG_INFO, "pamsignal: shutting down");
-    ps_journal_watch_cleanup(j);
+    ps_journal_watch_cleanup(watch);
 
     if (!foreground)
         ps_pidfile_release();

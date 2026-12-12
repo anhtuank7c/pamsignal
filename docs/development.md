@@ -223,7 +223,7 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Use alternative config file path |
 | `--check-config` | `-t` | Validate the config file, print enabled channels, exit (0 = valid). Refuses to run as root |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit (0 = all delivered). Refuses to run as root |
-| `--diagnose-journal` | | Rehearse startup against the journal and print where the read position lands, metadata only (0 = at the end, 3 = old entries would be read). `--journal-dir PATH`, `--boot-id ID` and `--start-monotonic USEC` replay a captured layout. Refuses to run as root |
+| `--diagnose-journal` | | Rehearse startup against the journal and print which files would be read and what the first read returns, metadata only (0 = nothing old, 3 = old entries would be read). `--follow SECONDS` keeps reading and counts new entries. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` and `--start-realtime USEC` replay a captured layout. Refuses to run as root |
 | `--version` | `-V` | Print version and exit |
 | `--help` | `-h` | Print usage and exit |
 
@@ -231,19 +231,19 @@ Two scripts automate the manual checks: `test_e2e.sh` runs the freshly built bin
 
 ## Journal layout lab
 
-Where the daemon starts reading depends on how libsystemd orders entries across journal files, and that depends on the journal of the host: which files exist, which boots and sequence number IDs they hold, what the clocks did. A startup bug of that kind (issue #52) cannot be found by reading the code, and a fix cannot be verified on a developer machine whose journal has a different shape. The lab takes the reporter's machine out of the loop:
+What the daemon reads depends on the journal of the host: which files exist, which boots and sequence number IDs they hold, what the clocks did. A bug of that kind (issue #52) cannot be found by reading the code, and a fix cannot be verified on a developer machine whose journal has a different shape. The lab takes the reporter's machine out of the loop:
 
 1. **Capture.** The reporter runs `pamsignal --diagnose-journal` and `journalctl --header` (see the [deployment guide](deployment.md#old-alerts-after-a-restart)). Both produce metadata only.
 2. **Rebuild.** `tests/journal_lab/gen_entries.py` writes synthetic entries with a chosen boot ID, wall-clock time and monotonic time, and `systemd-journal-remote` turns them into real journal files. `tests/journal_lab/chain.py` gives files a shared sequence number ID and continuing sequence numbers, as journald does across rotations and clean restarts.
-3. **Replay.** `pamsignal --diagnose-journal --journal-dir DIR --boot-id ID --start-monotonic USEC` runs the daemon's own match chain, seek and startup check against that directory, as if it started in boot `ID` at an uptime of `USEC` microseconds.
-4. **Pin.** Add the layout to `tests/journal_lab/run.sh`, change the code until its verdict is `CLEAN`, and keep it there as a regression check.
+3. **Replay.** `pamsignal --diagnose-journal --journal-dir DIR --boot-id ID --start-monotonic USEC --start-realtime USEC` runs the daemon's own journal reader and startup check against that directory, as if it started in boot `ID` at the given uptime and wall-clock time. With `--follow SECONDS` it keeps reading, so new entries written into the directory meanwhile show whether the daemon would read them.
+4. **Pin.** Add the layout to `tests/journal_lab/run.sh`, change the code until it passes, and keep it there as a regression check.
 
 ```bash
 meson compile -C build
 tests/journal_lab/run.sh            # needs python3 and systemd-journal-remote; not as root
-tests/journal_lab/run.sh --strict   # also fail on layouts still marked "known"
+tests/journal_lab/run.sh --strict   # also fail on layouts marked "known"
 ```
 
-`run.sh` ships two control layouts that must stay `CLEAN`, and one layout that reproduces the signature of issue #52 on systemd 252: a restart that keeps the boot ID while the monotonic clock starts again from zero. libsystemd compares entries by sequence number inside one file chain and by monotonic time across chains; on that layout the two disagree, and the outcome depends on the order in which the directory lists the files. The same entries give `WALK` (thousands of skipped entries) or `REPLAY` (old logins alerted again) under different file names, and a comparable layout with a real reboot between the runs is `CLEAN`.
+`run.sh` ships two control layouts and the layouts of issue #52: restarts that keep the boot ID while the monotonic clock starts again from zero, including one rebuilt from the reporter's OpenVZ host. On those layouts one libsystemd handle over the whole journal compares entries by sequence number inside one file chain and by monotonic time across chains, the two disagree, and the old reader replayed old logins or stopped reading new entries depending on file names. Every layout must start `CLEAN`. Each is then checked live: the script writes new entries the way journald does while the reader runs (appends, a new user journal, a copy of entries in a second file, a rotation) and every auth entry must be read exactly once.
 
 Run the lab on the systemd version named in the report. A Debian 12 container (systemd 252) is enough, since nothing in it needs a running journald.

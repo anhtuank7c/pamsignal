@@ -20,7 +20,7 @@ Các con số đi theo một sự kiện xác thực:
 
 1. Một SSH client, hoặc một user cục bộ chạy `sudo` / `su` / `login`, thực hiện xác thực.
 2. PAM service ghi một dòng log vào journald, journald gắn thêm metadata đáng tin cậy (`_EXE`, `_PID`, `_UID`, `_HOSTNAME`).
-3. Daemon thức dậy từ `sd_journal_wait()` và đọc entry, đã được lọc theo các syslog identifier sshd, sshd-session, sudo, su và login, cộng với mọi entry từ `ssh.service` / `sshd.service`.
+3. Daemon thức dậy khi có sự kiện inotify và đọc entry từ chính file journal mà nó được ghi vào, chỉ giữ các syslog identifier sshd, sshd-session, sudo, su và login, cộng với mọi entry từ `ssh.service` / `sshd.service`.
 4. `utils.c` phân tích message thành một sự kiện có cấu trúc.
 5. `journal_watch.c` ghi sự kiện có cấu trúc trở lại journal (xem [Các trường journal có cấu trúc](#các-trường-journal-có-cấu-trúc)).
 6. `notify.c` quyết định sự kiện có cần cảnh báo hay không và định dạng nó.
@@ -33,7 +33,7 @@ Các con số đi theo một sự kiện xác thực:
 | `main.c` | Phân tích CLI (`--check-config`, `--test-alert`, ...), từ chối chạy bằng root, kiểm tra quyền đọc journal, thứ tự khởi động, `PR_SET_NO_NEW_PRIVS`, giới hạn `RLIMIT_NPROC` cho các tiến trình con curl |
 | `init.c` | Signal handler (cờ atomic), tự động thu hồi các tiến trình con curl, PID file |
 | `config.c` | Bộ phân tích INI, kiểm tra hợp lệ, `trusted_sources`, reload bằng SIGHUP vào một struct tạm |
-| `journal_watch.c` | Đăng ký journal, vòng lặp sự kiện, kiểm tra giả mạo `_EXE`, ghi journal có cấu trúc, theo dõi brute-force và login-after-failures |
+| `journal_watch.c` | Đọc journal (mỗi file journal đang ghi một reader riêng), cổng kiểm tra lúc khởi động, vòng lặp sự kiện, kiểm tra giả mạo `_EXE`, ghi journal có cấu trúc, theo dõi brute-force và login-after-failures |
 | `utils.c` | Các bộ phân tích PAM message neo theo tiền tố, kiểm tra IP (`inet_pton`), làm sạch log |
 | `notify.c` | Lọc theo loại thông báo và cooldown, văn bản chat (compact / pretty), ECS JSON, config curl qua memfd, gửi bằng fork+exec |
 
@@ -146,6 +146,11 @@ Ba mối quan tâm được cân bằng:
 - **Đơn giản:** `curl` có sẵn trên hầu hết mọi máy chủ Linux (và các package đều khai báo phụ thuộc vào nó). Không có thư viện mới nào để biên dịch hay link.
 
 Một relay riêng (journal subscriber bằng Python) là cách tiếp cận kiến trúc thuần khiết nhất nhưng làm đôi độ phức tạp vận hành. Fork+exec đạt được sự cô lập lỗi tương tự với zero độ phức tạp phía người dùng.
+
+**Tại sao mỗi file journal một reader (thay vì một handle cho cả journal)?**
+Một handle `sd_journal` duy nhất gộp mọi file journal thành một dòng bằng cách so sánh entry: theo sequence number nếu cùng một chuỗi file, còn không thì theo thời gian monotonic khi boot ID trùng nhau. Một số nền tảng container (OpenVZ) giữ nguyên boot ID khi container khởi động lại trong khi monotonic clock chạy lại từ đầu, nên thời gian monotonic của hai lần chạy không so sánh được với nhau. Khi đó thứ tự gộp tự mâu thuẫn: một lần restart có thể gửi lại alert cho các lần đăng nhập cũ, và entry mới có thể bị bỏ qua nhiều ngày vì bị coi là cũ hơn vị trí đọc ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Các bản systemd mới hơn vẫn so sánh theo cách này. Vì vậy daemon chỉ mở các file mà journald đang ghi (`system.journal`, `user-<uid>.journal`), mỗi file qua một handle riêng không bao giờ so sánh entry giữa các file. File có sẵn lúc khởi động được đọc từ cuối, file xuất hiện sau đó (rotate, phiên đầu tiên của một user) được đọc từ đầu, còn file bị rotate đi thì được đọc hết rồi mới đóng. inotify trên các thư mục journal đánh thức vòng lặp, và cứ 10 giây daemon quét lại một lần để bù cho sự kiện bị lỡ. File đã archive không bao giờ được mở, nhờ vậy dung lượng journal cũng không còn tính vào bộ nhớ của service. Daemon mở tối đa 64 file cùng lúc; user journal chỉ được dùng 60 chỗ, nên `system.journal`, nơi chứa sự kiện của sshd và login, luôn có chỗ, và các user journal bị từ chối được ghi log kèm số lượng. Vì lần flush từ `/run` sang `/var` của journald ghi cùng một entry vào file thứ hai, entry đã đọc từ một file khác sẽ bị bỏ qua; chỉ entry từ binary tin cậy mới được đưa vào bước kiểm tra này.
+
+Cổng kiểm tra lúc khởi động loại mọi thứ được ghi trước khi daemon chạy, như một lớp phòng thủ thêm: entry của boot khác, entry có dấu thời gian monotonic trước điểm khởi động, và entry của một lần chạy trước cùng boot ID (thời gian wall-clock trừ thời gian monotonic của nó khác với lần chạy hiện tại).
 
 **Tại sao không chạy bằng root?**
 Daemon chỉ cần đọc journal. Chạy bằng root sẽ mở rộng bề mặt tấn công mà không mang lại lợi ích gì. Group `systemd-journal` cấp quyền đọc.

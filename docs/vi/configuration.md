@@ -266,7 +266,7 @@ Xem [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) 
 | `--config PATH` | `-c PATH` | Sử dụng file config ở đường dẫn tùy chỉnh |
 | `--check-config` | `-t` | Kiểm tra file config, in ra các lỗi (nếu có) rồi thoát |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát |
-| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal mà không gửi gì, in ra vị trí đọc (chỉ metadata) rồi thoát. Xem [Alert cũ sau khi restart](deployment.md#alert-cũ-sau-khi-restart) |
+| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal mà không gửi gì, in ra những file journal sẽ được đọc và lần đọc đầu tiên trả về gì (chỉ metadata) rồi thoát. `--follow SECONDS` tiếp tục đọc và đếm entry mới. Xem [Alert cũ sau khi restart](deployment.md#alert-cũ-sau-khi-restart) |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In tóm tắt cách dùng rồi thoát |
 

@@ -7,7 +7,7 @@
 - **Completion Date**: 17/02/2026
 - **Update Date**: 20/02/2026
 
-> **Note (current code):** the code samples in sections 4.2, 5.2 and 6.4 are the original sketch. Today `src/journal_watch.c` calls `sd_journal_wait()` with a 1 s timeout (so it can pet the systemd watchdog and act on SIGHUP), handles every PAM event type rather than only successful logins, still parses the `MESSAGE` text (`ps_parse_message()` in `src/utils.c`), drops entries whose `_EXE` is not a trusted binary, and sends alerts through a forked `curl` child to Telegram, Slack, Teams, WhatsApp, Discord or a custom webhook. There is no email channel.
+> **Note (current code):** the code samples in sections 4.2, 5.2 and 6.4 are the original sketch. Today `src/journal_watch.c` opens each active journal file through its own `sd_journal` handle, watches the journal directories with inotify and polls with a 1 s timeout (so it can pet the systemd watchdog and act on SIGHUP), filters on `SYSLOG_IDENTIFIER` and `_SYSTEMD_UNIT` in code instead of with `sd_journal_add_match()` (see the design decision in `docs/architecture.md`), handles every PAM event type rather than only successful logins, still parses the `MESSAGE` text (`ps_parse_message()` in `src/utils.c`), drops entries whose `_EXE` is not a trusted binary, and sends alerts through a forked `curl` child to Telegram, Slack, Teams, WhatsApp, Discord or a custom webhook. There is no email channel.
 
 ## 1. Objectives
 

@@ -215,7 +215,7 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Dùng config file path thay thế |
 | `--check-config` | `-t` | Kiểm tra config file, in ra các kênh đang bật rồi thoát (0 = hợp lệ). Từ chối chạy với quyền root |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát (0 = gửi được hết). Từ chối chạy với quyền root |
-| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal và in ra vị trí đọc, chỉ metadata (0 = ở cuối journal, 3 = sẽ đọc lại entry cũ). `--journal-dir PATH`, `--boot-id ID` và `--start-monotonic USEC` dùng để chạy lại một bố cục đã capture. Từ chối chạy với quyền root |
+| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal và in ra những file sẽ được đọc cùng kết quả của lần đọc đầu tiên, chỉ metadata (0 = không có gì cũ, 3 = sẽ đọc lại entry cũ). `--follow SECONDS` tiếp tục đọc và đếm entry mới. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` và `--start-realtime USEC` dùng để chạy lại một bố cục đã capture. Từ chối chạy với quyền root |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In hướng dẫn sử dụng rồi thoát |
 
@@ -223,19 +223,19 @@ Hai script tự động hóa các bước kiểm tra thủ công: `test_e2e.sh` 
 
 ## Lab bố cục journal
 
-Daemon bắt đầu đọc từ đâu phụ thuộc vào cách libsystemd sắp thứ tự entry giữa các file journal, và điều đó phụ thuộc vào journal của từng host: có những file nào, chúng chứa những boot và sequence number ID nào, đồng hồ đã thay đổi ra sao. Một lỗi khởi động kiểu này (issue #52) không thể tìm ra bằng cách đọc code, và bản sửa không thể kiểm chứng trên máy dev có journal mang hình dạng khác. Lab này đưa máy của người báo lỗi ra khỏi vòng lặp:
+Daemon đọc được gì phụ thuộc vào journal của từng host: có những file nào, chúng chứa những boot và sequence number ID nào, đồng hồ đã thay đổi ra sao. Một lỗi kiểu này (issue #52) không thể tìm ra bằng cách đọc code, và bản sửa không thể kiểm chứng trên máy dev có journal mang hình dạng khác. Lab này đưa máy của người báo lỗi ra khỏi vòng lặp:
 
 1. **Capture.** Người báo lỗi chạy `pamsignal --diagnose-journal` và `journalctl --header` (xem [hướng dẫn deployment](deployment.md#alert-cũ-sau-khi-restart)). Cả hai chỉ sinh ra metadata.
 2. **Rebuild.** `tests/journal_lab/gen_entries.py` ghi các entry tổng hợp với boot ID, thời gian wall-clock và thời gian monotonic tùy chọn, rồi `systemd-journal-remote` biến chúng thành file journal thật. `tests/journal_lab/chain.py` cho các file dùng chung một sequence number ID với sequence number nối tiếp nhau, giống như journald làm qua các lần rotate và restart sạch.
-3. **Replay.** `pamsignal --diagnose-journal --journal-dir DIR --boot-id ID --start-monotonic USEC` chạy đúng chuỗi match, bước seek và bước kiểm tra lúc khởi động của daemon trên thư mục đó, như thể nó khởi động trong boot `ID` tại uptime `USEC` micro giây.
-4. **Pin.** Thêm bố cục vào `tests/journal_lab/run.sh`, sửa code cho tới khi verdict là `CLEAN`, rồi giữ nó ở đó làm regression check.
+3. **Replay.** `pamsignal --diagnose-journal --journal-dir DIR --boot-id ID --start-monotonic USEC --start-realtime USEC` chạy đúng bộ đọc journal và bước kiểm tra lúc khởi động của daemon trên thư mục đó, như thể nó khởi động trong boot `ID` tại uptime và thời gian wall-clock đã cho. Với `--follow SECONDS` nó tiếp tục đọc, nên các entry mới được ghi vào thư mục trong lúc đó cho thấy daemon có đọc được chúng hay không.
+4. **Pin.** Thêm bố cục vào `tests/journal_lab/run.sh`, sửa code cho tới khi pass, rồi giữ nó ở đó làm regression check.
 
 ```bash
 meson compile -C build
 tests/journal_lab/run.sh            # cần python3 và systemd-journal-remote; không chạy bằng root
-tests/journal_lab/run.sh --strict   # fail cả với những bố cục còn đánh dấu "known"
+tests/journal_lab/run.sh --strict   # fail cả với những bố cục đánh dấu "known"
 ```
 
-`run.sh` đi kèm hai bố cục đối chứng phải luôn `CLEAN`, và một bố cục tái hiện đúng dấu hiệu của issue #52 trên systemd 252: một lần khởi động lại giữ nguyên boot ID trong khi monotonic clock chạy lại từ 0. libsystemd so sánh entry theo sequence number trong cùng một chuỗi file và theo thời gian monotonic giữa các chuỗi; trên bố cục đó hai cách so sánh mâu thuẫn nhau, và kết quả phụ thuộc vào thứ tự thư mục liệt kê các file. Cùng một bộ entry cho ra `WALK` (hàng nghìn entry bị bỏ qua) hoặc `REPLAY` (đăng nhập cũ bị alert lại) khi đổi tên file, còn một bố cục tương tự nhưng có reboot thật giữa hai lần chạy thì `CLEAN`.
+`run.sh` đi kèm hai bố cục đối chứng và các bố cục của issue #52: những lần khởi động lại giữ nguyên boot ID trong khi monotonic clock chạy lại từ 0, trong đó có một bố cục dựng lại từ host OpenVZ của người báo lỗi. Trên các bố cục đó, một handle libsystemd cho cả journal so sánh entry theo sequence number trong cùng một chuỗi file và theo thời gian monotonic giữa các chuỗi, hai cách so sánh mâu thuẫn nhau, và bộ đọc cũ gửi lại alert cho đăng nhập cũ hoặc ngừng đọc entry mới tùy theo tên file. Mọi bố cục phải khởi động `CLEAN`. Sau đó từng bố cục được kiểm tra trực tiếp: script ghi entry mới theo cách journald ghi trong khi bộ đọc đang chạy (ghi thêm vào file, một user journal mới, một bản sao entry trong file thứ hai, một lần rotate) và mỗi entry xác thực phải được đọc đúng một lần.
 
 Hãy chạy lab trên đúng phiên bản systemd nêu trong báo cáo. Một container Debian 12 (systemd 252) là đủ, vì không có bước nào cần journald đang chạy.
