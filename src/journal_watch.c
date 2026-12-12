@@ -1069,13 +1069,26 @@ static int ps_watch_has_slot(const ps_journal_watch_t *w, int system) {
 // Opens the journal file behind fd as a source. A file seen at startup is
 // positioned on its last entry, so the first next() returns the first entry
 // written after startup; a file that appeared later is read from its start.
-// On success the handle owns fd; on failure the caller still does.
+//
+// The file is opened through its /proc/self/fd path, not with
+// sd_journal_open_files_fd(): older libsystemd aborts there (seen with 245
+// on Ubuntu 20.04 and 249 on Ubuntu 22.04; 252 is fine), because it looks
+// the file up by path and a descriptor has none. The /proc path reopens the
+// same inode, so the checks the caller made on fd still hold. fd stays the
+// caller's to close. Once it is closed, the path libsystemd keeps for the
+// file names nothing useful, so a source handle must never be refreshed by
+// path (sd_journal_process(), sd_journal_get_fd(), sd_journal_wait()).
 static int ps_source_open(ps_source_t *s, int fd, const struct stat *st,
                           const char *path, int from_end) {
     memset(s, 0, sizeof(*s));
 
-    int fds[1] = {fd};
-    int r = sd_journal_open_files_fd(&s->j, fds, 1, 0);
+    char proc_path[32];
+    int n = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    if (n <= 0 || (size_t)n >= sizeof(proc_path))
+        return -ENAMETOOLONG;
+
+    const char *paths[] = {proc_path, NULL};
+    int r = sd_journal_open_files(&s->j, paths, 0);
     if (r < 0) {
         s->j = NULL;
         return r;
@@ -1096,11 +1109,9 @@ static int ps_source_open(ps_source_t *s, int fd, const struct stat *st,
     }
 
     if (r < 0) {
-        // The handle owns fd by now and closes it; -EALREADY tells the
-        // caller not to close it again.
         sd_journal_close(s->j);
         s->j = NULL;
-        return -EALREADY;
+        return r;
     }
 
     s->dev = st->st_dev;
@@ -1198,13 +1209,11 @@ static void ps_watch_add_file(ps_journal_watch_t *w, int dirfd, int dirindex,
 
     ps_source_t *s = &w->sources[w->source_count];
     int r = ps_source_open(s, fd, &st, path, startup);
+    close(fd);
     if (r < 0) {
-        if (r != -EALREADY)
-            close(fd);
         // Retried at the next rescan; a file journald is still creating
         // has no valid header yet.
-        ps_watch_warn(w, "cannot open journal file", path,
-                      r == -EALREADY ? EIO : -r);
+        ps_watch_warn(w, "cannot open journal file", path, -r);
         return;
     }
     s->dir = dirindex;
@@ -1432,6 +1441,12 @@ static void ps_watch_free(ps_journal_watch_t *w) {
     free(w);
 }
 
+// Journal files are opened through /proc/self/fd (see ps_source_open), so
+// without it no file can be read. Returns 0 or a negative errno.
+static int ps_proc_fd_check(void) {
+    return access("/proc/self/fd", X_OK) == 0 ? 0 : -errno;
+}
+
 // --- Public API ---
 
 int ps_journal_watch_init(ps_journal_watch_t **w) {
@@ -1439,7 +1454,16 @@ int ps_journal_watch_init(ps_journal_watch_t **w) {
     // the journal when the sources are opened is older than the gate.
     ps_start_gate_arm();
 
-    int r = ps_watch_new(w, NULL, 0);
+    int r = ps_proc_fd_check();
+    if (r < 0) {
+        sd_journal_print(LOG_ERR,
+                         "pamsignal: cannot open journal files without "
+                         "/proc/self/fd: %s",
+                         strerror(-r));
+        return PS_ERR_JOURNAL;
+    }
+
+    r = ps_watch_new(w, NULL, 0);
     if (r < 0) {
         sd_journal_print(LOG_ERR,
                          "pamsignal: cannot locate the journal "
@@ -1901,6 +1925,14 @@ int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
             return 1;
         }
         closedir(probe);
+    }
+
+    r = ps_proc_fd_check();
+    if (r < 0) {
+        fprintf(out,
+                "error: cannot open journal files without /proc/self/fd: %s\n",
+                strerror(-r));
+        return 1;
     }
 
     ps_journal_watch_t *w = NULL;

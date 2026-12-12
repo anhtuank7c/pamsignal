@@ -1127,10 +1127,31 @@ static void count_entry(sd_journal *j, void *ctx) {
     (*(int *)ctx)++;
 }
 
+// Counts this process's open file descriptors.
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    assert_non_null(d);
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] != '.')
+            n++;
+    }
+    closedir(d);
+    return n;
+}
+
+// Journal files are opened through /proc/self/fd, which a test host has.
+static void test_proc_fd_check(void **state) {
+    (void)state;
+    assert_int_equal(ps_proc_fd_check(), 0);
+}
+
 // A directory scan opens only active journal files, skips what is not a
 // journal, and tolerates a directory that does not exist yet.
 static void test_watch_scan_skips_non_journals(void **state) {
     (void)state;
+    int fds_before = count_open_fds();
     char dir[] = "/tmp/pamsignal-scan-XXXXXX";
     assert_non_null(mkdtemp(dir));
 
@@ -1153,6 +1174,8 @@ static void test_watch_scan_skips_non_journals(void **state) {
     ps_watch_step(w, 0, count_entry, &calls);
     assert_int_equal(calls, 0);
     ps_watch_free(w);
+    // A file that fails to open must not leave its descriptor behind.
+    assert_int_equal(count_open_fds(), fds_before);
 
     snprintf(path, sizeof(path), "%s/system.journal", dir);
     unlink(path);
@@ -1312,6 +1335,7 @@ int main(void) {
         cmocka_unit_test(test_watch_slots_reserved_for_system_journal),
         cmocka_unit_test(test_mask_machine_id),
         cmocka_unit_test(test_cursor_drop_hash),
+        cmocka_unit_test(test_proc_fd_check),
         cmocka_unit_test(test_watch_scan_skips_non_journals),
         cmocka_unit_test(test_diag_time_formats_utc),
         cmocka_unit_test_teardown(test_diagnose_reports_errors, teardown_gate),
