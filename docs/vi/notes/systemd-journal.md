@@ -7,7 +7,7 @@
 - **Ngày hoàn thành**: 17/02/2026
 - **Ngày cập nhật**: 20/02/2026
 
-> **Ghi chú (code hiện tại):** các đoạn code mẫu ở mục 4.2, 5.2 và 6.4 là bản phác thảo ban đầu. Hiện nay `src/journal_watch.c` gọi `sd_journal_wait()` với timeout 1 s (để báo watchdog cho systemd và xử lý SIGHUP), xử lý mọi loại sự kiện PAM chứ không chỉ đăng nhập thành công, vẫn phải phân tích nội dung `MESSAGE` (`ps_parse_message()` trong `src/utils.c`), bỏ qua các entry có `_EXE` không phải binary tin cậy, và gửi cảnh báo qua một tiến trình con `curl` được fork tới Telegram, Slack, Teams, WhatsApp, Discord hoặc custom webhook. Không có kênh email.
+> **Ghi chú (code hiện tại):** các đoạn code mẫu ở mục 4.2, 5.2 và 6.4 là bản phác thảo ban đầu. Hiện nay `src/journal_watch.c` mở mỗi file journal đang ghi bằng một handle `sd_journal` riêng, theo dõi các thư mục journal bằng inotify và poll với timeout 1 s (để báo watchdog cho systemd và xử lý SIGHUP), lọc theo `SYSLOG_IDENTIFIER` và `_SYSTEMD_UNIT` trong code thay vì dùng `sd_journal_add_match()` (xem quyết định thiết kế trong `docs/vi/architecture.md`), xử lý mọi loại sự kiện PAM chứ không chỉ đăng nhập thành công, vẫn phải phân tích nội dung `MESSAGE` (`ps_parse_message()` trong `src/utils.c`), bỏ qua các entry có `_EXE` không phải binary tin cậy, và gửi cảnh báo qua một tiến trình con `curl` được fork tới Telegram, Slack, Teams, WhatsApp, Discord hoặc custom webhook. Không có kênh email.
 
 ## 1. Mục Tiêu
 

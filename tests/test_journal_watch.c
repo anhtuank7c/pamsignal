@@ -707,6 +707,526 @@ static void test_trusted_exe_rejects_paths_without_slash(void **state) {
     assert_int_equal(ps_is_trusted_exe("sshd-session"), 0);
 }
 
+// --- Startup gate (issue #52: no replay of pre-start entries) ---
+
+static const sd_id128_t BOOT_A = {{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                   0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                                   0x0f, 0x10}};
+static const sd_id128_t BOOT_B = {{0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+                                   0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+                                   0xff, 0x00}};
+
+static int teardown_gate(void **state) {
+    (void)state;
+    start_gate_armed = 0;
+    start_boot_known = 0;
+    start_mono_usec = 0;
+    stale_skipped = 0;
+    gate_run_fixed = 0;
+    gate_run_usec = 0;
+    return 0;
+}
+
+static void test_gate_drops_entry_before_start_same_boot(void **state) {
+    (void)state;
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 4999999ULL, BOOT_A, 1, 5000000ULL), 1);
+    assert_int_equal(ps_entry_predates_start(BOOT_A, 0, BOOT_A, 1, 5000000ULL),
+                     1);
+}
+
+static void test_gate_keeps_entry_at_or_after_start_same_boot(void **state) {
+    (void)state;
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 5000000ULL, BOOT_A, 1, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 5000001ULL, BOOT_A, 1, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, UINT64_MAX, BOOT_A, 1, 5000000ULL), 0);
+}
+
+// A previous boot's monotonic clock restarts near zero, but it can also be
+// far larger than ours (long uptime before reboot). Either way it is older.
+static void test_gate_drops_entry_from_other_boot(void **state) {
+    (void)state;
+    assert_int_equal(ps_entry_predates_start(BOOT_B, 1, BOOT_A, 1, 5000000ULL),
+                     1);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_B, UINT64_MAX, BOOT_A, 1, 5000000ULL), 1);
+}
+
+// Under the shipped unit the boot ID is hidden (ProcSubset=pid). The gate
+// then compares monotonic time only: an entry at or after the start point is
+// kept whatever its boot ID, an earlier one is dropped.
+static void test_gate_unknown_boot_compares_monotonic_only(void **state) {
+    (void)state;
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_B, 4999999ULL, BOOT_A, 0, 5000000ULL), 1);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_B, 5000000ULL, BOOT_A, 0, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 5000001ULL, BOOT_A, 0, 5000000ULL), 0);
+    assert_int_equal(
+        ps_entry_predates_start(BOOT_A, 4999999ULL, BOOT_A, 0, 5000000ULL), 1);
+}
+
+// Issue #52, third report: an OpenVZ container keeps the boot ID across a
+// restart and its monotonic clock starts again. An entry of the earlier run
+// has this boot ID and, if that run was up longer, a monotonic stamp after
+// the start point; only its run start (realtime minus monotonic) tells it
+// apart. RUN_NOW is the current run start, 2026-11-29 in usec.
+#define RUN_NOW  1795989268000000LL
+#define DAY_USEC 86400000000ULL
+
+static void test_gate_run_keeps_entry_of_current_run(void **state) {
+    (void)state;
+    uint64_t mono = 12 * DAY_USEC;
+    uint64_t rt = (uint64_t)RUN_NOW + mono;
+    assert_int_equal(ps_entry_from_other_run(rt, mono, RUN_NOW), 0);
+    // Clock jitter between the two stamps, either way, up to the slack.
+    assert_int_equal(
+        ps_entry_from_other_run(rt + PS_GATE_RUN_SLACK_USEC, mono, RUN_NOW), 0);
+    assert_int_equal(
+        ps_entry_from_other_run(rt - PS_GATE_RUN_SLACK_USEC, mono, RUN_NOW), 0);
+}
+
+static void test_gate_run_drops_entry_of_earlier_run(void **state) {
+    (void)state;
+    // Earlier run: started 30 days before the current one, up 17 days, so
+    // its last entries carry a monotonic stamp 5 days past ours.
+    int64_t run_old = RUN_NOW - (int64_t)(30 * DAY_USEC);
+    uint64_t mono = 17 * DAY_USEC;
+    uint64_t rt = (uint64_t)run_old + mono;
+    assert_int_equal(ps_entry_from_other_run(rt, mono, RUN_NOW), 1);
+    // One microsecond past the slack on either side is another run.
+    uint64_t cur = (uint64_t)RUN_NOW + mono;
+    assert_int_equal(ps_entry_from_other_run(cur + PS_GATE_RUN_SLACK_USEC + 1,
+                                             mono, RUN_NOW),
+                     1);
+    assert_int_equal(ps_entry_from_other_run(cur - PS_GATE_RUN_SLACK_USEC - 1,
+                                             mono, RUN_NOW),
+                     1);
+}
+
+// Stamps come from journal files; extreme values must not overflow.
+static void test_gate_run_extreme_stamps(void **state) {
+    (void)state;
+    assert_int_equal(ps_entry_from_other_run(0, UINT64_MAX, INT64_MAX), 1);
+    assert_int_equal(ps_entry_from_other_run(UINT64_MAX, 0, INT64_MIN), 1);
+    assert_int_equal(ps_entry_from_other_run(UINT64_MAX, 0, INT64_MAX), 0);
+}
+
+static void test_gate_run_now_reads_clocks_or_fixed_value(void **state) {
+    (void)state;
+    int64_t run = 0;
+
+    gate_run_fixed = 0;
+    uint64_t rt = ps_clock_usec(CLOCK_REALTIME);
+    uint64_t mono = ps_clock_usec(CLOCK_MONOTONIC);
+    assert_int_equal(ps_gate_run_now(&run), 0);
+    int64_t expect = ps_run_start(rt, mono);
+    int64_t low = expect - 1000000;
+    int64_t high = expect + 1000000;
+    assert_true(run > low);
+    assert_true(run < high);
+
+    gate_run_fixed = 1;
+    gate_run_usec = 42;
+    assert_int_equal(ps_gate_run_now(&run), 0);
+    assert_true(run == 42);
+
+    // Arming the daemon's gate always returns to the live clocks.
+    ps_start_gate_arm();
+    assert_int_equal(gate_run_fixed, 0);
+}
+
+// When disarmed the gate must fail open without touching the journal handle.
+static void test_gate_disarmed_accepts_everything(void **state) {
+    (void)state;
+    start_gate_armed = 0;
+    assert_int_equal(ps_entry_is_stale(NULL), 0);
+}
+
+static void test_gate_arm_records_current_boot_and_clock(void **state) {
+    (void)state;
+    stale_skipped = 7;
+
+    struct timespec before;
+    assert_int_equal(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+    uint64_t before_usec = ((uint64_t)before.tv_sec * 1000000ULL) +
+                           ((uint64_t)before.tv_nsec / 1000ULL);
+
+    ps_start_gate_arm();
+
+    assert_int_equal(start_gate_armed, 1);
+    assert_int_equal(start_boot_known, 1);
+    assert_int_equal(stale_skipped, 0);
+    assert_true(start_mono_usec >= before_usec);
+
+    sd_id128_t boot;
+    assert_int_equal(sd_id128_get_boot(&boot), 0);
+    assert_true(sd_id128_equal(boot, start_boot_id));
+
+    // An entry stamped just before arming, in this boot, is stale; one
+    // stamped at the recorded start point is not.
+    assert_int_equal(ps_entry_predates_start(boot, before_usec - 1,
+                                             start_boot_id, 1, start_mono_usec),
+                     1);
+    assert_int_equal(ps_entry_predates_start(boot, start_mono_usec,
+                                             start_boot_id, 1, start_mono_usec),
+                     0);
+}
+
+// The unit passes the boot ID via %b (32 lowercase hex digits). UUID form
+// is accepted too; anything else, or an all-zero ID, is rejected so a bad
+// value cannot narrow the journal match to a boot that never logs.
+static void test_parse_boot_id_accepts_hex_and_uuid(void **state) {
+    (void)state;
+    sd_id128_t id = {{0}};
+    assert_int_equal(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f10", &id),
+                     0);
+    assert_true(sd_id128_equal(id, BOOT_A));
+    assert_int_equal(
+        ps_parse_boot_id("f1f2f3f4-f5f6-f7f8-f9fa-fbfcfdfeff00", &id), 0);
+    assert_true(sd_id128_equal(id, BOOT_B));
+}
+
+static void test_parse_boot_id_rejects_bad_values(void **state) {
+    (void)state;
+    sd_id128_t id = BOOT_A;
+    assert_true(ps_parse_boot_id(NULL, &id) < 0);
+    assert_true(ps_parse_boot_id("", &id) < 0);
+    assert_true(ps_parse_boot_id("%b", &id) < 0);
+    assert_true(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f", &id) < 0);
+    assert_true(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f1011", &id) <
+                0);
+    assert_true(ps_parse_boot_id("zz02030405060708090a0b0c0d0e0f10", &id) < 0);
+    assert_true(ps_parse_boot_id("00000000000000000000000000000000", &id) < 0);
+    assert_true(ps_parse_boot_id("0102030405060708090a0b0c0d0e0f10", NULL) < 0);
+    // Rejections leave the output untouched.
+    assert_true(sd_id128_equal(id, BOOT_A));
+}
+
+// --- Journal diagnosis (--diagnose-journal) ---
+
+#define CURSOR_A                                                        \
+    "s=0102030405060708090a0b0c0d0e0f10;i=1f3b;"                        \
+    "b=f1f2f3f4f5f6f7f8f9fafbfcfdfeff00;m=191ba63fa40;t=662496fcb6800;" \
+    "x=be02f3b65890389f"
+
+static void test_cursor_parse_reads_all_parts(void **state) {
+    (void)state;
+    ps_cursor_info_t ci;
+    assert_int_equal(ps_cursor_parse(CURSOR_A, &ci), 0);
+    assert_true(sd_id128_equal(ci.seqnum_id, BOOT_A));
+    assert_true(sd_id128_equal(ci.boot_id, BOOT_B));
+    assert_true(ci.seqnum == 0x1f3bULL);
+    assert_true(ci.monotonic == 0x191ba63fa40ULL);
+    assert_true(ci.realtime == 0x662496fcb6800ULL);
+}
+
+// The cursor comes from libsystemd, but the parser must still fail closed
+// on anything it does not recognise instead of reporting zeroed fields.
+static void test_cursor_parse_rejects_incomplete_or_malformed(void **state) {
+    (void)state;
+    ps_cursor_info_t ci;
+    assert_true(ps_cursor_parse(NULL, &ci) < 0);
+    assert_true(ps_cursor_parse(CURSOR_A, NULL) < 0);
+    assert_true(ps_cursor_parse("", &ci) < 0);
+    assert_true(ps_cursor_parse("garbage", &ci) < 0);
+    // Realtime part missing.
+    assert_true(ps_cursor_parse("s=0102030405060708090a0b0c0d0e0f10;i=1;"
+                                "b=f1f2f3f4f5f6f7f8f9fafbfcfdfeff00;m=2",
+                                &ci) < 0);
+    // Non-hex number.
+    assert_true(ps_cursor_parse("s=0102030405060708090a0b0c0d0e0f10;i=zz;"
+                                "b=f1f2f3f4f5f6f7f8f9fafbfcfdfeff00;m=2;t=3",
+                                &ci) < 0);
+    // Value longer than any ID or 64-bit number.
+    assert_true(
+        ps_cursor_parse("s=0102030405060708090a0b0c0d0e0f100102030405060708;"
+                        "i=1;b=f1f2f3f4f5f6f7f8f9fafbfcfdfeff00;m=2;t=3",
+                        &ci) < 0);
+}
+
+static void test_parse_hex_u64(void **state) {
+    (void)state;
+    uint64_t v = 7;
+    assert_int_equal(ps_parse_hex_u64("0", &v), 0);
+    assert_true(v == 0);
+    assert_int_equal(ps_parse_hex_u64("ffffffffffffffff", &v), 0);
+    assert_true(v == UINT64_MAX);
+    assert_true(ps_parse_hex_u64("", &v) < 0);
+    assert_true(ps_parse_hex_u64(NULL, &v) < 0);
+    assert_true(ps_parse_hex_u64("12g", &v) < 0);
+    assert_true(ps_parse_hex_u64("1ffffffffffffffff", &v) < 0);
+}
+
+static ps_cursor_info_t make_ci(sd_id128_t seqnum_id, sd_id128_t boot,
+                                uint64_t seqnum, uint64_t mono, uint64_t rt) {
+    ps_cursor_info_t ci = {.seqnum_id = seqnum_id,
+                           .boot_id = boot,
+                           .seqnum = seqnum,
+                           .monotonic = mono,
+                           .realtime = rt};
+    return ci;
+}
+
+// Realtime minus monotonic identifies one run of the system: two entries
+// with the same boot ID but different run starts were not written in the
+// same run (the issue #52 lab layout).
+static void test_cursor_run_start(void **state) {
+    (void)state;
+    ps_cursor_info_t a = make_ci(BOOT_A, BOOT_A, 1, 5000000ULL, 105000000ULL);
+    ps_cursor_info_t b = make_ci(BOOT_A, BOOT_A, 2, 9000000ULL, 109000000ULL);
+    ps_cursor_info_t c = make_ci(BOOT_A, BOOT_A, 3, 9000000ULL, 909000000ULL);
+    assert_true(ps_cursor_run_start(&a) == 100000000LL);
+    assert_true(ps_cursor_run_start(&a) == ps_cursor_run_start(&b));
+    assert_true(ps_cursor_run_start(&c) != ps_cursor_run_start(&a));
+    // A wall clock that was never set must not wrap.
+    ps_cursor_info_t d = make_ci(BOOT_A, BOOT_A, 4, 9000000ULL, 1000ULL);
+    assert_true(ps_cursor_run_start(&d) < 0);
+}
+
+// Stamps come from journal files the caller may have chosen, so the signed
+// difference must saturate, never overflow.
+static void test_usec_diff_saturates(void **state) {
+    (void)state;
+    assert_true(ps_usec_diff(10, 3) == 7);
+    assert_true(ps_usec_diff(3, 10) == -7);
+    assert_true(ps_usec_diff(5, 5) == 0);
+    assert_true(ps_usec_diff(UINT64_MAX, 0) == INT64_MAX);
+    assert_true(ps_usec_diff(0, UINT64_MAX) == INT64_MIN);
+    assert_true(ps_usec_diff((uint64_t)INT64_MAX, 0) == INT64_MAX);
+}
+
+// Only the files journald writes to are read; archived, corrupt and remote
+// files never receive new entries.
+static void test_active_journal_names(void **state) {
+    (void)state;
+    assert_int_equal(ps_is_active_journal_name("system.journal"), 1);
+    assert_int_equal(ps_is_active_journal_name("user-1000.journal"), 1);
+    assert_int_equal(ps_is_active_journal_name("user-4294967294.journal"), 1);
+    assert_int_equal(ps_is_active_journal_name("system@0123-0001-0002.journal"),
+                     0);
+    assert_int_equal(ps_is_active_journal_name("user-1000@abc.journal"), 0);
+    assert_int_equal(ps_is_active_journal_name("system.journal~"), 0);
+    assert_int_equal(ps_is_active_journal_name("system@x.journal~"), 0);
+    assert_int_equal(ps_is_active_journal_name("remote-host.journal"), 0);
+    assert_int_equal(ps_is_active_journal_name("user-.journal"), 0);
+    assert_int_equal(ps_is_active_journal_name("user-12345678901.journal"), 0);
+    assert_int_equal(ps_is_active_journal_name("user-1000.journal.bak"), 0);
+    assert_int_equal(ps_is_active_journal_name(""), 0);
+    assert_int_equal(ps_is_active_journal_name(NULL), 0);
+}
+
+// journald copies runtime entries into the persistent journal with their
+// timestamps; the copy must not be alerted a second time. Two equal
+// entries in the same file are both real and are both read.
+static void test_recent_seen_drops_copies(void **state) {
+    (void)state;
+    ps_journal_watch_t *w = calloc(1, sizeof(*w));
+    assert_non_null(w);
+
+    ps_entry_key_t a = {.boot = BOOT_A,
+                        .mono = 10,
+                        .rt = 20,
+                        .msg_hash = 30,
+                        .dev = 1,
+                        .ino = 7};
+    ps_entry_key_t copy = a;
+    copy.ino = 8;
+    assert_int_equal(ps_recent_seen(w, &a), 0);
+    assert_int_equal(ps_recent_seen(w, &copy), 1);
+    assert_int_equal(ps_recent_seen(w, &a), 0);
+
+    ps_entry_key_t other_dev = a;
+    other_dev.dev = 2;
+    assert_int_equal(ps_recent_seen(w, &other_dev), 1);
+
+    ps_entry_key_t b = copy;
+    b.msg_hash = 31;
+    assert_int_equal(ps_recent_seen(w, &b), 0);
+
+    ps_entry_key_t c = copy;
+    c.boot = BOOT_B;
+    assert_int_equal(ps_recent_seen(w, &c), 0);
+
+    // The ring is bounded: after PS_RECENT_MAX other entries, a is gone.
+    for (unsigned i = 0; i < PS_RECENT_MAX; i++) {
+        ps_entry_key_t k = {.boot = BOOT_A, .mono = 1000 + i, .rt = 1};
+        assert_int_equal(ps_recent_seen(w, &k), 0);
+    }
+    assert_true(w->recent_count == PS_RECENT_MAX);
+    assert_int_equal(ps_recent_seen(w, &copy), 0);
+    free(w);
+}
+
+// User journals cannot take the slots kept for system.journal, which
+// carries sshd and login events.
+static void test_watch_slots_reserved_for_system_journal(void **state) {
+    (void)state;
+    ps_journal_watch_t *w = calloc(1, sizeof(*w));
+    assert_non_null(w);
+
+    w->source_count = 0;
+    assert_int_equal(ps_watch_has_slot(w, 0), 1);
+    w->source_count = PS_USER_SOURCES_MAX - 1;
+    assert_int_equal(ps_watch_has_slot(w, 0), 1);
+    w->source_count = PS_USER_SOURCES_MAX;
+    assert_int_equal(ps_watch_has_slot(w, 0), 0);
+    assert_int_equal(ps_watch_has_slot(w, 1), 1);
+    w->source_count = PS_SOURCES_MAX - 1;
+    assert_int_equal(ps_watch_has_slot(w, 1), 1);
+    w->source_count = PS_SOURCES_MAX;
+    assert_int_equal(ps_watch_has_slot(w, 1), 0);
+    assert_true(PS_USER_SOURCES_MAX >= 2 * PS_DIRS_MAX);
+    free(w);
+}
+
+// Diagnosis reports may be posted in public: the machine ID in a path is
+// masked wherever it appears, and a short buffer truncates cleanly.
+static void test_mask_machine_id(void **state) {
+    (void)state;
+    char buf[PS_PATH_MAX];
+
+    ps_mask_machine_id("/var/log/journal/0123456789abcdef0123456789ABCDEF", buf,
+                       sizeof(buf));
+    assert_string_equal(buf, "/var/log/journal/MACHINE-ID");
+    ps_mask_machine_id("/tmp/0123456789abcdef0123456789abcdef/x/", buf,
+                       sizeof(buf));
+    assert_string_equal(buf, "/tmp/MACHINE-ID/x/");
+    // 31 or 33 hex digits, or a non-hex digit: not a machine ID.
+    ps_mask_machine_id("/a/0123456789abcdef0123456789abcde", buf, sizeof(buf));
+    assert_string_equal(buf, "/a/0123456789abcdef0123456789abcde");
+    ps_mask_machine_id("/a/0123456789abcdef0123456789abcdef0", buf,
+                       sizeof(buf));
+    assert_string_equal(buf, "/a/0123456789abcdef0123456789abcdef0");
+    ps_mask_machine_id("/a/0123456789abcdef0123456789abcdeg", buf, sizeof(buf));
+    assert_string_equal(buf, "/a/0123456789abcdef0123456789abcdeg");
+    ps_mask_machine_id("", buf, sizeof(buf));
+    assert_string_equal(buf, "");
+
+    char small[8];
+    ps_mask_machine_id("/var/log/journal", small, sizeof(small));
+    assert_string_equal(small, "/var/");
+}
+
+static void test_cursor_drop_hash(void **state) {
+    (void)state;
+    char cursor[] = "s=1;i=2;b=3;m=4;t=5;x=6";
+    ps_cursor_drop_hash(cursor);
+    assert_string_equal(cursor, "s=1;i=2;b=3;m=4;t=5");
+    char plain[] = "s=1;i=2";
+    ps_cursor_drop_hash(plain);
+    assert_string_equal(plain, "s=1;i=2");
+}
+
+static void count_entry(sd_journal *j, void *ctx) {
+    (void)j;
+    (*(int *)ctx)++;
+}
+
+// A directory scan opens only active journal files, skips what is not a
+// journal, and tolerates a directory that does not exist yet.
+static void test_watch_scan_skips_non_journals(void **state) {
+    (void)state;
+    char dir[] = "/tmp/pamsignal-scan-XXXXXX";
+    assert_non_null(mkdtemp(dir));
+
+    char path[256];
+    snprintf(path, sizeof(path), "%s/system.journal", dir);
+    FILE *f = fopen(path, "w");
+    assert_non_null(f);
+    fputs("not a journal file\n", f);
+    fclose(f);
+    snprintf(path, sizeof(path), "%s/system@old.journal", dir);
+    f = fopen(path, "w");
+    assert_non_null(f);
+    fclose(f);
+
+    ps_journal_watch_t *w = NULL;
+    int calls = 0;
+    assert_int_equal(ps_watch_new(&w, dir, 1), 0);
+    ps_watch_scan(w, 1, count_entry, &calls);
+    assert_int_equal(w->source_count, 0);
+    ps_watch_step(w, 0, count_entry, &calls);
+    assert_int_equal(calls, 0);
+    ps_watch_free(w);
+
+    snprintf(path, sizeof(path), "%s/system.journal", dir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system@old.journal", dir);
+    unlink(path);
+    rmdir(dir);
+
+    // Gone directory: nothing to read, no crash, retried on later scans.
+    assert_int_equal(ps_watch_new(&w, dir, 1), 0);
+    ps_watch_scan(w, 1, count_entry, &calls);
+    assert_int_equal(w->source_count, 0);
+    ps_watch_free(w);
+}
+
+static void test_diag_time_formats_utc(void **state) {
+    (void)state;
+    char buf[32];
+    ps_diag_time(0, buf, sizeof(buf));
+    assert_string_equal(buf, "1970-01-01T00:00:00Z");
+    ps_diag_time(1796920000000000ULL, buf, sizeof(buf));
+    assert_string_equal(buf, "2026-12-10T16:26:40Z");
+    ps_diag_run_time(-1, buf, sizeof(buf));
+    assert_string_equal(buf, "before-1970");
+}
+
+// An unreadable directory or a malformed boot ID is an error, not a
+// CLEAN verdict.
+static void test_diagnose_reports_errors(void **state) {
+    (void)state;
+    FILE *sink = fopen("/dev/null", "w");
+    assert_non_null(sink);
+
+    ps_diagnose_opts_t missing = {.journal_dir = "/nonexistent/pamsignal-lab"};
+    assert_int_equal(ps_journal_diagnose(&missing, sink), 1);
+    assert_int_equal(ps_journal_diagnose(NULL, sink), 1);
+    assert_int_equal(ps_journal_diagnose(&missing, NULL), 1);
+
+    ps_diagnose_opts_t bad_boot = {.journal_dir = "/tmp", .boot_id = "zz"};
+    assert_int_equal(ps_journal_diagnose(&bad_boot, sink), 1);
+    fclose(sink);
+}
+
+// An empty journal directory has nothing to replay: the rehearsal runs to
+// the end and uses the start point given on the command line.
+static void test_diagnose_empty_directory_is_clean(void **state) {
+    (void)state;
+    char dir[] = "/tmp/pamsignal-diag-XXXXXX";
+    assert_non_null(mkdtemp(dir));
+
+    FILE *sink = fopen("/dev/null", "w");
+    assert_non_null(sink);
+    ps_diagnose_opts_t opts = {.journal_dir = dir,
+                               .boot_id = "0102030405060708090a0b0c0d0e0f10",
+                               .start_mono_usec = 42,
+                               .have_start_mono = 1,
+                               .start_rt_usec = 1000042,
+                               .have_start_rt = 1,
+                               .follow_sec = 1};
+    // --follow runs the event loop while `running` is set.
+    running = 1;
+    uint64_t before = ps_clock_usec(CLOCK_MONOTONIC);
+    assert_int_equal(ps_journal_diagnose(&opts, sink), 0);
+    assert_true(ps_clock_usec(CLOCK_MONOTONIC) - before >= 900000ULL);
+    running = 0;
+    assert_true(start_boot_known);
+    assert_true(sd_id128_equal(start_boot_id, BOOT_A));
+    assert_true(start_mono_usec == 42);
+    // --start-realtime fixes the run start the gate expects.
+    assert_int_equal(gate_run_fixed, 1);
+    assert_true(gate_run_usec == 1000000);
+    fclose(sink);
+    rmdir(dir);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_init_zero_capacity_rejected, teardown),
@@ -767,6 +1287,36 @@ int main(void) {
         cmocka_unit_test(test_trusted_exe_rejects_basename_imposters),
         cmocka_unit_test(test_trusted_exe_rejects_null_and_empty),
         cmocka_unit_test(test_trusted_exe_rejects_paths_without_slash),
+        cmocka_unit_test(test_gate_drops_entry_before_start_same_boot),
+        cmocka_unit_test(test_gate_keeps_entry_at_or_after_start_same_boot),
+        cmocka_unit_test(test_gate_drops_entry_from_other_boot),
+        cmocka_unit_test(test_gate_unknown_boot_compares_monotonic_only),
+        cmocka_unit_test(test_gate_run_keeps_entry_of_current_run),
+        cmocka_unit_test(test_gate_run_drops_entry_of_earlier_run),
+        cmocka_unit_test(test_gate_run_extreme_stamps),
+        cmocka_unit_test_teardown(test_gate_run_now_reads_clocks_or_fixed_value,
+                                  teardown_gate),
+        cmocka_unit_test(test_parse_boot_id_accepts_hex_and_uuid),
+        cmocka_unit_test(test_parse_boot_id_rejects_bad_values),
+        cmocka_unit_test_teardown(test_gate_disarmed_accepts_everything,
+                                  teardown_gate),
+        cmocka_unit_test_teardown(test_gate_arm_records_current_boot_and_clock,
+                                  teardown_gate),
+        cmocka_unit_test(test_cursor_parse_reads_all_parts),
+        cmocka_unit_test(test_cursor_parse_rejects_incomplete_or_malformed),
+        cmocka_unit_test(test_parse_hex_u64),
+        cmocka_unit_test(test_cursor_run_start),
+        cmocka_unit_test(test_usec_diff_saturates),
+        cmocka_unit_test(test_active_journal_names),
+        cmocka_unit_test(test_recent_seen_drops_copies),
+        cmocka_unit_test(test_watch_slots_reserved_for_system_journal),
+        cmocka_unit_test(test_mask_machine_id),
+        cmocka_unit_test(test_cursor_drop_hash),
+        cmocka_unit_test(test_watch_scan_skips_non_journals),
+        cmocka_unit_test(test_diag_time_formats_utc),
+        cmocka_unit_test_teardown(test_diagnose_reports_errors, teardown_gate),
+        cmocka_unit_test_teardown(test_diagnose_empty_directory_is_clean,
+                                  teardown_gate),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

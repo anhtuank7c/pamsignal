@@ -781,7 +781,7 @@ jobs:
           sudo journalctl -u ssh --since '60 sec ago' --no-pager | tail -30
           echo "::endgroup::"
 
-          # Wait for pamsignal's event loop (1 s sd_journal_wait) + curl round-trip.
+          # Wait for pamsignal's event loop (1 s poll) + curl round-trip.
           sleep 8
           echo "::group::Daemon journal output"
           sudo journalctl -t pamsignal --since '60 sec ago' --no-pager

@@ -20,6 +20,15 @@ pamsignal \- real-time PAM authentication monitor with multi-channel alerts
 .IR PATH ]
 .br
 .B pamsignal
+.B \-\-diagnose\-journal
+.RB [ \-\-journal\-dir
+.IR PATH ]
+.RB [ \-\-boot\-id
+.IR ID ]
+.RB [ \-\-start\-monotonic
+.IR USEC ]
+.br
+.B pamsignal
 .RB { \-V \ |\  \-\-version }
 .br
 .B pamsignal
@@ -124,6 +133,61 @@ Exit status is 0 only if every configured channel accepted the message; it
 is 1 if any channel failed or none is configured. Like
 .BR \-\-check\-config ,
 it refuses to run as root; run it as the service user.
+.TP
+.B \-\-diagnose\-journal
+Rehearse daemon startup against the journal and exit. The daemon's own
+journal reader and startup check are used, but nothing is logged and no
+alert is sent. The report on standard output lists the journal files that
+would be read and where each read starts, how many entries the first read
+returns, how many the startup check drops and why, and how many entries
+recorded before startup would be processed again. It contains metadata only
+(journal cursors, boot IDs, timestamps, counters; the machine ID in paths
+is masked) and never message text, user names, addresses or host names.
+The last line is the verdict:
+.BR CLEAN ,
+.B WALK
+(older entries were read and all dropped by the startup check) or
+.B REPLAY
+(older entries would be processed again).
+Exit status is 0 for
+.B CLEAN
+and 3 otherwise. Use it when a restart sends alerts for old logins. It
+refuses to run as root; run it as the service user. No configuration file
+is read.
+.RS
+.TP
+.BI \-\-journal\-dir " PATH"
+Read the journal files in
+.I PATH
+instead of the local journal. Every entry in the directory counts as
+recorded before startup.
+.TP
+.BI \-\-boot\-id " ID"
+Use
+.I ID
+as the current boot ID instead of the detected one.
+.TP
+.BI \-\-start\-monotonic " USEC"
+Use
+.I USEC
+(microseconds of uptime) as the start point instead of the current clock.
+.TP
+.BI \-\-start\-realtime " USEC"
+Use
+.I USEC
+(microseconds since the epoch) as the wall-clock start time instead of the
+current clock.
+.TP
+.BI \-\-follow " SECONDS"
+After the first read, keep reading for
+.I SECONDS
+(1 to 3600) and count the new entries, the way the running daemon would
+read them. Log in from another terminal meanwhile to see the login read.
+.RE
+.IP
+These sub-options are only accepted together with
+.BR \-\-diagnose\-journal .
+The first four replay a journal layout rebuilt from a report.
 .TP
 .BR \-V ", " \-\-version
 Print the daemon's version (e.g. "pamsignal @VERSION@") to standard output
@@ -254,13 +318,21 @@ configuration file failed to load. For
 .BR \-\-check\-config :
 the file is invalid or missing. For
 .BR \-\-test\-alert :
-a channel failed or none is configured.
+a channel failed or none is configured. For
+.BR \-\-diagnose\-journal :
+the journal could not be opened.
 .TP
 .B 2
-Unrecognized option, or
-.B \-c
-without a
-.IR PATH .
+Unrecognized option, an option without its argument, or a
+.B \-\-diagnose\-journal
+sub-option used without it.
+.TP
+.B 3
+.BR \-\-diagnose\-journal :
+the first read returned entries recorded before startup (verdict
+.B WALK
+or
+.BR REPLAY ).
 .TP
 .B non\-zero (other)
 An internal subsystem failed to initialize: signal handlers, daemonize,

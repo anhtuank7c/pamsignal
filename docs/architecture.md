@@ -20,7 +20,7 @@ The numbers follow one authentication event:
 
 1. An SSH client, or a local user running `sudo` / `su` / `login`, tries to authenticate.
 2. The PAM service writes a log line to journald, which stamps it with trusted metadata (`_EXE`, `_PID`, `_UID`, `_HOSTNAME`).
-3. The daemon wakes from `sd_journal_wait()` and reads the entry, filtered to the syslog identifiers sshd, sshd-session, sudo, su and login, plus anything from `ssh.service` / `sshd.service`.
+3. The daemon wakes on an inotify event and reads the entry from the journal file it was written to, keeping only the syslog identifiers sshd, sshd-session, sudo, su and login, plus anything from `ssh.service` / `sshd.service`.
 4. `utils.c` parses the message into a structured event.
 5. `journal_watch.c` writes the structured event back to the journal (see [Structured journal fields](#structured-journal-fields)).
 6. `notify.c` decides whether the event should alert and formats it.
@@ -33,7 +33,7 @@ The numbers follow one authentication event:
 | `main.c` | CLI parsing (`--check-config`, `--test-alert`, ...), refusing root, journal access check, startup order, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_NPROC` cap on curl children |
 | `init.c` | Signal handlers (atomic flags), automatic reaping of curl children, PID file |
 | `config.c` | INI parser, validation, `trusted_sources`, SIGHUP reload into a temporary struct |
-| `journal_watch.c` | Journal subscription, event loop, `_EXE` spoof check, structured journal output, brute-force and login-after-failures tracking |
+| `journal_watch.c` | Journal reading (one reader per active journal file), startup gate, event loop, `_EXE` spoof check, structured journal output, brute-force and login-after-failures tracking |
 | `utils.c` | Anchored PAM message parsers, IP validation (`inet_pton`), log sanitization |
 | `notify.c` | Notification-type filter and cooldown, chat text (compact / pretty), ECS JSON, memfd-backed curl config, fork+exec dispatch |
 
@@ -146,6 +146,11 @@ Three concerns balanced:
 - **Simplicity:** `curl` is already on almost every Linux server (and the packages depend on it). No new library to compile or link.
 
 A separate relay (journal subscriber in Python) is the architecturally purest approach but doubles the operational complexity. Fork+exec achieves the same fault isolation with zero user-facing complexity.
+
+**Why one reader per journal file (not one handle over the whole journal)?**
+A single `sd_journal` handle merges all journal files into one stream by comparing entries: by sequence number inside one file chain, otherwise by monotonic time when the boot ID matches. Some container platforms (OpenVZ) keep the boot ID across a container restart while the monotonic clock starts again, so the monotonic times of two runs cannot be compared. The merge order then contradicts itself: a restart could replay old logins, and new entries could be skipped for days because they compared as older than the read position ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Newer systemd releases compare the same way. The daemon therefore opens only the files journald writes to (`system.journal`, `user-<uid>.journal`), each through its own handle that never compares entries across files. A file present at startup is read from its end, a file that appears later (rotation, a user's first session) from its start, and a file that is rotated away is read to its end before it is closed. inotify on the journal directories wakes the loop, and a rescan every 10 seconds covers lost events. Archived files are never opened, which also keeps the journal size out of the service's memory. At most 64 files are open at once; user journals may take 60 of them, so `system.journal`, which carries the sshd and login events, always gets a slot, and refused user journals are logged with a count. Since journald's flush from `/run` to `/var` writes the same entry into a second file, an entry already read from another file is dropped; only entries from a trusted executable enter that check.
+
+The startup gate drops anything recorded before the daemon started, as defense in depth: an entry of another boot, an entry stamped before the start point on the monotonic clock, and an entry of an earlier run of the same boot ID (its wall-clock time minus its monotonic time differs from the current run's).
 
 **Why non-root?**
 The daemon only needs to read the journal. Running as root would widen the attack surface for zero benefit. The `systemd-journal` group grants read access.

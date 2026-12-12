@@ -1,12 +1,20 @@
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <syslog.h>
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-journal.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "init.h"
@@ -481,18 +489,305 @@ static void ps_log_event(const ps_pam_event_t *event) {
     }
 }
 
-static void ps_process_entry(sd_journal *j) {
+// --- Startup gate ----------------------------------------------------
+//
+// The daemon only alerts on entries written after it started. Seeking to
+// the journal tail in ps_journal_watch_init() is the primary mechanism;
+// this gate is defense in depth for anything that would otherwise move the
+// read position backwards (issue #52: a restart replayed old logins).
+//
+// The comparison uses the journal's per-boot monotonic clock instead of
+// wall-clock time, so NTP steps, RTC-less hosts and VM resume cannot make a
+// fresh event look old. A fresh entry from this boot always has a monotonic
+// stamp at or after the start point, so it can never be dropped.
+//
+// The boot ID drops every entry from a previous boot, whatever its
+// monotonic stamp, and also narrows the journal match to this boot (see
+// ps_journal_watch_init()). It is read from /proc/sys/kernel/random/boot_id
+// when possible. Under the shipped unit that file is hidden by
+// ProcSubset=pid, so the unit passes the same ID in PAMSIGNAL_BOOT_ID via
+// the %b specifier. Without either source the gate compares monotonic time
+// alone, which only covers a restart within one boot: on systemd 252 with a
+// large multi-boot journal the seek can land near the head, and entries from
+// earlier boots with long uptimes then pass the gate (issue #52, second
+// report). Any other read failure leaves the gate disarmed or the entry
+// accepted: a duplicate alert is preferable to a silently dropped one.
+//
+// A boot ID does not always mean one run of the system. Some container
+// platforms (OpenVZ, issue #52, third report) restart a container without
+// changing the boot ID, while its monotonic clock starts again from zero.
+// Entries from an earlier run then carry this boot ID and, if that run was
+// up longer, monotonic stamps after the start point. The gate therefore
+// also compares the run start of each entry, its wall-clock time minus its
+// monotonic time: that value only changes when the wall clock is stepped,
+// and every earlier run started at a different time. The current run start
+// is read from the clocks at each check, not at startup, so a clock step
+// only affects entries written before the step and read after it.
+
+#define PS_BOOT_ID_ENV "PAMSIGNAL_BOOT_ID"
+
+// How far an entry's run start may be from the current one and still count
+// as the same run. journald stamps both clocks of an entry together, so a
+// fresh entry differs by microseconds; an earlier run started at least the
+// daemon's start uptime earlier.
+#define PS_GATE_RUN_SLACK_USEC (5LL * 1000000LL)
+
+// a - b as a signed value, saturating instead of overflowing: the stamps
+// come from journal files, which --journal-dir lets the caller choose.
+static int64_t ps_usec_diff(uint64_t a, uint64_t b) {
+    if (a >= b) {
+        uint64_t d = a - b;
+        return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
+    }
+
+    uint64_t d = b - a;
+    return d > (uint64_t)INT64_MAX ? INT64_MIN : -(int64_t)d;
+}
+
+// Reads clock in microseconds, or 0 when it cannot be read.
+static uint64_t ps_clock_usec(clockid_t clock) {
+    struct timespec ts;
+    if (clock_gettime(clock, &ts) != 0)
+        return 0;
+    return ((uint64_t)ts.tv_sec * 1000000ULL) +
+           ((uint64_t)ts.tv_nsec / 1000ULL);
+}
+
+static sd_id128_t start_boot_id;
+static int start_boot_known = 0;
+static uint64_t start_mono_usec = 0;
+static int start_gate_armed = 0;
+static unsigned long stale_skipped = 0;
+// Entries dropped because their run start does not match this run's: an
+// earlier run of the same boot ID, or a wall-clock step between journald
+// writing the entry and the daemon reading it. Counted apart so a clock
+// step shows up in the log.
+static unsigned long other_run_skipped = 0;
+// --diagnose-journal only: a fixed current run start, for replaying a
+// captured layout whose clocks are not this machine's.
+static int gate_run_fixed = 0;
+static int64_t gate_run_usec = 0;
+
+// Wall-clock time (usec) at which a monotonic clock read zero, given a pair
+// of stamps taken together.
+static int64_t ps_run_start(uint64_t realtime, uint64_t monotonic) {
+    return ps_usec_diff(realtime, monotonic);
+}
+
+// Returns 1 when an entry stamped (entry_rt, entry_mono) belongs to a run
+// other than the one that started at run_now.
+static int ps_entry_from_other_run(uint64_t entry_rt, uint64_t entry_mono,
+                                   int64_t run_now) {
+    int64_t delta = 0;
+    if (__builtin_sub_overflow(ps_run_start(entry_rt, entry_mono), run_now,
+                               &delta))
+        return 1;
+    return delta > PS_GATE_RUN_SLACK_USEC || delta < -PS_GATE_RUN_SLACK_USEC;
+}
+
+// The current run start: fixed by --diagnose-journal, otherwise read from
+// the clocks. Returns 0, or -1 when a clock cannot be read.
+static int ps_gate_run_now(int64_t *out) {
+    if (gate_run_fixed) {
+        *out = gate_run_usec;
+        return 0;
+    }
+
+    uint64_t rt = ps_clock_usec(CLOCK_REALTIME);
+    uint64_t mono = ps_clock_usec(CLOCK_MONOTONIC);
+    if (rt == 0 || mono == 0)
+        return -1;
+    *out = ps_run_start(rt, mono);
+    return 0;
+}
+
+// Returns 1 when an entry stamped (entry_boot, entry_mono) was recorded
+// before the daemon start point (start_boot, start_mono). When the start
+// boot ID is known, entries from any other boot are necessarily older than
+// this process; when it is not, only the monotonic stamps are compared.
+static int ps_entry_predates_start(sd_id128_t entry_boot, uint64_t entry_mono,
+                                   sd_id128_t start_boot, int boot_known,
+                                   uint64_t start_mono) {
+    if (boot_known && !sd_id128_equal(entry_boot, start_boot))
+        return 1;
+    return entry_mono < start_mono;
+}
+
+// Parses a boot ID passed in the environment (32 hex digits or UUID form,
+// as the unit's %b specifier produces). Returns 0 on success, a negative
+// errno-style value when the value is missing, malformed or all zero.
+static int ps_parse_boot_id(const char *value, sd_id128_t *out) {
+    if (!value || !out || value[0] == '\0')
+        return -ENOENT;
+
+    sd_id128_t id = {{0}};
+    int r = sd_id128_from_string(value, &id);
+    if (r < 0)
+        return r;
+    if (sd_id128_is_null(id))
+        return -EINVAL;
+
+    *out = id;
+    return 0;
+}
+
+// What ps_start_gate_resolve() could not read, for the caller to report.
+typedef struct {
+    int boot_err;    // 0, or the negative errno from the kernel boot ID read
+    int env_err;     // 0, or the negative errno from parsing the env value
+    int env_set;     // 1 when PAMSIGNAL_BOOT_ID is set and non-empty
+    int clock_errno; // 0, or errno from clock_gettime(CLOCK_MONOTONIC)
+} ps_gate_status_t;
+
+// Records the start point (boot ID and monotonic time) in the gate state.
+// Logs nothing: the daemon reports through ps_start_gate_arm(), the
+// read-only diagnosis prints its own findings.
+static void ps_start_gate_resolve(ps_gate_status_t *st) {
+    memset(st, 0, sizeof(*st));
+    start_gate_armed = 0;
+    start_boot_known = 0;
+    stale_skipped = 0;
+    other_run_skipped = 0;
+    gate_run_fixed = 0;
+
+    // The kernel's own value wins when readable (foreground runs, units
+    // without ProcSubset=pid); the environment is the fallback for the
+    // shipped unit.
+    int r = sd_id128_get_boot(&start_boot_id);
+    if (r >= 0) {
+        start_boot_known = 1;
+    } else {
+        const char *env = getenv(PS_BOOT_ID_ENV);
+        st->boot_err = r;
+        st->env_set = env && env[0] != '\0';
+        st->env_err = ps_parse_boot_id(env, &start_boot_id);
+        if (st->env_err == 0)
+            start_boot_known = 1;
+    }
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        st->clock_errno = errno;
+        return;
+    }
+
+    start_mono_usec =
+        ((uint64_t)ts.tv_sec * 1000000ULL) + ((uint64_t)ts.tv_nsec / 1000ULL);
+    start_gate_armed = 1;
+}
+
+static void ps_start_gate_arm(void) {
+    ps_gate_status_t st;
+    ps_start_gate_resolve(&st);
+
+    if (!start_boot_known && st.env_set) {
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: ignoring malformed " PS_BOOT_ID_ENV
+                         " (%s), startup gate compares monotonic time "
+                         "only",
+                         strerror(-st.env_err));
+    } else if (!start_boot_known) {
+        sd_journal_print(
+            LOG_WARNING,
+            "pamsignal: boot ID unavailable (%s) and " PS_BOOT_ID_ENV
+            " unset, startup gate compares monotonic time "
+            "only",
+            strerror(-st.boot_err));
+    }
+
+    if (st.clock_errno != 0) {
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: cannot read monotonic clock, startup "
+                         "gate disabled: %s",
+                         strerror(st.clock_errno));
+    }
+}
+
+#define PS_STALE_BEFORE_START 1
+#define PS_STALE_OTHER_RUN    2
+
+// Returns PS_STALE_BEFORE_START or PS_STALE_OTHER_RUN when the current
+// journal entry predates daemon start and must be skipped, 0 when it is
+// new. Fails open (returns 0) when the gate is disarmed or a stamp or clock
+// cannot be read.
+static int ps_entry_is_stale(sd_journal *j) {
+    if (!start_gate_armed)
+        return 0;
+
+    uint64_t mono = 0;
+    sd_id128_t boot;
+    if (sd_journal_get_monotonic_usec(j, &mono, &boot) < 0)
+        return 0;
+
+    if (ps_entry_predates_start(boot, mono, start_boot_id, start_boot_known,
+                                start_mono_usec))
+        return PS_STALE_BEFORE_START;
+
+    uint64_t rt = 0;
+    int64_t run_now = 0;
+    if (sd_journal_get_realtime_usec(j, &rt) < 0 ||
+        ps_gate_run_now(&run_now) != 0)
+        return 0;
+
+    return ps_entry_from_other_run(rt, mono, run_now) ? PS_STALE_OTHER_RUN : 0;
+}
+
+// Copies the value of journal field `name` on the current entry into buf
+// as a NUL-terminated string, truncating to fit. Returns 0 on success, -1
+// when the field is absent or malformed.
+static int ps_entry_field(sd_journal *j, const char *name, char *buf,
+                          size_t size) {
+    const void *data;
+    size_t length;
+
+    if (!buf || size == 0)
+        return -1;
+    buf[0] = '\0';
+
+    if (sd_journal_get_data(j, name, &data, &length) != 0)
+        return -1;
+
+    const char *val = ps_field_value(data, length);
+    if (!val)
+        return -1;
+
+    size_t vlen = length - (size_t)(val - (const char *)data);
+    if (vlen >= size)
+        vlen = size - 1;
+    memcpy(buf, val, vlen);
+    buf[vlen] = '\0';
+    return 0;
+}
+
+// Prevents log spoofing by verifying the executable path. journald records
+// the actual /proc/<pid>/exe at write time; logger(1) and other low-priv
+// injection tools cannot forge it. A missing _EXE (likely spoofed through
+// /dev/log) or a malformed one is untrusted. ps_is_trusted_exe applies
+// path-prefix + basename filters; see its definition above.
+static int ps_entry_exe_trusted(sd_journal *j) {
+    char exe[256];
+
+    if (ps_entry_field(j, "_EXE", exe, sizeof(exe)) != 0)
+        return 0;
+    return ps_is_trusted_exe(exe);
+}
+
+// Reads the auth event carried by the current journal entry. Returns 1 and
+// fills *event when the entry parses as an auth event written by a trusted
+// executable, 0 when it is not an auth event, and -1 when it parses but
+// the source executable is missing or not on the allowlist.
+static int ps_entry_read_event(sd_journal *j, ps_pam_event_t *event) {
     const void *data;
     size_t length;
 
     // Extract MESSAGE field
     int r = sd_journal_get_data(j, "MESSAGE", &data, &length);
     if (r < 0)
-        return;
+        return 0;
 
     const char *msg_val = ps_field_value(data, length);
     if (!msg_val)
-        return;
+        return 0;
 
     // Copy message to null-terminated buffer
     size_t msg_len = length - (size_t)(msg_val - (const char *)data);
@@ -503,148 +798,675 @@ static void ps_process_entry(sd_journal *j) {
     message[msg_len] = '\0';
 
     // Parse the message
-    ps_pam_event_t event;
-    if (ps_parse_message(message, &event) != PS_OK)
-        return;
+    if (ps_parse_message(message, event) != PS_OK)
+        return 0;
+
+    if (!ps_entry_exe_trusted(j))
+        return -1;
 
     // Extract additional metadata into null-terminated buffers
     char fieldbuf[256];
 
-    // Prevent log spoofing by verifying the executable path. journald
-    // records the actual /proc/<pid>/exe at write time; logger(1) and
-    // other low-priv injection tools cannot forge it. ps_is_trusted_exe
-    // applies path-prefix + basename filters; see its definition above.
-    if (sd_journal_get_data(j, "_EXE", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t vlen = length - (size_t)(val - (const char *)data);
-            if (vlen >= sizeof(fieldbuf))
-                vlen = sizeof(fieldbuf) - 1;
-            memcpy(fieldbuf, val, vlen);
-            fieldbuf[vlen] = '\0';
+    if (ps_entry_field(j, "_PID", fieldbuf, sizeof(fieldbuf)) == 0) {
+        char *end;
+        errno = 0;
+        long pid_val = strtol(fieldbuf, &end, 10);
+        if (end != fieldbuf && errno != ERANGE && pid_val >= 0 &&
+            pid_val <= INT_MAX)
+            event->pid = (pid_t)pid_val;
+    }
 
-            if (!ps_is_trusted_exe(fieldbuf)) {
-                return;
-            }
+    if (ps_entry_field(j, "_UID", fieldbuf, sizeof(fieldbuf)) == 0) {
+        char *end;
+        errno = 0;
+        long uid_val = strtol(fieldbuf, &end, 10);
+        if (end != fieldbuf && errno != ERANGE && uid_val >= 0 &&
+            uid_val <= INT_MAX)
+            event->uid = (uid_t)uid_val;
+    }
+
+    if (ps_entry_field(j, "_HOSTNAME", event->hostname,
+                       sizeof(event->hostname)) == 0) {
+        // Sanitize control characters
+        for (char *c = event->hostname; *c; c++) {
+            if (*c < 0x20 || *c == 0x7f)
+                *c = '?';
         }
-    } else {
-        // If _EXE is missing entirely, this is likely spoofed from /dev/log.
+    }
+
+    sd_journal_get_realtime_usec(j, &event->timestamp_usec);
+    return 1;
+}
+
+static void ps_process_entry(sd_journal *j) {
+    int stale = ps_entry_is_stale(j);
+    if (stale == PS_STALE_OTHER_RUN) {
+        other_run_skipped++;
+        return;
+    }
+    if (stale) {
+        stale_skipped++;
         return;
     }
 
-    if (sd_journal_get_data(j, "_PID", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t vlen = length - (size_t)(val - (const char *)data);
-            if (vlen >= sizeof(fieldbuf))
-                vlen = sizeof(fieldbuf) - 1;
-            memcpy(fieldbuf, val, vlen);
-            fieldbuf[vlen] = '\0';
-            char *end;
-            errno = 0;
-            long pid_val = strtol(fieldbuf, &end, 10);
-            if (end != fieldbuf && errno != ERANGE && pid_val >= 0 &&
-                pid_val <= INT_MAX)
-                event.pid = (pid_t)pid_val;
-        }
-    }
-
-    if (sd_journal_get_data(j, "_UID", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t vlen = length - (size_t)(val - (const char *)data);
-            if (vlen >= sizeof(fieldbuf))
-                vlen = sizeof(fieldbuf) - 1;
-            memcpy(fieldbuf, val, vlen);
-            fieldbuf[vlen] = '\0';
-            char *end;
-            errno = 0;
-            long uid_val = strtol(fieldbuf, &end, 10);
-            if (end != fieldbuf && errno != ERANGE && uid_val >= 0 &&
-                uid_val <= INT_MAX)
-                event.uid = (uid_t)uid_val;
-        }
-    }
-
-    if (sd_journal_get_data(j, "_HOSTNAME", &data, &length) == 0) {
-        const char *val = ps_field_value(data, length);
-        if (val) {
-            size_t hlen = length - (size_t)(val - (const char *)data);
-            if (hlen >= sizeof(event.hostname))
-                hlen = sizeof(event.hostname) - 1;
-            memcpy(event.hostname, val, hlen);
-            event.hostname[hlen] = '\0';
-            // Sanitize control characters
-            for (char *c = event.hostname; *c; c++) {
-                if (*c < 0x20 || *c == 0x7f)
-                    *c = '?';
-            }
-        }
-    }
-
-    sd_journal_get_realtime_usec(j, &event.timestamp_usec);
+    ps_pam_event_t event;
+    if (ps_entry_read_event(j, &event) != 1)
+        return;
 
     ps_log_event(&event);
     ps_dispatch_event(&event);
 }
 
+static void ps_daemon_entry(sd_journal *j, void *ctx) {
+    (void)ctx;
+    ps_process_entry(j);
+}
+
+// --- Journal sources --------------------------------------------------
+//
+// The daemon reads every active journal file through its own sd_journal
+// handle instead of one handle over the whole journal (issue #52, third
+// report). One handle merges files by comparing entries: by sequence number
+// inside one file chain, otherwise by monotonic time when the boot ID
+// matches. Where the boot ID outlives a restart (OpenVZ containers) the
+// monotonic clocks of two runs cannot be compared, the merge order is
+// inconsistent, and after the first read the position could rest on an old
+// entry that every new entry in another file compares as older than: new
+// events were then never read. A handle on one file only compares entries
+// of that file, by sequence number, so this cannot happen.
+//
+// Only the files journald writes to are read: system.journal and
+// user-<uid>.journal. Archived files (name@...journal) and corrupt ones
+// (...journal~) never receive new entries, so they are not opened at all.
+// A file present at startup is read from its end; a file that appears
+// later (rotation, a user's first session) is read from its start, since
+// all of it is new. A file that is renamed away (archived by rotation) or
+// removed is drained one last time and closed. inotify on the journal
+// directories wakes the loop on appends and new files; a rescan every
+// PS_RESCAN_USEC covers lost events and a directory that appears later
+// (persistent storage enabled after startup).
+//
+// The same entry can sit in two files: journald copies the runtime journal
+// (/run) into the persistent one (/var) when it flushes, keeping the
+// entry's timestamps. A small ring of recently read entries drops such
+// copies, as the merged handle did.
+
+#define PS_SOURCES_MAX 64
+#define PS_DIRS_MAX    2
+// User journals may fill all but these slots, so system.journal (sshd and
+// login events) always gets one in each directory, even while a rotated
+// one is still open.
+#define PS_USER_SOURCES_MAX (PS_SOURCES_MAX - 2 * PS_DIRS_MAX)
+#define PS_SYSTEM_JOURNAL   "system.journal"
+#define PS_PATH_MAX         512
+#define PS_RESCAN_USEC      (10ULL * 1000000ULL)
+#define PS_WARN_USEC        (60ULL * 1000000ULL)
+#define PS_RECENT_MAX       256
+#define PS_INOTIFY_MASK                                                \
+    (IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_MODIFY | \
+     IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR)
+// Events that change which files exist; anything else is an append.
+#define PS_INOTIFY_RESCAN                                                   \
+    (IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_DELETE_SELF | \
+     IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW)
+
+static const char *const ps_auth_identifiers[] = {"sshd", "sshd-session",
+                                                  "sudo", "su", "login"};
+// Both ssh.service (Debian/Ubuntu) and sshd.service (Fedora/RHEL).
+static const char *const ps_auth_units[] = {"sshd.service", "ssh.service"};
+
+typedef struct {
+    sd_journal *j;
+    dev_t dev;
+    ino_t ino;
+    char path[PS_PATH_MAX];
+    int dir; // index into the watch's directories
+    char name[NAME_MAX + 1];
+    int seen;
+} ps_source_t;
+
+typedef struct {
+    sd_id128_t boot;
+    uint64_t mono;
+    uint64_t rt;
+    uint64_t msg_hash;
+    dev_t dev; // the file the entry was read from
+    ino_t ino;
+} ps_entry_key_t;
+
+struct ps_journal_watch {
+    char dirs[PS_DIRS_MAX][PS_PATH_MAX];
+    // For reports: the directory with the machine ID masked.
+    char labels[PS_DIRS_MAX][PS_PATH_MAX];
+    int wd[PS_DIRS_MAX]; // inotify watch per directory, -1 when none
+    int dir_count;
+    int inotify_fd; // -1 when inotify is unavailable: rescans only
+    ps_source_t sources[PS_SOURCES_MAX];
+    int source_count;
+    int need_scan;
+    int quiet; // --diagnose-journal: never log to the journal
+    uint64_t last_scan_usec;
+    uint64_t last_warn_usec;
+    uint64_t last_limit_warn_usec;
+    int refused; // files the last scan left unread for lack of a slot
+    ps_entry_key_t recent[PS_RECENT_MAX];
+    unsigned recent_next;
+    unsigned recent_count;
+};
+
+typedef void (*ps_entry_fn_t)(sd_journal *j, void *ctx);
+
+// Returns 1 for the names journald writes to: system.journal and
+// user-<uid>.journal.
+static int ps_is_active_journal_name(const char *name) {
+    if (!name)
+        return 0;
+    if (strcmp(name, "system.journal") == 0)
+        return 1;
+
+    // "user-" + 1 to 10 digits + ".journal"
+    size_t len = strlen(name);
+    if (len < 14 || len > 23 || strncmp(name, "user-", 5) != 0)
+        return 0;
+
+    const char *uid = name + 5;
+    size_t digits = strspn(uid, "0123456789");
+    return digits > 0 && digits <= 10 && strcmp(uid + digits, ".journal") == 0;
+}
+
+// Returns 1 when the current entry comes from one of the monitored PAM
+// services: the filter the journal match chain used to apply.
+static int ps_entry_is_auth_source(sd_journal *j) {
+    char buf[64];
+
+    if (ps_entry_field(j, "SYSLOG_IDENTIFIER", buf, sizeof(buf)) == 0) {
+        for (size_t i = 0;
+             i < sizeof(ps_auth_identifiers) / sizeof(ps_auth_identifiers[0]);
+             i++) {
+            if (strcmp(buf, ps_auth_identifiers[i]) == 0)
+                return 1;
+        }
+    }
+
+    if (ps_entry_field(j, "_SYSTEMD_UNIT", buf, sizeof(buf)) == 0) {
+        for (size_t i = 0; i < sizeof(ps_auth_units) / sizeof(ps_auth_units[0]);
+             i++) {
+            if (strcmp(buf, ps_auth_units[i]) == 0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t ps_fnv1a(const void *data, size_t len) {
+    const unsigned char *p = data;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Identity of the current entry across files: journald keeps the boot ID
+// and both timestamps when it copies an entry. Returns 0, or -1 when the
+// timestamps cannot be read.
+static int ps_entry_key(sd_journal *j, ps_entry_key_t *k) {
+    const void *data;
+    size_t length;
+
+    memset(k, 0, sizeof(*k));
+    if (sd_journal_get_monotonic_usec(j, &k->mono, &k->boot) < 0 ||
+        sd_journal_get_realtime_usec(j, &k->rt) < 0)
+        return -1;
+    if (sd_journal_get_data(j, "MESSAGE", &data, &length) == 0)
+        k->msg_hash = ps_fnv1a(data, length);
+    return 0;
+}
+
+// Returns 1 when k was recently read from another file (a copy); otherwise
+// records it and returns 0. Two equal entries in the same file are both
+// real and are both read.
+static int ps_recent_seen(ps_journal_watch_t *w, const ps_entry_key_t *k) {
+    for (unsigned i = 0; i < w->recent_count; i++) {
+        const ps_entry_key_t *r = &w->recent[i];
+        if (r->mono == k->mono && r->rt == k->rt &&
+            r->msg_hash == k->msg_hash && sd_id128_equal(r->boot, k->boot) &&
+            (r->dev != k->dev || r->ino != k->ino))
+            return 1;
+    }
+
+    w->recent[w->recent_next] = *k;
+    w->recent_next = (w->recent_next + 1) % PS_RECENT_MAX;
+    if (w->recent_count < PS_RECENT_MAX)
+        w->recent_count++;
+    return 0;
+}
+
+// Returns 1 when a warning limited by *last may be logged now (at most
+// once per PS_WARN_USEC, never in diagnosis mode) and records the time.
+static int ps_watch_may_warn(const ps_journal_watch_t *w, uint64_t *last) {
+    uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
+    if (w->quiet || (*last != 0 && now - *last < PS_WARN_USEC))
+        return 0;
+    *last = now;
+    return 1;
+}
+
+static void ps_watch_warn(ps_journal_watch_t *w, const char *what,
+                          const char *path, int err) {
+    if (ps_watch_may_warn(w, &w->last_warn_usec))
+        sd_journal_print(LOG_WARNING, "pamsignal: %s %s: %s", what, path,
+                         strerror(err));
+}
+
+// Returns 1 when another source fits: system.journal may use every slot,
+// a user journal all but the reserved ones.
+static int ps_watch_has_slot(const ps_journal_watch_t *w, int system) {
+    return w->source_count < (system ? PS_SOURCES_MAX : PS_USER_SOURCES_MAX);
+}
+
+// Opens the journal file behind fd as a source. A file seen at startup is
+// positioned on its last entry, so the first next() returns the first entry
+// written after startup; a file that appeared later is read from its start.
+// On success the handle owns fd; on failure the caller still does.
+static int ps_source_open(ps_source_t *s, int fd, const struct stat *st,
+                          const char *path, int from_end) {
+    memset(s, 0, sizeof(*s));
+
+    int fds[1] = {fd};
+    int r = sd_journal_open_files_fd(&s->j, fds, 1, 0);
+    if (r < 0) {
+        s->j = NULL;
+        return r;
+    }
+
+    if (from_end) {
+        r = sd_journal_seek_tail(s->j);
+        if (r >= 0) {
+            // seek_tail leaves the position after the last entry: step back
+            // onto it. An empty file has none, and everything written to it
+            // later is new.
+            r = sd_journal_previous(s->j);
+            if (r == 0)
+                r = sd_journal_seek_head(s->j);
+        }
+    } else {
+        r = sd_journal_seek_head(s->j);
+    }
+
+    if (r < 0) {
+        // The handle owns fd by now and closes it; -EALREADY tells the
+        // caller not to close it again.
+        sd_journal_close(s->j);
+        s->j = NULL;
+        return -EALREADY;
+    }
+
+    s->dev = st->st_dev;
+    s->ino = st->st_ino;
+    snprintf(s->path, sizeof(s->path), "%s", path);
+    return 0;
+}
+
+// Reads every entry appended to s since the last call and hands the ones
+// from monitored services to fn, once each.
+static void ps_source_drain(ps_journal_watch_t *w, ps_source_t *s,
+                            ps_entry_fn_t fn, void *ctx) {
+    int r;
+
+    if (!s->j)
+        return;
+
+    while ((r = sd_journal_next(s->j)) > 0) {
+        if (!ps_entry_is_auth_source(s->j))
+            continue;
+
+        // Only entries from a trusted executable enter the ring, so forged
+        // entries cannot push real ones out of it. fn rejects them anyway.
+        ps_entry_key_t key;
+        if (ps_entry_exe_trusted(s->j) && ps_entry_key(s->j, &key) == 0) {
+            key.dev = s->dev;
+            key.ino = s->ino;
+            if (ps_recent_seen(w, &key))
+                continue;
+        }
+        fn(s->j, ctx);
+    }
+
+    if (r < 0)
+        ps_watch_warn(w, "cannot read journal file", s->path, -r);
+}
+
+static void ps_source_close(ps_source_t *s) {
+    if (s->j)
+        sd_journal_close(s->j);
+    s->j = NULL;
+}
+
+static void ps_watch_drain_all(ps_journal_watch_t *w, ps_entry_fn_t fn,
+                               void *ctx) {
+    for (int i = 0; i < w->source_count; i++)
+        ps_source_drain(w, &w->sources[i], fn, ctx);
+}
+
+static ps_source_t *ps_watch_find(ps_journal_watch_t *w, dev_t dev, ino_t ino) {
+    for (int i = 0; i < w->source_count; i++) {
+        if (w->sources[i].dev == dev && w->sources[i].ino == ino)
+            return &w->sources[i];
+    }
+    return NULL;
+}
+
+// Opens a source for one directory entry unless it is already tracked.
+static void ps_watch_add_file(ps_journal_watch_t *w, int dirfd, int dirindex,
+                              const char *name, int startup) {
+    char path[PS_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", w->dirs[dirindex], name);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return;
+
+    // O_NONBLOCK: a FIFO under a journal name (a crafted --journal-dir)
+    // must not block the open. Cleared once the file is known to be
+    // regular.
+    int fd = openat(dirfd, name,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0)
+        return;
+
+    struct stat st;
+    int fl;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (fl = fcntl(fd, F_GETFL)) < 0 ||
+        fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+        close(fd);
+        return;
+    }
+
+    ps_source_t *known = ps_watch_find(w, st.st_dev, st.st_ino);
+    if (known) {
+        known->seen = 1;
+        close(fd);
+        return;
+    }
+
+    if (!ps_watch_has_slot(w, strcmp(name, PS_SYSTEM_JOURNAL) == 0)) {
+        close(fd);
+        w->refused++;
+        return;
+    }
+
+    ps_source_t *s = &w->sources[w->source_count];
+    int r = ps_source_open(s, fd, &st, path, startup);
+    if (r < 0) {
+        if (r != -EALREADY)
+            close(fd);
+        // Retried at the next rescan; a file journald is still creating
+        // has no valid header yet.
+        ps_watch_warn(w, "cannot open journal file", path,
+                      r == -EALREADY ? EIO : -r);
+        return;
+    }
+    s->dir = dirindex;
+    snprintf(s->name, sizeof(s->name), "%s", name);
+    s->seen = 1;
+    w->source_count++;
+}
+
+// Marks the open sources whose file is still present under an active name
+// in directory d.
+static void ps_watch_mark_present(ps_journal_watch_t *w, int d) {
+    DIR *dh = opendir(w->dirs[d]);
+    if (!dh)
+        return;
+
+    struct dirent *de;
+    while ((de = readdir(dh)) != NULL) {
+        struct stat st;
+        if (!ps_is_active_journal_name(de->d_name) ||
+            fstatat(dirfd(dh), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(st.st_mode))
+            continue;
+        ps_source_t *s = ps_watch_find(w, st.st_dev, st.st_ino);
+        if (s)
+            s->seen = 1;
+    }
+    closedir(dh);
+}
+
+// Opens the active journal files of directory d that are not read yet,
+// system.journal first.
+static void ps_watch_open_new(ps_journal_watch_t *w, int d, int startup) {
+    DIR *dh = opendir(w->dirs[d]);
+    if (!dh)
+        return;
+
+    ps_watch_add_file(w, dirfd(dh), d, PS_SYSTEM_JOURNAL, startup);
+
+    struct dirent *de;
+    while ((de = readdir(dh)) != NULL) {
+        if (ps_is_active_journal_name(de->d_name) &&
+            strcmp(de->d_name, PS_SYSTEM_JOURNAL) != 0)
+            ps_watch_add_file(w, dirfd(dh), d, de->d_name, startup);
+    }
+    closedir(dh);
+}
+
+// Reconciles the open sources with the active journal files on disk. A
+// source whose file is gone or was replaced is drained one last time
+// through fn and closed before new files are opened, so its slot is free
+// for its successor. startup: position new sources at their end.
+static void ps_watch_scan(ps_journal_watch_t *w, int startup, ps_entry_fn_t fn,
+                          void *ctx) {
+    for (int i = 0; i < w->source_count; i++)
+        w->sources[i].seen = 0;
+
+    for (int d = 0; d < w->dir_count; d++) {
+        if (w->inotify_fd >= 0 && w->wd[d] < 0)
+            w->wd[d] =
+                inotify_add_watch(w->inotify_fd, w->dirs[d], PS_INOTIFY_MASK);
+        ps_watch_mark_present(w, d);
+    }
+
+    int i = 0;
+    while (i < w->source_count) {
+        if (w->sources[i].seen) {
+            i++;
+            continue;
+        }
+        ps_source_drain(w, &w->sources[i], fn, ctx);
+        ps_source_close(&w->sources[i]);
+        w->source_count--;
+        w->sources[i] = w->sources[w->source_count];
+    }
+
+    w->refused = 0;
+    for (int d = 0; d < w->dir_count; d++)
+        ps_watch_open_new(w, d, startup);
+
+    if (w->refused > 0 && ps_watch_may_warn(w, &w->last_limit_warn_usec))
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: %d user journal files not read: at "
+                         "most %d are read at once. Auth events written to "
+                         "them (su, sudo by those users) are missed",
+                         w->refused, PS_USER_SOURCES_MAX);
+
+    w->need_scan = 0;
+    w->last_scan_usec = ps_clock_usec(CLOCK_MONOTONIC);
+}
+
+// Consumes pending inotify events and notes whether the set of files may
+// have changed.
+static void ps_watch_read_events(ps_journal_watch_t *w) {
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+
+    for (;;) {
+        ssize_t len = read(w->inotify_fd, buf, sizeof(buf));
+        if (len <= 0)
+            return;
+
+        for (ssize_t off = 0;
+             off + (ssize_t)sizeof(struct inotify_event) <= len;) {
+            const struct inotify_event *ev =
+                (const struct inotify_event *)(buf + off);
+            if (ev->mask & PS_INOTIFY_RESCAN)
+                w->need_scan = 1;
+            if (ev->mask & IN_IGNORED) {
+                for (int d = 0; d < w->dir_count; d++) {
+                    if (w->wd[d] == ev->wd)
+                        w->wd[d] = -1;
+                }
+            }
+            off += (ssize_t)sizeof(struct inotify_event) + ev->len;
+        }
+    }
+}
+
+// Waits up to timeout_ms for journal activity or a signal.
+static void ps_watch_wait(ps_journal_watch_t *w, int timeout_ms) {
+    if (w->inotify_fd < 0) {
+        (void)poll(NULL, 0, timeout_ms);
+        return;
+    }
+
+    struct pollfd pfd = {.fd = w->inotify_fd, .events = POLLIN};
+    if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN))
+        ps_watch_read_events(w);
+}
+
+// One round of the read loop: wait, pick up file changes, drain.
+static void ps_watch_step(ps_journal_watch_t *w, int timeout_ms,
+                          ps_entry_fn_t fn, void *ctx) {
+    ps_watch_wait(w, timeout_ms);
+
+    // Drain before rescanning, so a file that was just archived is read to
+    // its end through the handle that already has its position.
+    ps_watch_drain_all(w, fn, ctx);
+
+    uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
+    if (w->need_scan || now - w->last_scan_usec >= PS_RESCAN_USEC) {
+        ps_watch_scan(w, 0, fn, ctx);
+        ps_watch_drain_all(w, fn, ctx); // files that just appeared
+    }
+}
+
+// Sets up the directories and inotify. dir: read only this directory
+// (--journal-dir); NULL for this machine's runtime and persistent journal.
+// Copies path into buf (size > 0), replacing every path component of 32
+// hex digits (a machine ID, confidential per machine-id(5)) with
+// MACHINE-ID. Truncates at a component boundary when buf is too small.
+static void ps_mask_machine_id(const char *path, char *buf, size_t size) {
+    size_t o = 0;
+    const char *p = path;
+
+    while (*p != '\0') {
+        size_t n = strcspn(p, "/");
+        int id = n == 32 && strspn(p, "0123456789abcdefABCDEF") >= 32;
+        const char *src = id ? "MACHINE-ID" : p;
+        size_t len = id ? strlen("MACHINE-ID") : n;
+        if (o + len >= size)
+            break;
+        memcpy(buf + o, src, len);
+        o += len;
+        p += n;
+        if (*p == '/') {
+            if (o + 1 >= size)
+                break;
+            buf[o++] = '/';
+            p++;
+        }
+    }
+    buf[o] = '\0';
+}
+
+static int ps_watch_new(ps_journal_watch_t **out, const char *dir, int quiet) {
+    ps_journal_watch_t *w = calloc(1, sizeof(*w));
+    if (!w)
+        return -ENOMEM;
+    w->quiet = quiet;
+    for (int d = 0; d < PS_DIRS_MAX; d++)
+        w->wd[d] = -1;
+
+    if (dir) {
+        int n = snprintf(w->dirs[0], PS_PATH_MAX, "%s", dir);
+        if (n <= 0 || n >= PS_PATH_MAX) {
+            free(w);
+            return -ENAMETOOLONG;
+        }
+        ps_mask_machine_id(w->dirs[0], w->labels[0], PS_PATH_MAX);
+        w->dir_count = 1;
+    } else {
+        sd_id128_t machine;
+        char id[SD_ID128_STRING_MAX];
+        int r = sd_id128_get_machine(&machine);
+        if (r < 0) {
+            free(w);
+            return r;
+        }
+        sd_id128_to_string(machine, id);
+        snprintf(w->dirs[0], PS_PATH_MAX, "/var/log/journal/%s", id);
+        snprintf(w->dirs[1], PS_PATH_MAX, "/run/log/journal/%s", id);
+        snprintf(w->labels[0], PS_PATH_MAX, "/var/log/journal/MACHINE-ID");
+        snprintf(w->labels[1], PS_PATH_MAX, "/run/log/journal/MACHINE-ID");
+        w->dir_count = 2;
+    }
+
+    w->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (w->inotify_fd < 0 && !quiet)
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: inotify unavailable (%s), checking the "
+                         "journal once a second",
+                         strerror(errno));
+
+    *out = w;
+    return 0;
+}
+
+static void ps_watch_free(ps_journal_watch_t *w) {
+    if (!w)
+        return;
+    for (int i = 0; i < w->source_count; i++)
+        ps_source_close(&w->sources[i]);
+    if (w->inotify_fd >= 0)
+        close(w->inotify_fd);
+    free(w);
+}
+
 // --- Public API ---
 
-int ps_journal_watch_init(sd_journal **j) {
-    int r = sd_journal_open(j, SD_JOURNAL_LOCAL_ONLY);
+int ps_journal_watch_init(ps_journal_watch_t **w) {
+    // Record the start point before positioning, so anything already in
+    // the journal when the sources are opened is older than the gate.
+    ps_start_gate_arm();
+
+    int r = ps_watch_new(w, NULL, 0);
     if (r < 0) {
-        sd_journal_print(LOG_ERR, "pamsignal: failed to open journal: %s",
+        sd_journal_print(LOG_ERR,
+                         "pamsignal: cannot locate the journal "
+                         "(machine ID): %s",
                          strerror(-r));
         return PS_ERR_JOURNAL;
     }
 
-    r = sd_journal_seek_tail(*j);
-    if (r < 0) {
-        sd_journal_print(LOG_ERR, "pamsignal: failed to seek to tail: %s",
-                         strerror(-r));
-        sd_journal_close(*j);
-        return PS_ERR_JOURNAL;
-    }
-
-    // Move back one entry so we don't re-process the last existing entry
-    r = sd_journal_previous(*j);
-    if (r < 0) {
+    ps_watch_scan(*w, 1, ps_daemon_entry, NULL);
+    if ((*w)->source_count == 0)
         sd_journal_print(LOG_WARNING,
-                         "pamsignal: failed to step back in journal: %s",
-                         strerror(-r));
-        // Non-fatal: worst case we re-process one entry on startup
-    }
-
-    // Add filters: match any of these syslog identifiers.
-    // Include both sshd and sshd-session (newer OpenSSH splits them),
-    // and both ssh.service (Ubuntu/Debian) and sshd.service (Fedora/RHEL).
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=sshd", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=sshd-session", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=sudo", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=su", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "SYSLOG_IDENTIFIER=login", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "_SYSTEMD_UNIT=sshd.service", 0);
-    sd_journal_add_disjunction(*j);
-    sd_journal_add_match(*j, "_SYSTEMD_UNIT=ssh.service", 0);
-
+                         "pamsignal: no journal files found yet in %s or %s, "
+                         "waiting for them",
+                         (*w)->dirs[0], (*w)->dirs[1]);
     return PS_OK;
 }
 
-int ps_journal_watch_run(sd_journal *j) {
+int ps_journal_watch_run(ps_journal_watch_t *w) {
     while (running) {
         // Pet the systemd watchdog at the top of every iteration. The unit
-        // declares WatchdogSec=30s; we wake at most every 1s via the
-        // sd_journal_wait timeout below, so this is comfortably under the
-        // half-period cadence systemd expects. If sd_journal_wait ever
-        // wedges (kernel bug, journal corruption) the watchdog fires and
-        // systemd restarts us instead of letting the daemon silently stop
-        // processing auth events. No-op when NOTIFY_SOCKET is unset (manual
-        // launch outside systemd, test runs).
+        // declares WatchdogSec=30s; we wake at most every 1s via the wait
+        // timeout below, so this is comfortably under the half-period
+        // cadence systemd expects. If reading ever wedges (kernel bug,
+        // journal corruption) the watchdog fires and systemd restarts us
+        // instead of letting the daemon silently stop processing auth
+        // events. No-op when NOTIFY_SOCKET is unset (manual launch outside
+        // systemd, test runs).
         sd_notify(0, "WATCHDOG=1");
 
         if (reload_requested) {
@@ -674,29 +1496,468 @@ int ps_journal_watch_run(sd_journal *j) {
             sigprocmask(SIG_SETMASK, &oldmask, NULL);
         }
 
-        int r = sd_journal_wait(j, 1000000); // 1 second timeout
-        if (r < 0) {
-            sd_journal_print(LOG_ERR, "pamsignal: journal wait error: %s",
-                             strerror(-r));
-            continue;
+        ps_watch_step(w, 1000, ps_daemon_entry, NULL);
+
+        if (stale_skipped > 0) {
+            sd_journal_print(LOG_INFO,
+                             "pamsignal: skipped %lu journal entries "
+                             "recorded before startup",
+                             stale_skipped);
+            stale_skipped = 0;
         }
-
-        if (r == SD_JOURNAL_NOP)
-            continue;
-
-        while (sd_journal_next(j) > 0) {
-            ps_process_entry(j);
+        if (other_run_skipped > 0) {
+            sd_journal_print(LOG_INFO,
+                             "pamsignal: skipped %lu journal entries from an "
+                             "earlier run of this boot ID, or stamped across "
+                             "a wall-clock step",
+                             other_run_skipped);
+            other_run_skipped = 0;
         }
     }
 
     return PS_OK;
 }
 
-void ps_journal_watch_cleanup(sd_journal *j) {
-    if (j)
-        sd_journal_close(j);
+void ps_journal_watch_cleanup(ps_journal_watch_t *w) {
+    ps_watch_free(w);
     free(fail_table);
     fail_table = NULL;
     fail_table_count = 0;
     fail_table_capacity = 0;
+}
+
+// --- Journal cursors ---------------------------------------------------
+
+typedef struct {
+    sd_id128_t seqnum_id;
+    sd_id128_t boot_id;
+    uint64_t seqnum;
+    uint64_t monotonic;
+    uint64_t realtime;
+} ps_cursor_info_t;
+
+static int ps_parse_hex_u64(const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0')
+        return -EINVAL;
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 16);
+    if (errno == ERANGE || end == s || *end != '\0')
+        return -EINVAL;
+
+    *out = (uint64_t)v;
+    return 0;
+}
+
+// Splits a journal cursor ("s=<seqnum id>;i=<seqnum>;b=<boot id>;
+// m=<monotonic>;t=<realtime>;x=<hash>", numbers in hex) into its parts.
+// Returns 0 when all five positional parts were present and well formed.
+static int ps_cursor_parse(const char *cursor, ps_cursor_info_t *out) {
+    if (!cursor || !out)
+        return -EINVAL;
+
+    memset(out, 0, sizeof(*out));
+    unsigned seen = 0;
+
+    for (const char *p = cursor; *p != '\0';) {
+        const char *sep = strchr(p, ';');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        char val[40];
+
+        if (len >= 3 && p[1] == '=' && len - 2 < sizeof(val)) {
+            memcpy(val, p + 2, len - 2);
+            val[len - 2] = '\0';
+
+            switch (p[0]) {
+            case 's':
+                if (sd_id128_from_string(val, &out->seqnum_id) >= 0)
+                    seen |= 1U;
+                break;
+            case 'b':
+                if (sd_id128_from_string(val, &out->boot_id) >= 0)
+                    seen |= 2U;
+                break;
+            case 'i':
+                if (ps_parse_hex_u64(val, &out->seqnum) == 0)
+                    seen |= 4U;
+                break;
+            case 'm':
+                if (ps_parse_hex_u64(val, &out->monotonic) == 0)
+                    seen |= 8U;
+                break;
+            case 't':
+                if (ps_parse_hex_u64(val, &out->realtime) == 0)
+                    seen |= 16U;
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (!sep)
+            break;
+        p = sep + 1;
+    }
+
+    return seen == 31U ? 0 : -EINVAL;
+}
+
+// Wall-clock time (usec) at which the entry's monotonic clock read zero.
+static int64_t ps_cursor_run_start(const ps_cursor_info_t *ci) {
+    return ps_run_start(ci->realtime, ci->monotonic);
+}
+
+// --- Journal diagnosis (--diagnose-journal) ---------------------------
+//
+// A read-only rehearsal of daemon startup: the same journal files, the same
+// positioning and the same startup gate, but nothing is logged to the
+// journal and nothing is dispatched. It reports which files the daemon
+// would read and what its first read would return, and with --follow it
+// keeps reading for a while and counts what arrives, which is the evidence
+// needed to explain a replay or a missed event (issue #52) without
+// guessing.
+//
+// Output is metadata only: paths of journal files, cursors, boot and
+// sequence IDs, timestamps, PIDs, identifier names from the monitored list
+// and parsed event types. It never prints message text, user names,
+// addresses or host names, so the report can be pasted into a public issue
+// as is.
+
+#define PS_DIAG_MAX_PASSED 40
+// An entry that passes the gate but is this much older than startup by wall
+// clock was recorded before startup: the gate let a replay through.
+#define PS_DIAG_OLD_SLACK_USEC (5ULL * 1000000ULL)
+
+// Formats a realtime stamp as UTC ISO 8601. buf must hold 21 bytes.
+static void ps_diag_time(uint64_t usec, char *buf, size_t size) {
+    time_t secs = (time_t)(usec / 1000000ULL);
+    struct tm tm;
+
+    if (size == 0)
+        return;
+    if (!gmtime_r(&secs, &tm) ||
+        strftime(buf, size, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
+        snprintf(buf, size, "?");
+}
+
+// Formats a run start (realtime minus monotonic, may be negative on a
+// machine whose wall clock was never set).
+static void ps_diag_run_time(int64_t usec, char *buf, size_t size) {
+    if (usec < 0)
+        snprintf(buf, size, "before-1970");
+    else
+        ps_diag_time((uint64_t)usec, buf, size);
+}
+
+typedef struct {
+    FILE *out;
+    const char *label; // "walk" or "follow"
+    uint64_t start_rt;
+    int static_dir; // every entry in the directory predates "startup"
+    int list;       // print passing entries
+    unsigned long walked;
+    unsigned long other_boot;
+    unsigned long older_mono;
+    unsigned long other_run;
+    unsigned long passed;
+    unsigned long passed_old;
+    unsigned long events;     // trusted auth events among the passing ones
+    unsigned long old_events; // ... recorded before startup
+    unsigned long mono_errors;
+} ps_diag_walk_t;
+
+// Reports the identifier only when it is one from the monitored list, so an
+// unexpected value cannot carry free text into the report.
+static const char *ps_diag_identifier(sd_journal *j) {
+    char ident[64];
+
+    if (ps_entry_field(j, "SYSLOG_IDENTIFIER", ident, sizeof(ident)) != 0)
+        return "none";
+    for (size_t i = 0;
+         i < sizeof(ps_auth_identifiers) / sizeof(ps_auth_identifiers[0]);
+         i++) {
+        if (strcmp(ident, ps_auth_identifiers[i]) == 0)
+            return ps_auth_identifiers[i];
+    }
+    return "other";
+}
+
+// Cuts the ";x=<hash>" part off a journal cursor for printing: the hash is
+// derived from the entry's field data, not metadata, and the position is
+// clear without it.
+static void ps_cursor_drop_hash(char *cursor) {
+    char *x = strstr(cursor, ";x=");
+    if (x)
+        *x = '\0';
+}
+
+// Describes one entry that passed the startup gate.
+static void ps_diag_print_passed(FILE *out, sd_journal *j,
+                                 const ps_diag_walk_t *w, int event_rc,
+                                 const ps_pam_event_t *event) {
+    char *cursor = NULL;
+    ps_cursor_info_t ci;
+
+    if (sd_journal_get_cursor(j, &cursor) < 0 || !cursor ||
+        ps_cursor_parse(cursor, &ci) != 0) {
+        free(cursor);
+        fprintf(out, "  pass cursor=unreadable\n");
+        return;
+    }
+
+    ps_cursor_drop_hash(cursor);
+    char run[32];
+    ps_diag_run_time(ps_cursor_run_start(&ci), run, sizeof(run));
+
+    char pid[32];
+    if (ps_entry_field(j, "_PID", pid, sizeof(pid)) != 0 ||
+        strspn(pid, "0123456789") != strlen(pid))
+        snprintf(pid, sizeof(pid), "?");
+
+    fprintf(out,
+            "  pass cursor=%s age_s=%" PRId64 " mono_after_start_usec=%" PRId64
+            " run_start=%s ident=%s pid=%s event=%s source=%s\n",
+            cursor, ps_usec_diff(w->start_rt, ci.realtime) / 1000000,
+            ps_usec_diff(ci.monotonic, start_mono_usec), run,
+            ps_diag_identifier(j), pid,
+            event_rc != 0 ? ps_event_type_str(event->type) : "none",
+            event_rc == 1 ? "trusted" : (event_rc < 0 ? "untrusted" : "n/a"));
+    free(cursor);
+}
+
+// Classifies one entry the way ps_process_entry() would, split by reason.
+static void ps_diag_entry(sd_journal *j, void *ctx) {
+    ps_diag_walk_t *w = ctx;
+    uint64_t mono = 0, rt = 0;
+    sd_id128_t boot;
+    int64_t run_now = 0;
+
+    w->walked++;
+    if (sd_journal_get_monotonic_usec(j, &mono, &boot) < 0) {
+        w->mono_errors++;
+    } else if (start_boot_known && !sd_id128_equal(boot, start_boot_id)) {
+        w->other_boot++;
+        return;
+    } else if (mono < start_mono_usec) {
+        w->older_mono++;
+        return;
+    } else if (sd_journal_get_realtime_usec(j, &rt) >= 0 &&
+               ps_gate_run_now(&run_now) == 0 &&
+               ps_entry_from_other_run(rt, mono, run_now)) {
+        w->other_run++;
+        return;
+    }
+
+    ps_pam_event_t event = {0};
+    int event_rc = ps_entry_read_event(j, &event);
+    if (rt == 0)
+        sd_journal_get_realtime_usec(j, &rt);
+    int old = w->static_dir ||
+              ps_usec_diff(w->start_rt, rt) > (int64_t)PS_DIAG_OLD_SLACK_USEC;
+
+    w->passed++;
+    if (old)
+        w->passed_old++;
+    if (event_rc == 1)
+        w->events++;
+    if (event_rc == 1 && old)
+        w->old_events++;
+    if (w->list && w->passed <= PS_DIAG_MAX_PASSED)
+        ps_diag_print_passed(w->out, j, w, event_rc, &event);
+}
+
+static void ps_diag_print_counts(FILE *out, const ps_diag_walk_t *w) {
+    if (w->list && w->passed > PS_DIAG_MAX_PASSED)
+        fprintf(out, "  (%lu more passing entries not listed)\n",
+                w->passed - PS_DIAG_MAX_PASSED);
+    fprintf(out, "%s.entries: %lu\n", w->label, w->walked);
+    fprintf(out, "%s.skipped_other_boot: %lu\n", w->label, w->other_boot);
+    fprintf(out, "%s.skipped_older_monotonic: %lu\n", w->label, w->older_mono);
+    fprintf(out, "%s.skipped_other_run: %lu\n", w->label, w->other_run);
+    fprintf(out, "%s.passed_gate: %lu\n", w->label, w->passed);
+    fprintf(out, "%s.monotonic_read_errors: %lu\n", w->label, w->mono_errors);
+}
+
+// Prints the directories and the files the daemon would read, with the
+// position each one starts from.
+static void ps_diag_print_sources(FILE *out, const ps_journal_watch_t *w) {
+    for (int d = 0; d < w->dir_count; d++) {
+        DIR *dh = opendir(w->dirs[d]);
+        unsigned long archived = 0;
+        if (!dh) {
+            fprintf(out, "dir: %s (%s)\n", w->labels[d], strerror(errno));
+            continue;
+        }
+
+        struct dirent *de;
+        while ((de = readdir(dh)) != NULL) {
+            size_t len = strlen(de->d_name);
+            if (!ps_is_active_journal_name(de->d_name) &&
+                ((len > 8 && strcmp(de->d_name + len - 8, ".journal") == 0) ||
+                 (len > 9 && strcmp(de->d_name + len - 9, ".journal~") == 0)))
+                archived++;
+        }
+        closedir(dh);
+        fprintf(out, "dir: %s watch=%s archived_files_not_read=%lu\n",
+                w->labels[d], w->wd[d] >= 0 ? "inotify" : "rescan", archived);
+    }
+
+    for (int i = 0; i < w->source_count; i++) {
+        const ps_source_t *s = &w->sources[i];
+        char *cursor = NULL;
+        int r = sd_journal_get_cursor(s->j, &cursor);
+        if (r >= 0 && cursor)
+            ps_cursor_drop_hash(cursor);
+        fprintf(out, "file: %s/%s position=%s\n", w->labels[s->dir], s->name,
+                r >= 0 && cursor ? cursor : "head");
+        free(cursor);
+    }
+    fprintf(out, "files.read: %d\n", w->source_count);
+    fprintf(out, "files.not_read_limit: %d\n", w->refused);
+}
+
+int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
+    if (!opts || !out)
+        return 1;
+
+    uint64_t now_rt = ps_clock_usec(CLOCK_REALTIME);
+    char when[32];
+    ps_diag_time(now_rt, when, sizeof(when));
+
+    fprintf(out, "pamsignal journal diagnosis (format 2)\n");
+    fprintf(out, "version: %s\n", PAMSIGNAL_VERSION);
+    char journal[PS_PATH_MAX] = "local";
+    if (opts->journal_dir)
+        ps_mask_machine_id(opts->journal_dir, journal, sizeof(journal));
+    fprintf(out, "journal: %s\n", journal);
+    fprintf(out, "clock.realtime: %s (%" PRIu64 " usec)\n", when, now_rt);
+    fprintf(out, "clock.monotonic_usec: %" PRIu64 "\n",
+            ps_clock_usec(CLOCK_MONOTONIC));
+    fprintf(out, "clock.boottime_usec: %" PRIu64 "\n",
+            ps_clock_usec(CLOCK_BOOTTIME));
+
+    // Boot ID sources, reported separately because the shipped unit and an
+    // interactive shell see different ones.
+    sd_id128_t kernel_boot;
+    char idbuf[SD_ID128_STRING_MAX];
+    int r = sd_id128_get_boot(&kernel_boot);
+    if (r >= 0)
+        fprintf(out, "boot_id.kernel: %s\n",
+                sd_id128_to_string(kernel_boot, idbuf));
+    else
+        fprintf(out, "boot_id.kernel: unreadable (%s)\n", strerror(-r));
+
+    const char *env = getenv(PS_BOOT_ID_ENV);
+    sd_id128_t env_boot;
+    if (!env || env[0] == '\0')
+        fprintf(out, "boot_id.env: unset\n");
+    else if (ps_parse_boot_id(env, &env_boot) == 0)
+        fprintf(out, "boot_id.env: %s\n", sd_id128_to_string(env_boot, idbuf));
+    else
+        fprintf(out, "boot_id.env: malformed\n");
+
+    // The daemon's start point, with the overrides for a captured layout.
+    ps_gate_status_t gate_status;
+    ps_start_gate_resolve(&gate_status);
+    if (opts->boot_id) {
+        if (ps_parse_boot_id(opts->boot_id, &start_boot_id) != 0) {
+            fprintf(out, "error: malformed boot ID\n");
+            return 1;
+        }
+        start_boot_known = 1;
+    }
+    if (opts->have_start_mono) {
+        start_mono_usec = opts->start_mono_usec;
+        start_gate_armed = 1;
+    }
+    if (opts->have_start_rt) {
+        gate_run_usec = ps_run_start(opts->start_rt_usec, start_mono_usec);
+        gate_run_fixed = 1;
+    }
+    uint64_t start_rt = opts->have_start_rt ? opts->start_rt_usec : now_rt;
+
+    fprintf(out, "gate.armed: %d\n", start_gate_armed);
+    fprintf(out, "gate.boot_id: %s%s\n",
+            start_boot_known ? sd_id128_to_string(start_boot_id, idbuf)
+                             : "unknown",
+            opts->boot_id ? " (given on the command line)" : "");
+    fprintf(out, "gate.start_monotonic_usec: %" PRIu64 "%s\n", start_mono_usec,
+            opts->have_start_mono ? " (given on the command line)" : "");
+    int64_t gate_run = 0;
+    if (ps_gate_run_now(&gate_run) == 0) {
+        ps_diag_run_time(gate_run, when, sizeof(when));
+        fprintf(out, "gate.run_start: %s%s\n", when,
+                gate_run_fixed ? " (from --start-realtime)" : "");
+    } else {
+        fprintf(out, "gate.run_start: unreadable\n");
+    }
+
+    if (opts->journal_dir) {
+        DIR *probe = opendir(opts->journal_dir);
+        if (!probe) {
+            fprintf(out, "error: cannot open journal directory: %s\n",
+                    strerror(errno));
+            return 1;
+        }
+        closedir(probe);
+    }
+
+    ps_journal_watch_t *w = NULL;
+    r = ps_watch_new(&w, opts->journal_dir, 1);
+    if (r < 0) {
+        fprintf(out, "error: cannot locate the journal: %s\n", strerror(-r));
+        return 1;
+    }
+
+    // Startup as the daemon does it, then its first read.
+    ps_diag_walk_t walk = {.out = out,
+                           .label = "walk",
+                           .start_rt = start_rt,
+                           .static_dir = opts->journal_dir != NULL,
+                           .list = 1};
+    ps_watch_scan(w, 1, ps_diag_entry, &walk);
+    ps_diag_print_sources(out, w);
+    fprintf(out, "walk:\n");
+    ps_watch_drain_all(w, ps_diag_entry, &walk);
+    ps_diag_print_counts(out, &walk);
+    fprintf(out, "walk.passed_gate_recorded_before_start: %lu\n",
+            walk.passed_old);
+    fprintf(out, "walk.passed_gate_would_alert_again: %lu\n", walk.old_events);
+
+    // Optionally keep reading like the event loop and count what arrives.
+    if (opts->follow_sec > 0) {
+        ps_diag_walk_t follow = {
+            .out = out, .label = "follow", .start_rt = start_rt, .list = 1};
+        uint64_t until = ps_clock_usec(CLOCK_MONOTONIC) +
+                         (uint64_t)opts->follow_sec * 1000000ULL;
+        fprintf(out, "follow: %u s\n", opts->follow_sec);
+        while (running && ps_clock_usec(CLOCK_MONOTONIC) < until)
+            ps_watch_step(w, 250, ps_diag_entry, &follow);
+        ps_diag_print_counts(out, &follow);
+        fprintf(out, "follow.events: %lu\n", follow.events);
+        fprintf(out, "follow.files_read: %d\n", w->source_count);
+    }
+
+    int rc = 0;
+    if (walk.passed_old > 0) {
+        fprintf(out,
+                "verdict: REPLAY. %lu entries recorded before startup pass "
+                "the startup gate; %lu of them are auth events that would be "
+                "alerted again.\n",
+                walk.passed_old, walk.old_events);
+        rc = 3;
+    } else if (walk.walked > walk.passed) {
+        fprintf(out,
+                "verdict: WALK. The first read returned %lu older entries, "
+                "all dropped by the startup gate.\n",
+                walk.walked - walk.passed);
+        rc = 3;
+    } else {
+        fprintf(out, "verdict: CLEAN. The daemon would start at the end of "
+                     "every journal file.\n");
+    }
+
+    ps_watch_free(w);
+    return rc;
 }

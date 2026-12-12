@@ -266,10 +266,11 @@ See [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) 
 | `--config PATH` | `-c PATH` | Use alternative config file path |
 | `--check-config` | `-t` | Validate the config file, print any errors, and exit |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit |
+| `--diagnose-journal` | | Rehearse startup against the journal without sending anything, print which journal files would be read and what the first read returns (metadata only), and exit. `--follow SECONDS` keeps reading and counts new entries. See [Old alerts after a restart](deployment.md#old-alerts-after-a-restart) |
 | `--version` | `-V` | Print the version and exit |
 | `--help` | `-h` | Print a usage summary and exit |
 
-The daemon, `--check-config` and `--test-alert` refuse to run as root; `--version` and `--help` work as any user. Relative paths are resolved to absolute before daemonization. An unrecognized option, or `-c` without a path, is an error: pamsignal prints a message and exits with status `2` instead of starting.
+The daemon, `--check-config`, `--test-alert` and `--diagnose-journal` refuse to run as root; `--version` and `--help` work as any user. Relative paths are resolved to absolute before daemonization. An unrecognized option, or `-c` without a path, is an error: pamsignal prints a message and exits with status `2` instead of starting.
 
 ## Check the config and test your alerts
 

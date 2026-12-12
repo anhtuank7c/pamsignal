@@ -240,14 +240,44 @@ sudo systemctl daemon-reload
 
 If you reconfigured the build with `--prefix=/usr --sysconfdir=/etc` to mirror the packaged layout, replace `/usr/local/bin`, `/usr/local/lib/systemd/system`, `/usr/local/share/man/man8`, `/usr/local/share/man/man5`, and `/usr/local/etc/pamsignal` with their `/usr/...` and `/etc/...` counterparts.
 
+## Old alerts after a restart
+
+If a restart sends alerts for logins that happened long ago, if new logins are not alerted, or if the journal shows `pamsignal: skipped N journal entries recorded before startup` with a large `N` on every restart, the cause is usually in the layout of the journal on that host (which files, which boots, what the clocks did), not in the alert config. Up to 0.8.1 the daemon read the whole journal through one libsystemd handle, and on hosts that keep the boot ID across a restart (OpenVZ containers) that handle could replay old entries or skip new ones. The daemon now reads each active journal file on its own (see [Architecture](architecture.md#design-decisions)).
+
+`--diagnose-journal` rehearses a startup without sending or logging anything, and prints which journal files the daemon would read and what its first read returns. With `--follow SECONDS` it then keeps reading for that long and counts the new entries, so you can log in from another terminal and see that the login is read:
+
+```bash
+sudo -u pamsignal pamsignal --diagnose-journal --follow 60 > pamsignal-journal.txt
+tail -n 1 pamsignal-journal.txt
+```
+
+| Verdict | Meaning | Exit status |
+|---------|---------|-------------|
+| `CLEAN` | The first read returns nothing recorded before startup | `0` |
+| `WALK` | The first read returns older entries; the startup check drops all of them | `3` |
+| `REPLAY` | Entries recorded before startup pass the startup check and would be alerted again | `3` |
+
+With `--follow`, the `follow.passed_gate` and `follow.events` lines count the new entries that were read and how many of them are auth events. A non-zero `files.not_read_limit` means the host has more user journals than the daemon reads at once (60, with slots kept for `system.journal`); su and sudo events in the rest are missed.
+
+The report holds metadata only: journal file names (with the machine ID masked, also in a `--journal-dir` path), journal cursors (sequence IDs, boot IDs, timestamps; the content hash is left out), PIDs, identifier names from the daemon's own filter and parsed event types. It never prints message text, user names, addresses or host names, so it can be attached to a bug report as is. Two more commands complete the picture. The first lists every journal file with its boot ID, sequence number ID and time range, with the machine ID masked:
+
+```bash
+sudo journalctl --header \
+  | grep -E '^(File path|Boot ID|Sequential number ID|State|Head sequential number|Tail sequential number|Head realtime timestamp|Tail realtime timestamp|Tail monotonic timestamp|Entry objects):' \
+  | sed -E 's#/[0-9a-f]{32}/#/MACHINE-ID/#' > pamsignal-journal-files.txt
+{ systemd-detect-virt; cat /proc/uptime; journalctl --list-boots | tail -n 5; } > pamsignal-host.txt 2>&1
+```
+
+Attach the three files to the issue. With them the layout can be rebuilt and replayed offline (see the [journal layout lab](development.md#journal-layout-lab)), so a fix is tested against your layout before you are asked to try it.
+
 ## Memory usage and journal size
 
 PAMSignal itself is small: its private (anonymous) memory stays under 1 MiB, and most of its RSS is shared libraries. Two other things show up in the service's memory figures (`MemoryCurrent`, the `Memory:` line of `systemctl status pamsignal`):
 
-- **Journal page cache.** The daemon reads the journal through sd-journal, which maps journal files into memory. The kernel charges a page-cache page to the cgroup that reads it first, so when journal files are not already cached, the pages PAMSignal touches are counted against `pamsignal.service` and appear in its RSS as file-backed pages (`RssFile` in `/proc/<pid>/status`). This grows with the size of the journal on disk. It is cache, not a leak: the kernel reclaims it under memory pressure.
+- **Journal page cache.** The daemon reads the journal through sd-journal, which maps journal files into memory. The kernel charges a page-cache page to the cgroup that reads it first, so when journal files are not already cached, the pages PAMSignal touches are counted against `pamsignal.service` and appear in its RSS as file-backed pages (`RssFile` in `/proc/<pid>/status`). It is cache, not a leak: the kernel reclaims it under memory pressure. The daemon opens only the files journald is writing to, so archived journal files do not count. Up to 0.8.1 it opened every file, and the figure grew with the size of the journal on disk.
 - **Alert delivery.** Each alert runs `curl` as a child of the service, so curl and the TLS libraries it loads count toward the service while it runs.
 
-Measured on Debian 12 (systemd 252) with a cold page cache:
+Measured with 0.8.1 on Debian 12 (systemd 252) with a cold page cache:
 
 | Situation | `MemoryCurrent` |
 |-----------|-----------------|
@@ -327,3 +357,5 @@ The shipped unit (`pamsignal.service.in`) sets these service and security direct
 | `RemoveIPC=yes` | SysV IPC objects of the service user removed on stop |
 | `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6` | Only local sockets, netlink, and IPv4/IPv6 (for the curl child) |
 | `UMask=0077` | Files the daemon creates are owner-only |
+
+`ProcSubset=pid` also hides `/proc/sys/kernel/random/boot_id`, which the daemon uses to ignore journal entries from earlier boots after a restart. The unit therefore passes the same value as `Environment=PAMSIGNAL_BOOT_ID=%b` (systemd expands `%b` to the current boot ID). If you run pamsignal from your own unit file with `ProcSubset=pid`, add that line too; without it the daemon logs a warning at startup and, on a large journal with several boots, can replay old logins as new alerts after a restart.

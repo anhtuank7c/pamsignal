@@ -11,7 +11,7 @@ After=systemd-journald.service
 # brief startup window.
 #
 # WatchdogSec=30s + sd_notify(WATCHDOG=1) on every main-loop iteration: if
-# sd_journal_wait wedges (kernel bug, journal corruption) the daemon is
+# the journal read loop wedges (kernel bug, journal corruption) the daemon is
 # auto-restarted instead of silently going dark on auth events.
 Type=notify
 NotifyAccess=main
@@ -28,6 +28,12 @@ ExecReload=/bin/kill -HUP $MAINPID
 # path (/usr/bin/curl) but clearenv()s the child anyway; this Environment=
 # closes the gap if the binary is launched directly (not via this unit).
 Environment=PATH=/usr/bin:/bin
+
+# Boot ID for the startup gate (issue #52). ProcSubset=pid below hides
+# /proc/sys/kernel/random/boot_id, so systemd passes the same value via the
+# %b specifier. The daemon uses it to ignore journal entries from earlier
+# boots, which must never be replayed as fresh alerts after a restart.
+Environment=PAMSIGNAL_BOOT_ID=%b
 
 # Runtime directory for PID file (/run/pamsignal/)
 RuntimeDirectory=pamsignal

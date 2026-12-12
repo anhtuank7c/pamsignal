@@ -240,14 +240,44 @@ sudo systemctl daemon-reload
 
 Nếu bạn đã cấu hình lại build với `--prefix=/usr --sysconfdir=/etc` để phản chiếu bố cục package, hãy thay `/usr/local/bin`, `/usr/local/lib/systemd/system`, `/usr/local/share/man/man8`, `/usr/local/share/man/man5` và `/usr/local/etc/pamsignal` bằng các đường dẫn `/usr/...` và `/etc/...` tương ứng.
 
+## Alert cũ sau khi restart
+
+Nếu sau một lần restart, daemon gửi alert cho những lần đăng nhập đã xảy ra từ lâu, nếu đăng nhập mới không được alert, hoặc journal có dòng `pamsignal: skipped N journal entries recorded before startup` với `N` lớn ở mỗi lần restart, thì nguyên nhân thường nằm ở bố cục của journal trên host (có những file nào, những boot nào, đồng hồ đã thay đổi ra sao), không nằm ở config alert. Đến bản 0.8.1, daemon đọc cả journal qua một handle libsystemd duy nhất, và trên các host giữ nguyên boot ID qua lần khởi động lại (container OpenVZ) handle đó có thể đọc lại entry cũ hoặc bỏ qua entry mới. Giờ daemon đọc riêng từng file journal đang ghi (xem [Kiến trúc](architecture.md#quyết-định-thiết-kế)).
+
+`--diagnose-journal` diễn tập lại quá trình khởi động mà không gửi hay ghi log gì, rồi in ra daemon sẽ đọc những file journal nào và lần đọc đầu tiên trả về gì. Với `--follow SECONDS`, nó tiếp tục đọc trong khoảng thời gian đó và đếm các entry mới, nên bạn có thể đăng nhập từ một terminal khác và thấy lần đăng nhập đó được đọc:
+
+```bash
+sudo -u pamsignal pamsignal --diagnose-journal --follow 60 > pamsignal-journal.txt
+tail -n 1 pamsignal-journal.txt
+```
+
+| Verdict | Ý nghĩa | Exit status |
+|---------|---------|-------------|
+| `CLEAN` | Lần đọc đầu tiên không trả về entry nào được ghi trước lúc khởi động | `0` |
+| `WALK` | Lần đọc đầu tiên trả về entry cũ; bước kiểm tra lúc khởi động loại bỏ hết | `3` |
+| `REPLAY` | Có entry được ghi trước lúc khởi động lọt qua bước kiểm tra và sẽ bị alert lại | `3` |
+
+Với `--follow`, hai dòng `follow.passed_gate` và `follow.events` đếm số entry mới đã được đọc và bao nhiêu trong số đó là sự kiện xác thực. Nếu `files.not_read_limit` khác 0 thì host có nhiều user journal hơn số daemon đọc cùng lúc (60, còn lại dành chỗ cho `system.journal`); sự kiện su và sudo trong các file còn lại sẽ bị bỏ lỡ.
+
+Báo cáo chỉ chứa metadata: tên file journal (đã che machine ID, kể cả trong đường dẫn `--journal-dir`), journal cursor (sequence ID, boot ID, timestamp; bỏ phần hash nội dung), PID, tên identifier trong bộ lọc của chính daemon và loại sự kiện đã parse. Nó không bao giờ in nội dung message, tên user, địa chỉ hay hostname, nên có thể đính kèm nguyên vẹn vào bug report. Hai lệnh nữa sẽ hoàn thiện bức tranh. Lệnh đầu liệt kê mọi file journal kèm boot ID, sequence number ID và khoảng thời gian, với machine ID đã được che:
+
+```bash
+sudo journalctl --header \
+  | grep -E '^(File path|Boot ID|Sequential number ID|State|Head sequential number|Tail sequential number|Head realtime timestamp|Tail realtime timestamp|Tail monotonic timestamp|Entry objects):' \
+  | sed -E 's#/[0-9a-f]{32}/#/MACHINE-ID/#' > pamsignal-journal-files.txt
+{ systemd-detect-virt; cat /proc/uptime; journalctl --list-boots | tail -n 5; } > pamsignal-host.txt 2>&1
+```
+
+Hãy đính kèm ba file này vào issue. Từ chúng, bố cục journal có thể được dựng lại và chạy lại offline (xem [lab bố cục journal](development.md#lab-bố-cục-journal)), nên bản sửa được kiểm chứng trên đúng bố cục của bạn trước khi bạn được nhờ thử.
+
 ## Mức dùng bộ nhớ và dung lượng journal
 
 Bản thân PAMSignal rất nhẹ: bộ nhớ riêng (anonymous) dưới 1 MiB, phần lớn RSS là thư viện dùng chung. Có hai thứ khác cũng được tính vào các con số bộ nhớ của service (`MemoryCurrent`, dòng `Memory:` trong `systemctl status pamsignal`):
 
-- **Page cache của journal.** Daemon đọc journal qua sd-journal, vốn map các file journal vào bộ nhớ. Kernel tính một trang page cache cho cgroup đọc nó đầu tiên, nên khi file journal chưa có sẵn trong cache, các trang PAMSignal đọc sẽ được tính cho `pamsignal.service` và xuất hiện trong RSS dưới dạng trang ánh xạ từ file (`RssFile` trong `/proc/<pid>/status`). Con số này tăng theo dung lượng journal trên đĩa. Đây là cache, không phải rò rỉ bộ nhớ: kernel sẽ thu hồi khi thiếu bộ nhớ.
+- **Page cache của journal.** Daemon đọc journal qua sd-journal, vốn map các file journal vào bộ nhớ. Kernel tính một trang page cache cho cgroup đọc nó đầu tiên, nên khi file journal chưa có sẵn trong cache, các trang PAMSignal đọc sẽ được tính cho `pamsignal.service` và xuất hiện trong RSS dưới dạng trang ánh xạ từ file (`RssFile` trong `/proc/<pid>/status`). Đây là cache, không phải rò rỉ bộ nhớ: kernel sẽ thu hồi khi thiếu bộ nhớ. Daemon chỉ mở các file journald đang ghi, nên các file journal đã archive không bị tính vào. Đến bản 0.8.1 daemon mở mọi file, và con số này tăng theo dung lượng journal trên đĩa.
 - **Gửi cảnh báo.** Mỗi cảnh báo chạy `curl` như một process con của service, nên curl và các thư viện TLS nó nạp cũng được tính cho service trong lúc chạy.
 
-Số đo trên Debian 12 (systemd 252), page cache trống:
+Số đo với bản 0.8.1 trên Debian 12 (systemd 252), page cache trống:
 
 | Tình huống | `MemoryCurrent` |
 |-----------|-----------------|
@@ -327,3 +357,5 @@ Unit đi kèm (`pamsignal.service.in`) đặt các chỉ thị service và bảo
 | `RemoveIPC=yes` | Xóa các đối tượng SysV IPC của service user khi dừng |
 | `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6` | Chỉ local socket, netlink và IPv4/IPv6 (cho tiến trình con curl) |
 | `UMask=0077` | File do daemon tạo ra chỉ owner mới truy cập được |
+
+`ProcSubset=pid` cũng ẩn `/proc/sys/kernel/random/boot_id`, file mà daemon dùng để bỏ qua các entry journal từ những lần boot trước khi khởi động lại. Vì vậy unit truyền cùng giá trị đó qua `Environment=PAMSIGNAL_BOOT_ID=%b` (systemd thay `%b` bằng boot ID hiện tại). Nếu bạn chạy pamsignal bằng unit file riêng có `ProcSubset=pid`, hãy thêm dòng này; nếu thiếu, daemon sẽ ghi một cảnh báo khi khởi động và, với journal lớn chứa nhiều lần boot, có thể gửi lại các lần đăng nhập cũ như cảnh báo mới sau khi restart.
