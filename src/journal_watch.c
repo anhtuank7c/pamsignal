@@ -207,14 +207,18 @@ static char stream_id[SD_ID128_STRING_MAX];
 static uint64_t stream_seq = 0;
 
 // Returns the stream ID, choosing it on first use. If the kernel cannot
-// supply random bytes the stream is all zeros, which a receiver can still
-// tell apart from any real stream.
+// supply random bytes, systemd's ID for this start of the unit (also in
+// every entry as _SYSTEMD_INVOCATION_ID) is used instead; only without
+// both is the stream all zeros, which a receiver can still tell apart from
+// any real stream, but not from another all-zero start.
 static const char *ps_stream_id(void) {
     if (stream_id[0] == '\0') {
         sd_id128_t id = SD_ID128_NULL;
-        if (sd_id128_randomize(&id) < 0)
-            sd_journal_print(LOG_WARNING,
-                             "pamsignal: no random stream ID, using zeros");
+        if (sd_id128_randomize(&id) < 0 && sd_id128_get_invocation(&id) < 0) {
+            id = SD_ID128_NULL;
+            sd_journal_print(LOG_ERR, "pamsignal: no random or invocation "
+                                      "stream ID, using zeros");
+        }
         sd_id128_to_string(id, stream_id);
     }
     return stream_id;
@@ -532,7 +536,9 @@ typedef struct {
 } ps_cursor_info_t;
 
 static int ps_parse_hex_u64(const char *s, uint64_t *out) {
-    if (!s || s[0] == '\0')
+    // Hex digits only: strtoull would also take leading space, a sign or a
+    // "0x" prefix.
+    if (!s || s[0] == '\0' || s[strspn(s, "0123456789abcdefABCDEF")] != '\0')
         return -EINVAL;
 
     char *end = NULL;
@@ -621,21 +627,28 @@ static int ps_event_id_from_cursor(const char *cursor, char *buf, size_t size) {
     return 0;
 }
 
-// Fills buf with the current entry's event ID. If the cursor cannot be read
-// the ID is random: still unique, but a replay of the entry gets a new one.
-static void ps_entry_event_id(sd_journal *j, char *buf, size_t size) {
-    char *cursor = NULL;
-    int ok = sd_journal_get_cursor(j, &cursor) >= 0 &&
-             ps_event_id_from_cursor(cursor, buf, size) == 0;
-    free(cursor);
-    if (ok)
+// Fills buf with the event ID for an entry at cursor (NULL when it could
+// not be read). Without a usable cursor the ID is random, 32 hex digits
+// with no dash, so it never equals a cursor ID: still unique, but a replay
+// of the entry gets a new one. Empty when buf is too small for either.
+static void ps_event_id_or_random(const char *cursor, char *buf, size_t size) {
+    if (cursor && ps_event_id_from_cursor(cursor, buf, size) == 0)
         return;
 
     sd_id128_t id;
     if (size >= SD_ID128_STRING_MAX && sd_id128_randomize(&id) >= 0)
         sd_id128_to_string(id, buf);
-    else if (size > 0)
+    else if (buf && size > 0)
         buf[0] = '\0';
+}
+
+// Fills buf with the current entry's event ID.
+static void ps_entry_event_id(sd_journal *j, char *buf, size_t size) {
+    char *cursor = NULL;
+    if (sd_journal_get_cursor(j, &cursor) < 0)
+        cursor = NULL;
+    ps_event_id_or_random(cursor, buf, size);
+    free(cursor);
 }
 
 // --- Event processing ---

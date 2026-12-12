@@ -119,9 +119,11 @@ Every entry, login, session or detection, also carries identity fields, so a con
 | Field | Example | Description |
 |-------|---------|-------------|
 | `EVENT_ID` | `0102...0f10-0000000000001f3b` | Stable ID of the event, sent as ECS `event.id`. Built from the source PAM entry's journal sequence number ID and sequence number, so the same entry read twice gets the same ID. Detections add `-bf` (brute force) or `-laf` (login after failures) to the ID of the entry that triggered them. If the source position cannot be read the ID is random |
-| `PAMSIGNAL_STREAM` | `5f0c...9a21` | 32 hex digits, chosen at random each time the daemon starts |
+| `PAMSIGNAL_STREAM` | `5f0c...9a21` | 32 hex digits, chosen at random each time the daemon starts (systemd's invocation ID if no random bytes are available) |
 | `EVENT_SEQUENCE` | `42` | 1, 2, 3, ... within the stream. A missing number means a lost entry; a new stream means the daemon restarted |
 | `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | When the source PAM entry was written, in microseconds since the epoch (the webhook's `@timestamp`). The entry's own `__REALTIME_TIMESTAMP` is a little later |
+
+`-t pamsignal` matches `SYSLOG_IDENTIFIER`, which any local user can set with `logger -t pamsignal`. To drop duplicates or detect losses by `EVENT_ID` and `EVENT_SEQUENCE`, match only the entries the daemon itself wrote, on fields journald sets and a user cannot forge: `_SYSTEMD_UNIT=pamsignal.service` and `_UID` of the `pamsignal` user. Otherwise a forged entry can claim the ID of a real event that has not been written yet and hide it. The webhook is not affected: only the daemon builds its JSON.
 
 Query examples:
 
@@ -141,8 +143,9 @@ journalctl -t pamsignal EVENT_ACTION=login_after_failures
 # Events from a specific IP
 journalctl -t pamsignal SOURCE_IP=203.0.113.45
 
-# One event by its ID (as sent in the webhook's event.id)
-journalctl -t pamsignal EVENT_ID=0102030405060708090a0b0c0d0e0f10-0000000000001f3b
+# One event by its ID (as sent in the webhook's event.id), only from the daemon
+journalctl _SYSTEMD_UNIT=pamsignal.service _UID=$(id -u pamsignal) \
+  EVENT_ID=0102030405060708090a0b0c0d0e0f10-0000000000001f3b
 
 # JSON output (for scripting)
 journalctl -t pamsignal -o json
