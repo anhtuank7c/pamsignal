@@ -1,3 +1,18 @@
+pamsignal (0.8.2-1) unstable; urgency=medium
+
+  * Fix: on hosts that keep the boot ID across a restart (OpenVZ
+    containers), a restart no longer sends alerts again for logins from
+    earlier runs, and new logins are no longer missed. Each active
+    journal file is read through its own handle, and entries from an
+    earlier run are dropped at startup (#52).
+  * Archived journal files are no longer opened, so their page cache no
+    longer counts toward the service's memory.
+  * Feature: pamsignal --diagnose-journal [--follow SECONDS] prints
+    which journal files a restart would read and what the first read
+    returns, as a metadata-only report.
+
+ -- Tuan Nguyen <anhtuank7c@hotmail.com>  Sat, 12 Dec 2026 17:30:00 +0000
+
 pamsignal (0.8.1-1) unstable; urgency=medium
 
   * Feature: pretty alerts name sudo and su sessions for what they are
