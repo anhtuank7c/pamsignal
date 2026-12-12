@@ -186,13 +186,88 @@ static void fail_entry_init(ps_fail_entry_t *e, const char *key,
     e->last_after_fail_alert_usec = 0;
 }
 
+// --- Event identity (docs/adr/0001-reliable-webhook-delivery.md) ------
+//
+// Every structured entry the daemon writes carries three fields that let a
+// receiver drop duplicates and notice losses:
+//
+//   EVENT_ID          ECS event.id. Derived from the source PAM entry's
+//                     position in the journal (ps_event_id_from_cursor), so
+//                     reading the same entry twice, as in a replay after a
+//                     restart, yields the same ID. Detections append a
+//                     suffix ("-bf", "-laf") to the ID of the entry that
+//                     triggered them.
+//   PAMSIGNAL_STREAM  Random per daemon start.
+//   EVENT_SEQUENCE    ECS event.sequence: 1, 2, 3, ... within the stream.
+//                     A missing number in one stream is a lost entry; a new
+//                     stream is a restart. Kept across SIGHUP, never stored
+//                     on disk.
+
+static char stream_id[SD_ID128_STRING_MAX];
+static uint64_t stream_seq = 0;
+
+// Returns the stream ID, choosing it on first use. If the kernel cannot
+// supply random bytes, systemd's ID for this start of the unit (also in
+// every entry as _SYSTEMD_INVOCATION_ID) is used instead; only without
+// both is the stream all zeros, which a receiver can still tell apart from
+// any real stream, but not from another all-zero start.
+static const char *ps_stream_id(void) {
+    if (stream_id[0] == '\0') {
+        sd_id128_t id = SD_ID128_NULL;
+        if (sd_id128_randomize(&id) < 0 && sd_id128_get_invocation(&id) < 0) {
+            id = SD_ID128_NULL;
+            sd_journal_print(LOG_ERR, "pamsignal: no random or invocation "
+                                      "stream ID, using zeros");
+        }
+        sd_id128_to_string(id, stream_id);
+    }
+    return stream_id;
+}
+
+// Per-entry identity and timing fields, formatted for sd_journal_send().
+typedef struct {
+    char seq[24];
+    char ts[24];
+} ps_entry_stamp_t;
+
+// Takes the next sequence number and formats the event time (the source
+// entry's realtime, which becomes @timestamp in the webhook JSON).
+static void ps_entry_stamp(ps_entry_stamp_t *st, uint64_t timestamp_usec) {
+    stream_seq++;
+    snprintf(st->seq, sizeof(st->seq), "%" PRIu64, stream_seq);
+    snprintf(st->ts, sizeof(st->ts), "%" PRIu64, timestamp_usec);
+}
+
+// Writes base + suffix into buf, or an empty string when base is empty or
+// the result would not fit: a truncated ID could collide with another one.
+static void ps_derived_event_id(const char *base, const char *suffix, char *buf,
+                                size_t size) {
+    if (!buf || size == 0)
+        return;
+    buf[0] = '\0';
+    if (!base || base[0] == '\0' || !suffix)
+        return;
+    size_t base_len = strlen(base);
+    size_t suffix_len = strlen(suffix);
+    if (base_len >= size || suffix_len >= size - base_len)
+        return;
+    memcpy(buf, base, base_len);
+    memcpy(buf + base_len, suffix, suffix_len + 1);
+}
+
 static void emit_brute_force_alert(const ps_fail_entry_t *entry,
                                    const ps_pam_event_t *event,
                                    int notify_allowed) {
     char attempts_str[16];
     char window_str[16];
+    char pid_str[32];
+    char event_id[PS_EVENT_ID_MAX];
+    ps_entry_stamp_t st;
     snprintf(attempts_str, sizeof(attempts_str), "%d", entry->count);
     snprintf(window_str, sizeof(window_str), "%d", g_config.fail_window_sec);
+    snprintf(pid_str, sizeof(pid_str), "%d", (int)event->pid);
+    ps_derived_event_id(event->event_id, "-bf", event_id, sizeof(event_id));
+    ps_entry_stamp(&st, event->timestamp_usec);
 
     if (entry->key_type == PS_FAIL_KEY_IP) {
         // ECS-aligned structured fields only. event.kind=alert because
@@ -207,10 +282,13 @@ static void emit_brute_force_alert(const ps_fail_entry_t *entry,
             "EVENT_KIND=alert", "EVENT_OUTCOME=unknown", "EVENT_SEVERITY=8",
             "EVENT_MODULE=pamsignal", "USER_NAME=%s", event->username,
             "SOURCE_IP=%s", entry->key, "HOST_HOSTNAME=%s", event->hostname,
-            NULL);
+            "PROCESS_PID=%s", pid_str, "PAMSIGNAL_ATTEMPTS=%s", attempts_str,
+            "PAMSIGNAL_WINDOW_SEC=%s", window_str, "EVENT_ID=%s", event_id,
+            "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s", ps_stream_id(),
+            "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
 
         if (notify_allowed) {
-            ps_notify_brute_force(&g_config, entry->key, entry->count,
+            ps_notify_brute_force(&g_config, event_id, entry->key, entry->count,
                                   g_config.fail_window_sec, event->username,
                                   event->hostname, event->timestamp_usec,
                                   event->pid);
@@ -230,13 +308,16 @@ static void emit_brute_force_alert(const ps_fail_entry_t *entry,
             "EVENT_MODULE=pamsignal", "USER_NAME=%s", entry->key,
             "USER_TARGET_NAME=%s", entry->target_username, "SERVICE_NAME=%s",
             ps_service_str(entry->service), "HOST_HOSTNAME=%s", event->hostname,
-            NULL);
+            "PROCESS_PID=%s", pid_str, "PAMSIGNAL_ATTEMPTS=%s", attempts_str,
+            "PAMSIGNAL_WINDOW_SEC=%s", window_str, "EVENT_ID=%s", event_id,
+            "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s", ps_stream_id(),
+            "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
 
         if (notify_allowed) {
             ps_notify_local_brute_force(
-                &g_config, entry->service, entry->key, entry->target_username,
-                entry->count, g_config.fail_window_sec, event->hostname,
-                event->timestamp_usec, event->pid);
+                &g_config, event_id, entry->service, entry->key,
+                entry->target_username, entry->count, g_config.fail_window_sec,
+                event->hostname, event->timestamp_usec, event->pid);
         }
     }
 }
@@ -365,10 +446,17 @@ static int ps_check_login_after_failures(const ps_pam_event_t *event) {
         char fails_str[16];
         char window_str[16];
         char port_str[16];
+        char pid_str[32];
+        char event_id[PS_EVENT_ID_MAX];
+        ps_entry_stamp_t st;
         snprintf(fails_str, sizeof(fails_str), "%d", fails);
         snprintf(window_str, sizeof(window_str), "%d",
                  g_config.fail_window_sec);
         snprintf(port_str, sizeof(port_str), "%d", event->port);
+        snprintf(pid_str, sizeof(pid_str), "%d", (int)event->pid);
+        ps_derived_event_id(event->event_id, "-laf", event_id,
+                            sizeof(event_id));
+        ps_entry_stamp(&st, event->timestamp_usec);
 
         sd_journal_send(
             "MESSAGE=pamsignal: LOGIN_AFTER_FAILURES ip=%s user=%s "
@@ -381,7 +469,12 @@ static int ps_check_login_after_failures(const ps_pam_event_t *event) {
             "EVENT_MODULE=pamsignal", "USER_NAME=%s", event->username,
             "SOURCE_IP=%s", event->source_ip, "SOURCE_PORT=%s", port_str,
             "SERVICE_NAME=%s", ps_service_str(event->service),
-            "HOST_HOSTNAME=%s", event->hostname, NULL);
+            "HOST_HOSTNAME=%s", event->hostname, "PROCESS_PID=%s", pid_str,
+            "PAMSIGNAL_AUTH_METHOD=%s", ps_auth_method_str(event->auth_method),
+            "PAMSIGNAL_FAILURES=%s", fails_str, "PAMSIGNAL_WINDOW_SEC=%s",
+            window_str, "EVENT_ID=%s", event_id, "EVENT_SEQUENCE=%s", st.seq,
+            "PAMSIGNAL_STREAM=%s", ps_stream_id(),
+            "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
 
         // Same per-key cooldown as brute-force: the journal entry above is
         // written every time, but someone holding valid credentials must not
@@ -395,7 +488,7 @@ static int ps_check_login_after_failures(const ps_pam_event_t *event) {
             (event->timestamp_usec - fail_table[i].last_after_fail_alert_usec >=
              cooldown_usec);
         if (notify_allowed) {
-            ps_notify_login_after_failures(&g_config, event, fails,
+            ps_notify_login_after_failures(&g_config, event_id, event, fails,
                                            g_config.fail_window_sec);
             fail_table[i].last_after_fail_alert_usec = event->timestamp_usec;
         }
@@ -429,6 +522,135 @@ static void ps_dispatch_event(const ps_pam_event_t *event) {
         ps_check_login_after_failures(event);
 }
 
+// --- Journal cursors ---
+//
+// Cursor parsing is shared by event IDs (see ps_event_id_from_cursor) and
+// the --diagnose-journal report.
+
+typedef struct {
+    sd_id128_t seqnum_id;
+    sd_id128_t boot_id;
+    uint64_t seqnum;
+    uint64_t monotonic;
+    uint64_t realtime;
+} ps_cursor_info_t;
+
+static int ps_parse_hex_u64(const char *s, uint64_t *out) {
+    // Hex digits only: strtoull would also take leading space, a sign or a
+    // "0x" prefix.
+    if (!s || s[0] == '\0' || s[strspn(s, "0123456789abcdefABCDEF")] != '\0')
+        return -EINVAL;
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 16);
+    if (errno == ERANGE || end == s || *end != '\0')
+        return -EINVAL;
+
+    *out = (uint64_t)v;
+    return 0;
+}
+
+// Splits a journal cursor ("s=<seqnum id>;i=<seqnum>;b=<boot id>;
+// m=<monotonic>;t=<realtime>;x=<hash>", numbers in hex) into its parts.
+// Returns 0 when all five positional parts were present and well formed.
+static int ps_cursor_parse(const char *cursor, ps_cursor_info_t *out) {
+    if (!cursor || !out)
+        return -EINVAL;
+
+    memset(out, 0, sizeof(*out));
+    unsigned seen = 0;
+
+    for (const char *p = cursor; *p != '\0';) {
+        const char *sep = strchr(p, ';');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        char val[40];
+
+        if (len >= 3 && p[1] == '=' && len - 2 < sizeof(val)) {
+            memcpy(val, p + 2, len - 2);
+            val[len - 2] = '\0';
+
+            switch (p[0]) {
+            case 's':
+                if (sd_id128_from_string(val, &out->seqnum_id) >= 0)
+                    seen |= 1U;
+                break;
+            case 'b':
+                if (sd_id128_from_string(val, &out->boot_id) >= 0)
+                    seen |= 2U;
+                break;
+            case 'i':
+                if (ps_parse_hex_u64(val, &out->seqnum) == 0)
+                    seen |= 4U;
+                break;
+            case 'm':
+                if (ps_parse_hex_u64(val, &out->monotonic) == 0)
+                    seen |= 8U;
+                break;
+            case 't':
+                if (ps_parse_hex_u64(val, &out->realtime) == 0)
+                    seen |= 16U;
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (!sep)
+            break;
+        p = sep + 1;
+    }
+
+    return seen == 31U ? 0 : -EINVAL;
+}
+
+// Builds an event ID "<seqnum id>-<seqnum>" (32 + 16 hex digits) from a
+// journal cursor. The pair names one entry in one journal file chain, is
+// kept when files rotate, and carries nothing about the event itself.
+// Returns 0, or -EINVAL when the cursor is malformed or buf is too small.
+static int ps_event_id_from_cursor(const char *cursor, char *buf, size_t size) {
+    ps_cursor_info_t ci;
+    char sid[SD_ID128_STRING_MAX];
+
+    if (!buf || size == 0)
+        return -EINVAL;
+    buf[0] = '\0';
+    if (ps_cursor_parse(cursor, &ci) != 0)
+        return -EINVAL;
+
+    int n = snprintf(buf, size, "%s-%016" PRIx64,
+                     sd_id128_to_string(ci.seqnum_id, sid), ci.seqnum);
+    if (n < 0 || (size_t)n >= size) {
+        buf[0] = '\0';
+        return -EINVAL;
+    }
+    return 0;
+}
+
+// Fills buf with the event ID for an entry at cursor (NULL when it could
+// not be read). Without a usable cursor the ID is random, 32 hex digits
+// with no dash, so it never equals a cursor ID: still unique, but a replay
+// of the entry gets a new one. Empty when buf is too small for either.
+static void ps_event_id_or_random(const char *cursor, char *buf, size_t size) {
+    if (cursor && ps_event_id_from_cursor(cursor, buf, size) == 0)
+        return;
+
+    sd_id128_t id;
+    if (size >= SD_ID128_STRING_MAX && sd_id128_randomize(&id) >= 0)
+        sd_id128_to_string(id, buf);
+    else if (buf && size > 0)
+        buf[0] = '\0';
+}
+
+// Fills buf with the current entry's event ID.
+static void ps_entry_event_id(sd_journal *j, char *buf, size_t size) {
+    char *cursor = NULL;
+    if (sd_journal_get_cursor(j, &cursor) < 0)
+        cursor = NULL;
+    ps_event_id_or_random(cursor, buf, size);
+    free(cursor);
+}
+
 // --- Event processing ---
 
 static void ps_log_event(const ps_pam_event_t *event) {
@@ -446,6 +668,8 @@ static void ps_log_event(const ps_pam_event_t *event) {
     snprintf(uid_str, sizeof(uid_str), "%d", (int)event->uid);
     snprintf(severity_str, sizeof(severity_str), "%d",
              ps_event_severity_num(event->type));
+    ps_entry_stamp_t st;
+    ps_entry_stamp(&st, event->timestamp_usec);
 
     if (event->type == PS_EVENT_SESSION_OPEN ||
         event->type == PS_EVENT_SESSION_CLOSE) {
@@ -466,7 +690,10 @@ static void ps_log_event(const ps_pam_event_t *event) {
                         event->username, "PAMSIGNAL_ACTOR=%s", event->actor,
                         "SERVICE_NAME=%s", ps_service_str(event->service),
                         "HOST_HOSTNAME=%s", event->hostname, "PROCESS_PID=%s",
-                        pid_str, NULL);
+                        pid_str, "PROCESS_USER_ID=%s", uid_str, "EVENT_ID=%s",
+                        event->event_id, "EVENT_SEQUENCE=%s", st.seq,
+                        "PAMSIGNAL_STREAM=%s", ps_stream_id(),
+                        "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
     } else {
         snprintf(msg, sizeof(msg),
                  "pamsignal: %s user=%s from=%s port=%d service=%s auth=%s "
@@ -475,17 +702,21 @@ static void ps_log_event(const ps_pam_event_t *event) {
                  event->source_ip, event->port, ps_service_str(event->service),
                  ps_auth_method_str(event->auth_method), timebuf);
 
-        sd_journal_send("MESSAGE=%s", msg, "PRIORITY=%d", LOG_NOTICE,
-                        "SYSLOG_IDENTIFIER=pamsignal", "EVENT_ACTION=%s",
-                        ps_event_action_str(event->type), "EVENT_CATEGORY=%s",
-                        ps_event_category_str(event->type), "EVENT_KIND=%s",
-                        ps_event_kind_str(event->type), "EVENT_OUTCOME=%s",
-                        ps_event_outcome_str(event->type), "EVENT_SEVERITY=%s",
-                        severity_str, "EVENT_MODULE=pamsignal", "USER_NAME=%s",
-                        event->username, "SOURCE_IP=%s", event->source_ip,
-                        "SOURCE_PORT=%s", port_str, "SERVICE_NAME=%s",
-                        ps_service_str(event->service), "HOST_HOSTNAME=%s",
-                        event->hostname, "PROCESS_PID=%s", pid_str, NULL);
+        sd_journal_send(
+            "MESSAGE=%s", msg, "PRIORITY=%d", LOG_NOTICE,
+            "SYSLOG_IDENTIFIER=pamsignal", "EVENT_ACTION=%s",
+            ps_event_action_str(event->type), "EVENT_CATEGORY=%s",
+            ps_event_category_str(event->type), "EVENT_KIND=%s",
+            ps_event_kind_str(event->type), "EVENT_OUTCOME=%s",
+            ps_event_outcome_str(event->type), "EVENT_SEVERITY=%s",
+            severity_str, "EVENT_MODULE=pamsignal", "USER_NAME=%s",
+            event->username, "SOURCE_IP=%s", event->source_ip, "SOURCE_PORT=%s",
+            port_str, "SERVICE_NAME=%s", ps_service_str(event->service),
+            "HOST_HOSTNAME=%s", event->hostname, "PROCESS_PID=%s", pid_str,
+            "PROCESS_USER_ID=%s", uid_str, "PAMSIGNAL_AUTH_METHOD=%s",
+            ps_auth_method_str(event->auth_method), "EVENT_ID=%s",
+            event->event_id, "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s",
+            ps_stream_id(), "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
     }
 }
 
@@ -853,6 +1084,7 @@ static void ps_process_entry(sd_journal *j) {
     if (ps_entry_read_event(j, &event) != 1)
         return;
 
+    ps_entry_event_id(j, event.event_id, sizeof(event.event_id));
     ps_log_event(&event);
     ps_dispatch_event(&event);
 }
@@ -1524,83 +1756,6 @@ void ps_journal_watch_cleanup(ps_journal_watch_t *w) {
     fail_table = NULL;
     fail_table_count = 0;
     fail_table_capacity = 0;
-}
-
-// --- Journal cursors ---------------------------------------------------
-
-typedef struct {
-    sd_id128_t seqnum_id;
-    sd_id128_t boot_id;
-    uint64_t seqnum;
-    uint64_t monotonic;
-    uint64_t realtime;
-} ps_cursor_info_t;
-
-static int ps_parse_hex_u64(const char *s, uint64_t *out) {
-    if (!s || s[0] == '\0')
-        return -EINVAL;
-
-    char *end = NULL;
-    errno = 0;
-    unsigned long long v = strtoull(s, &end, 16);
-    if (errno == ERANGE || end == s || *end != '\0')
-        return -EINVAL;
-
-    *out = (uint64_t)v;
-    return 0;
-}
-
-// Splits a journal cursor ("s=<seqnum id>;i=<seqnum>;b=<boot id>;
-// m=<monotonic>;t=<realtime>;x=<hash>", numbers in hex) into its parts.
-// Returns 0 when all five positional parts were present and well formed.
-static int ps_cursor_parse(const char *cursor, ps_cursor_info_t *out) {
-    if (!cursor || !out)
-        return -EINVAL;
-
-    memset(out, 0, sizeof(*out));
-    unsigned seen = 0;
-
-    for (const char *p = cursor; *p != '\0';) {
-        const char *sep = strchr(p, ';');
-        size_t len = sep ? (size_t)(sep - p) : strlen(p);
-        char val[40];
-
-        if (len >= 3 && p[1] == '=' && len - 2 < sizeof(val)) {
-            memcpy(val, p + 2, len - 2);
-            val[len - 2] = '\0';
-
-            switch (p[0]) {
-            case 's':
-                if (sd_id128_from_string(val, &out->seqnum_id) >= 0)
-                    seen |= 1U;
-                break;
-            case 'b':
-                if (sd_id128_from_string(val, &out->boot_id) >= 0)
-                    seen |= 2U;
-                break;
-            case 'i':
-                if (ps_parse_hex_u64(val, &out->seqnum) == 0)
-                    seen |= 4U;
-                break;
-            case 'm':
-                if (ps_parse_hex_u64(val, &out->monotonic) == 0)
-                    seen |= 8U;
-                break;
-            case 't':
-                if (ps_parse_hex_u64(val, &out->realtime) == 0)
-                    seen |= 16U;
-                break;
-            default:
-                break;
-            }
-        }
-
-        if (!sep)
-            break;
-        p = sep + 1;
-    }
-
-    return seen == 31U ? 0 : -EINVAL;
 }
 
 // Wall-clock time (usec) at which the entry's monotonic clock read zero.

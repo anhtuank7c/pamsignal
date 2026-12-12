@@ -115,10 +115,10 @@ static void test_ssh_brute_force_ipv4_end_to_end(void **state) {
     // or mis-keyed along the parse -> track path, the resulting JSON would
     // not contain the values we extracted from the original log line.
     char json[2048];
-    format_brute_json(&g_config, fail_table[0].key, g_config.fail_threshold,
-                      g_config.fail_window_sec, breaching.username,
-                      breaching.hostname, breaching.timestamp_usec,
-                      breaching.pid, json, sizeof(json));
+    format_brute_json(
+        &g_config, NULL, fail_table[0].key, g_config.fail_threshold,
+        g_config.fail_window_sec, breaching.username, breaching.hostname,
+        breaching.timestamp_usec, breaching.pid, json, sizeof(json));
 
     assert_non_null(strstr(json, "\"action\":\"brute_force_detected\""));
     assert_non_null(strstr(json, "\"ip\":\"203.0.113.5\""));
@@ -152,10 +152,10 @@ static void test_ssh_brute_force_ipv6_end_to_end(void **state) {
     assert_string_equal(fail_table[0].key, "2001:db8::1");
 
     char json[2048];
-    format_brute_json(&g_config, fail_table[0].key, g_config.fail_threshold,
-                      g_config.fail_window_sec, breaching.username,
-                      breaching.hostname, breaching.timestamp_usec,
-                      breaching.pid, json, sizeof(json));
+    format_brute_json(
+        &g_config, NULL, fail_table[0].key, g_config.fail_threshold,
+        g_config.fail_window_sec, breaching.username, breaching.hostname,
+        breaching.timestamp_usec, breaching.pid, json, sizeof(json));
 
     assert_non_null(strstr(json, "\"ip\":\"2001:db8::1\""));
     assert_non_null(strstr(json, "\"name\":\"admin\""));
@@ -190,8 +190,8 @@ static void test_sudo_local_brute_force_end_to_end(void **state) {
     assert_int_equal(fail_table[0].count, 0);
 
     char json[2048];
-    format_local_brute_json(&g_config, fail_table[0].service, fail_table[0].key,
-                            fail_table[0].target_username,
+    format_local_brute_json(&g_config, NULL, fail_table[0].service,
+                            fail_table[0].key, fail_table[0].target_username,
                             g_config.fail_threshold, g_config.fail_window_sec,
                             breaching.hostname, breaching.timestamp_usec,
                             breaching.pid, json, sizeof(json));
@@ -276,11 +276,11 @@ static void test_multi_ip_interleaved_tracking(void **state) {
 
     char json_a[2048];
     char json_b[2048];
-    format_brute_json(&g_config, "10.0.0.1", g_config.fail_threshold,
+    format_brute_json(&g_config, NULL, "10.0.0.1", g_config.fail_threshold,
                       g_config.fail_window_sec, breaching_a.username,
                       breaching_a.hostname, breaching_a.timestamp_usec,
                       breaching_a.pid, json_a, sizeof(json_a));
-    format_brute_json(&g_config, "10.0.0.2", g_config.fail_threshold,
+    format_brute_json(&g_config, NULL, "10.0.0.2", g_config.fail_threshold,
                       g_config.fail_window_sec, breaching_b.username,
                       breaching_b.hostname, breaching_b.timestamp_usec,
                       breaching_b.pid, json_b, sizeof(json_b));

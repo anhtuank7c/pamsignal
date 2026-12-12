@@ -949,6 +949,118 @@ static void test_cursor_parse_rejects_incomplete_or_malformed(void **state) {
                         &ci) < 0);
 }
 
+// --- Event identity ---
+
+static void test_event_id_from_cursor(void **state) {
+    (void)state;
+    char id[PS_EVENT_ID_MAX];
+    assert_int_equal(ps_event_id_from_cursor(CURSOR_A, id, sizeof(id)), 0);
+    assert_string_equal(id,
+                        "0102030405060708090a0b0c0d0e0f10-0000000000001f3b");
+
+    // Same cursor, same ID: a replayed entry dedupes on the receiver.
+    char again[PS_EVENT_ID_MAX];
+    assert_int_equal(ps_event_id_from_cursor(CURSOR_A, again, sizeof(again)),
+                     0);
+    assert_string_equal(id, again);
+}
+
+static void test_event_id_from_cursor_fails_closed(void **state) {
+    (void)state;
+    char id[PS_EVENT_ID_MAX];
+    strcpy(id, "stale");
+    assert_true(ps_event_id_from_cursor("garbage", id, sizeof(id)) < 0);
+    assert_string_equal(id, "");
+    assert_true(ps_event_id_from_cursor(NULL, id, sizeof(id)) < 0);
+    assert_string_equal(id, "");
+
+    // 49 characters do not fit in 40: no truncated ID is returned.
+    char small[40];
+    assert_true(ps_event_id_from_cursor(CURSOR_A, small, sizeof(small)) < 0);
+    assert_string_equal(small, "");
+    assert_true(ps_event_id_from_cursor(CURSOR_A, NULL, 0) < 0);
+}
+
+// Without a usable cursor the ID is random, 32 hex digits and no dash, so
+// it cannot collide with a cursor ID; a buffer too small gets no ID.
+static void test_event_id_or_random(void **state) {
+    (void)state;
+    char id[PS_EVENT_ID_MAX];
+    ps_event_id_or_random(CURSOR_A, id, sizeof(id));
+    assert_string_equal(id,
+                        "0102030405060708090a0b0c0d0e0f10-0000000000001f3b");
+
+    const char *bad[] = {NULL, "garbage"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char a[PS_EVENT_ID_MAX];
+        char b[PS_EVENT_ID_MAX];
+        ps_event_id_or_random(bad[i], a, sizeof(a));
+        ps_event_id_or_random(bad[i], b, sizeof(b));
+        assert_int_equal(strlen(a), 32);
+        assert_int_equal(strspn(a, "0123456789abcdef"), 32);
+        assert_string_not_equal(a, b);
+    }
+
+    char small[SD_ID128_STRING_MAX - 1];
+    strcpy(small, "stale");
+    ps_event_id_or_random(NULL, small, sizeof(small));
+    assert_string_equal(small, "");
+    ps_event_id_or_random(NULL, NULL, 0);
+}
+
+static void test_derived_event_id(void **state) {
+    (void)state;
+    char id[PS_EVENT_ID_MAX];
+    ps_derived_event_id("abc-01", "-bf", id, sizeof(id));
+    assert_string_equal(id, "abc-01-bf");
+
+    // No base, no derived ID.
+    ps_derived_event_id("", "-bf", id, sizeof(id));
+    assert_string_equal(id, "");
+    ps_derived_event_id(NULL, "-bf", id, sizeof(id));
+    assert_string_equal(id, "");
+
+    // Would not fit: empty rather than truncated.
+    char small[8];
+    ps_derived_event_id("abc-01", "-laf", small, sizeof(small));
+    assert_string_equal(small, "");
+
+    // The longest real ID plus the longest suffix fits PS_EVENT_ID_MAX.
+    char base[PS_EVENT_ID_MAX];
+    assert_int_equal(ps_event_id_from_cursor(CURSOR_A, base, sizeof(base)), 0);
+    ps_derived_event_id(base, "-laf", id, sizeof(id));
+    assert_int_equal(strlen(id), strlen(base) + 4);
+}
+
+static void test_stream_id_is_stable_hex(void **state) {
+    (void)state;
+    const char *a = ps_stream_id();
+    const char *b = ps_stream_id();
+    assert_ptr_equal(a, b);
+    assert_int_equal(strlen(a), 32);
+    for (const char *c = a; *c; c++)
+        assert_non_null(strchr("0123456789abcdef", *c));
+}
+
+static void test_entry_stamp_counts_up(void **state) {
+    (void)state;
+    stream_seq = 0;
+    ps_entry_stamp_t first, second;
+    ps_entry_stamp(&first, 1700000000123456ULL);
+    ps_entry_stamp(&second, 0);
+    assert_string_equal(first.seq, "1");
+    assert_string_equal(first.ts, "1700000000123456");
+    assert_string_equal(second.seq, "2");
+    assert_string_equal(second.ts, "0");
+
+    // UINT64_MAX still fits the buffers.
+    stream_seq = UINT64_MAX - 1;
+    ps_entry_stamp(&first, UINT64_MAX);
+    assert_string_equal(first.seq, "18446744073709551615");
+    assert_string_equal(first.ts, "18446744073709551615");
+    stream_seq = 0;
+}
+
 static void test_parse_hex_u64(void **state) {
     (void)state;
     uint64_t v = 7;
@@ -960,6 +1072,11 @@ static void test_parse_hex_u64(void **state) {
     assert_true(ps_parse_hex_u64(NULL, &v) < 0);
     assert_true(ps_parse_hex_u64("12g", &v) < 0);
     assert_true(ps_parse_hex_u64("1ffffffffffffffff", &v) < 0);
+    // strtoull accepts these; a cursor field never contains them.
+    assert_true(ps_parse_hex_u64("-1", &v) < 0);
+    assert_true(ps_parse_hex_u64("+1", &v) < 0);
+    assert_true(ps_parse_hex_u64(" 1", &v) < 0);
+    assert_true(ps_parse_hex_u64("0x1", &v) < 0);
 }
 
 static ps_cursor_info_t make_ci(sd_id128_t seqnum_id, sd_id128_t boot,
@@ -1304,6 +1421,12 @@ int main(void) {
                                   teardown_gate),
         cmocka_unit_test(test_cursor_parse_reads_all_parts),
         cmocka_unit_test(test_cursor_parse_rejects_incomplete_or_malformed),
+        cmocka_unit_test(test_event_id_from_cursor),
+        cmocka_unit_test(test_event_id_from_cursor_fails_closed),
+        cmocka_unit_test(test_event_id_or_random),
+        cmocka_unit_test(test_derived_event_id),
+        cmocka_unit_test(test_stream_id_is_stable_hex),
+        cmocka_unit_test(test_entry_stamp_counts_up),
         cmocka_unit_test(test_parse_hex_u64),
         cmocka_unit_test(test_cursor_run_start),
         cmocka_unit_test(test_usec_diff_saturates),

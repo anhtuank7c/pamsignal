@@ -464,14 +464,48 @@ static void format_brute_text(const ps_config_t *cfg, const char *ip,
              ip, attempts, window, user, host, (int)last_pid, timebuf, context);
 }
 
+// Render ECS event.id as the first key of the "event" object, comma
+// included, or nothing. IDs are hex digits, letters and dashes (see
+// ps_event_id_from_cursor); anything else, an over-long ID, or a result that
+// would not fit buf is left out rather than escaped or shortened, because a
+// changed ID could match another event's.
+static void format_event_id_json(const char *event_id, char *buf, size_t len) {
+    if (!buf || len == 0)
+        return;
+    buf[0] = '\0';
+    if (!event_id || event_id[0] == '\0')
+        return;
+
+    size_t n = 0;
+    for (; event_id[n] != '\0'; n++) {
+        unsigned char c = (unsigned char)event_id[n];
+        if (n + 1 >= PS_EVENT_ID_MAX ||
+            !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') || c == '-'))
+            return;
+    }
+
+    static const char head[] = "\"id\":\"";
+    static const char tail[] = "\",";
+    size_t head_len = sizeof(head) - 1;
+    size_t tail_len = sizeof(tail) - 1;
+    if (head_len + n + tail_len >= len)
+        return;
+    memcpy(buf, head, head_len);
+    memcpy(buf + head_len, event_id, n);
+    memcpy(buf + head_len + n, tail, tail_len + 1);
+}
+
 static void format_event_json(const ps_config_t *cfg,
                               const ps_pam_event_t *event, char *buf,
                               size_t len) {
     char timebuf[32];
     char esc_user[128], esc_host[512];
+    char id_json[PS_EVENT_ID_MAX + 8];
     ps_format_timestamp(event->timestamp_usec, timebuf, sizeof(timebuf));
     json_escape(event->username, esc_user, sizeof(esc_user));
     json_escape(event->hostname, esc_host, sizeof(esc_host));
+    format_event_id_json(event->event_id, id_json, sizeof(id_json));
 
     char labels_json[320] = "";
     if (cfg->provider[0] || cfg->service_name[0]) {
@@ -514,7 +548,7 @@ static void format_event_json(const ps_config_t *cfg,
         snprintf(
             buf, len,
             "{\"@timestamp\":\"%s\","
-            "\"event\":{\"action\":\"%s\",\"category\":%s,"
+            "\"event\":{%s\"action\":\"%s\",\"category\":%s,"
             "\"kind\":\"%s\",\"outcome\":\"%s\",\"severity\":%d,"
             "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
             "\"host\":{\"hostname\":\"%s\"},"
@@ -522,7 +556,7 @@ static void format_event_json(const ps_config_t *cfg,
             "\"service\":{\"name\":\"%s\"},"
             "\"process\":{\"pid\":%d,\"user\":{\"id\":\"%d\"}},"
             "\"pamsignal\":{\"event_type\":\"%s\"%s}%s}",
-            timebuf, ps_event_action_str(event->type), category_array,
+            timebuf, id_json, ps_event_action_str(event->type), category_array,
             ps_event_kind_str(event->type), ps_event_outcome_str(event->type),
             ps_event_severity_num(event->type), esc_host, esc_user,
             ps_service_str(event->service), (int)event->pid, (int)event->uid,
@@ -531,7 +565,7 @@ static void format_event_json(const ps_config_t *cfg,
         snprintf(
             buf, len,
             "{\"@timestamp\":\"%s\","
-            "\"event\":{\"action\":\"%s\",\"category\":%s,"
+            "\"event\":{%s\"action\":\"%s\",\"category\":%s,"
             "\"kind\":\"%s\",\"outcome\":\"%s\",\"severity\":%d,"
             "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
             "\"host\":{\"hostname\":\"%s\"},"
@@ -541,7 +575,7 @@ static void format_event_json(const ps_config_t *cfg,
             "\"process\":{\"pid\":%d,\"user\":{\"id\":\"%d\"}},"
             "\"pamsignal\":{\"event_type\":\"%s\","
             "\"auth_method\":\"%s\"}%s}",
-            timebuf, ps_event_action_str(event->type), category_array,
+            timebuf, id_json, ps_event_action_str(event->type), category_array,
             ps_event_kind_str(event->type), ps_event_outcome_str(event->type),
             ps_event_severity_num(event->type), esc_host, esc_user,
             ps_service_str(event->service), event->source_ip, event->port,
@@ -579,16 +613,19 @@ static void format_local_brute_text(const ps_config_t *cfg,
 }
 
 static void format_local_brute_json(const ps_config_t *cfg,
-                                    ps_service_t service, const char *actor,
-                                    const char *target, int attempts,
-                                    int window, const char *host, uint64_t ts,
-                                    pid_t last_pid, char *buf, size_t len) {
+                                    const char *event_id, ps_service_t service,
+                                    const char *actor, const char *target,
+                                    int attempts, int window, const char *host,
+                                    uint64_t ts, pid_t last_pid, char *buf,
+                                    size_t len) {
     char timebuf[32];
     char esc_actor[128], esc_target[128], esc_host[512];
     ps_format_timestamp(ts, timebuf, sizeof(timebuf));
     json_escape(actor, esc_actor, sizeof(esc_actor));
     json_escape(target, esc_target, sizeof(esc_target));
     json_escape(host, esc_host, sizeof(esc_host));
+    char id_json[PS_EVENT_ID_MAX + 8];
+    format_event_id_json(event_id, id_json, sizeof(id_json));
 
     char labels_json[320] = "";
     if (cfg->provider[0] || cfg->service_name[0]) {
@@ -613,7 +650,7 @@ static void format_local_brute_json(const ps_config_t *cfg,
     // source.* (no remote endpoint for a pure-local elevation attempt).
     snprintf(buf, len,
              "{\"@timestamp\":\"%s\","
-             "\"event\":{\"action\":\"brute_force_detected\","
+             "\"event\":{%s\"action\":\"brute_force_detected\","
              "\"category\":[\"authentication\",\"intrusion_detection\"],"
              "\"kind\":\"alert\",\"outcome\":\"unknown\","
              "\"severity\":8,\"module\":\"pamsignal\","
@@ -624,19 +661,22 @@ static void format_local_brute_json(const ps_config_t *cfg,
              "\"process\":{\"pid\":%d},"
              "\"pamsignal\":{\"event_type\":\"BRUTE_FORCE_DETECTED\","
              "\"attempts\":%d,\"window_sec\":%d}%s}",
-             timebuf, esc_host, esc_actor, esc_target, ps_service_str(service),
-             (int)last_pid, attempts, window, labels_json);
+             timebuf, id_json, esc_host, esc_actor, esc_target,
+             ps_service_str(service), (int)last_pid, attempts, window,
+             labels_json);
 }
 
-static void format_brute_json(const ps_config_t *cfg, const char *ip,
-                              int attempts, int window, const char *user,
-                              const char *host, uint64_t ts, pid_t last_pid,
-                              char *buf, size_t len) {
+static void format_brute_json(const ps_config_t *cfg, const char *event_id,
+                              const char *ip, int attempts, int window,
+                              const char *user, const char *host, uint64_t ts,
+                              pid_t last_pid, char *buf, size_t len) {
     char timebuf[32];
     char esc_user[128], esc_host[512];
     ps_format_timestamp(ts, timebuf, sizeof(timebuf));
     json_escape(user, esc_user, sizeof(esc_user));
     json_escape(host, esc_host, sizeof(esc_host));
+    char id_json[PS_EVENT_ID_MAX + 8];
+    format_event_id_json(event_id, id_json, sizeof(id_json));
 
     char labels_json[320] = "";
     if (cfg->provider[0] || cfg->service_name[0]) {
@@ -659,7 +699,7 @@ static void format_brute_json(const ps_config_t *cfg, const char *ip,
 
     snprintf(buf, len,
              "{\"@timestamp\":\"%s\","
-             "\"event\":{\"action\":\"brute_force_detected\","
+             "\"event\":{%s\"action\":\"brute_force_detected\","
              "\"category\":[\"authentication\",\"intrusion_detection\"],"
              "\"kind\":\"alert\",\"outcome\":\"unknown\","
              "\"severity\":8,\"module\":\"pamsignal\","
@@ -670,8 +710,8 @@ static void format_brute_json(const ps_config_t *cfg, const char *ip,
              "\"process\":{\"pid\":%d},"
              "\"pamsignal\":{\"event_type\":\"BRUTE_FORCE_DETECTED\","
              "\"attempts\":%d,\"window_sec\":%d}%s}",
-             timebuf, esc_host, esc_user, ip, (int)last_pid, attempts, window,
-             labels_json);
+             timebuf, id_json, esc_host, esc_user, ip, (int)last_pid, attempts,
+             window, labels_json);
 }
 
 // Render the optional provider / service_name tags as a " key=value" suffix
@@ -725,6 +765,7 @@ static void format_login_after_failures_text(const ps_config_t *cfg,
 }
 
 static void format_login_after_failures_json(const ps_config_t *cfg,
+                                             const char *event_id,
                                              const ps_pam_event_t *event,
                                              int failures, int window,
                                              char *buf, size_t len) {
@@ -737,12 +778,14 @@ static void format_login_after_failures_json(const ps_config_t *cfg,
     json_escape(event->username, esc_user, sizeof(esc_user));
     json_escape(event->hostname, esc_host, sizeof(esc_host));
     format_labels_json(cfg, labels_json, sizeof(labels_json));
+    char id_json[PS_EVENT_ID_MAX + 8];
+    format_event_id_json(event_id, id_json, sizeof(id_json));
 
     // event.outcome is "success" (the login itself succeeded); event.kind
     // "alert" plus the intrusion_detection category mark it as a detection.
     snprintf(buf, len,
              "{\"@timestamp\":\"%s\","
-             "\"event\":{\"action\":\"login_after_failures\","
+             "\"event\":{%s\"action\":\"login_after_failures\","
              "\"category\":[\"authentication\",\"intrusion_detection\"],"
              "\"kind\":\"alert\",\"outcome\":\"success\","
              "\"severity\":9,\"module\":\"pamsignal\","
@@ -754,10 +797,10 @@ static void format_login_after_failures_json(const ps_config_t *cfg,
              "\"process\":{\"pid\":%d},"
              "\"pamsignal\":{\"event_type\":\"LOGIN_AFTER_FAILURES\","
              "\"auth_method\":\"%s\",\"failures\":%d,\"window_sec\":%d}%s}",
-             timebuf, esc_host, esc_user, ps_service_str(event->service),
-             event->source_ip, event->port, (int)event->pid,
-             ps_auth_method_str(event->auth_method), failures, window,
-             labels_json);
+             timebuf, id_json, esc_host, esc_user,
+             ps_service_str(event->service), event->source_ip, event->port,
+             (int)event->pid, ps_auth_method_str(event->auth_method), failures,
+             window, labels_json);
 }
 
 static void format_test_text(const ps_config_t *cfg, const char *host,
@@ -1676,8 +1719,8 @@ void ps_notify_event(const ps_config_t *cfg, const ps_pam_event_t *event) {
     }
 }
 
-void ps_notify_brute_force(const ps_config_t *cfg, const char *source_ip,
-                           int attempts, int window_sec,
+void ps_notify_brute_force(const ps_config_t *cfg, const char *event_id,
+                           const char *source_ip, int attempts, int window_sec,
                            const char *last_username, const char *hostname,
                            uint64_t timestamp_usec, pid_t last_pid) {
     if ((cfg->enable_notification_type & PS_NOTIFY_BRUTE_FORCE) == 0)
@@ -1700,15 +1743,16 @@ void ps_notify_brute_force(const ps_config_t *cfg, const char *source_ip,
 
     if (cfg->webhook_url[0]) {
         char json[2048];
-        format_brute_json(cfg, source_ip, attempts, window_sec, last_username,
-                          hostname, timestamp_usec, last_pid, json,
-                          sizeof(json));
+        format_brute_json(cfg, event_id, source_ip, attempts, window_sec,
+                          last_username, hostname, timestamp_usec, last_pid,
+                          json, sizeof(json));
         curl_config_t cc = webhook_curl_config(cfg);
         post_alert(&cc, json);
     }
 }
 
-void ps_notify_local_brute_force(const ps_config_t *cfg, ps_service_t service,
+void ps_notify_local_brute_force(const ps_config_t *cfg, const char *event_id,
+                                 ps_service_t service,
                                  const char *actor_username,
                                  const char *target_username, int attempts,
                                  int window_sec, const char *hostname,
@@ -1734,15 +1778,16 @@ void ps_notify_local_brute_force(const ps_config_t *cfg, ps_service_t service,
 
     if (cfg->webhook_url[0]) {
         char json[2048];
-        format_local_brute_json(cfg, service, actor_username, target_username,
-                                attempts, window_sec, hostname, timestamp_usec,
-                                last_pid, json, sizeof(json));
+        format_local_brute_json(cfg, event_id, service, actor_username,
+                                target_username, attempts, window_sec, hostname,
+                                timestamp_usec, last_pid, json, sizeof(json));
         curl_config_t cc = webhook_curl_config(cfg);
         post_alert(&cc, json);
     }
 }
 
 void ps_notify_login_after_failures(const ps_config_t *cfg,
+                                    const char *event_id,
                                     const ps_pam_event_t *event, int failures,
                                     int window_sec) {
     if ((cfg->enable_notification_type & PS_NOTIFY_LOGIN_AFTER_FAILURES) == 0)
@@ -1764,8 +1809,8 @@ void ps_notify_login_after_failures(const ps_config_t *cfg,
 
     if (cfg->webhook_url[0]) {
         char json[2048];
-        format_login_after_failures_json(cfg, event, failures, window_sec, json,
-                                         sizeof(json));
+        format_login_after_failures_json(cfg, event_id, event, failures,
+                                         window_sec, json, sizeof(json));
         curl_config_t cc = webhook_curl_config(cfg);
         post_alert(&cc, json);
     }
