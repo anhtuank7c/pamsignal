@@ -33,12 +33,12 @@ journalctl -t pamsignal -f
 
 ## Project Structure
 
-- `src/`: 6 C modules (main, config, init, journal_watch, notify, utils)
+- `src/`: 7 C modules (main, config, init, journal_watch, notify, forward, utils)
 - `include/`: corresponding headers
 - `docs/`: architecture, configuration, alerts, development, deployment guides
 - `docs/vi/`: Vietnamese mirror of all user-facing docs (see Documentation rule)
 - `meson.build`: build configuration
-- `pamsignal.service`: systemd unit file
+- `pamsignal.service.in`, `pamsignal-forward.service.in`: systemd units (daemon; journal forwarder for `webhook_delivery = journal`)
 - `pamsignal.conf.example`: config template
 
 ## Code Conventions

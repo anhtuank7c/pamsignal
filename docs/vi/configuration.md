@@ -64,6 +64,8 @@ discord_webhook_url = <webhook_url>
 
 # Custom webhook
 webhook_url = <webhook_url>
+# Who posts to it: direct (the daemon, default) or journal (pamsignal-forward)
+webhook_delivery = direct
 
 # Custom webhook authentication (optional)
 webhook_auth_header = Authorization: Bearer <token>
@@ -153,7 +155,7 @@ Một địa chỉ đứng riêng nghĩa là đúng một host đó. Độ dài 
 
 > **Nâng cấp khi đang dùng danh sách tường minh?** `login_after_failures` là một loại mới. Nếu config của bạn đã liệt kê các token cụ thể (ví dụ `login_success,brute_force`), hãy thêm `login_after_failures` để tiếp tục nhận cảnh báo này trên chat; với `all` hoặc khi bỏ qua key, bạn sẽ tự động nhận được.
 
-**Phạm vi áp dụng.** Bộ lọc này chỉ kiểm soát việc gửi cảnh báo qua chat (Telegram, Slack, Teams, WhatsApp, Discord, custom webhook). Nhật ký cục bộ qua `journalctl -t pamsignal` vẫn ghi lại mọi sự kiện bất kể cài đặt, nên log forensics luôn đầy đủ. Cơ chế chặn riêng theo từng sự kiện cho `LOGIN_FAILED` của sudo/su (chỉ cảnh báo brute-force tổng hợp mới được gửi) là độc lập và nằm bên dưới bộ lọc này.
+**Phạm vi áp dụng.** Bộ lọc này chỉ kiểm soát việc gửi cảnh báo qua chat (Telegram, Slack, Teams, WhatsApp, Discord, và custom webhook ở [chế độ gửi](#cách-gửi-webhook) `direct`; với `webhook_delivery = journal` webhook nhận mọi sự kiện). Nhật ký cục bộ qua `journalctl -t pamsignal` vẫn ghi lại mọi sự kiện bất kể cài đặt, nên log forensics luôn đầy đủ. Cơ chế chặn riêng theo từng sự kiện cho `LOGIN_FAILED` của sudo/su (chỉ cảnh báo brute-force tổng hợp mới được gửi) là độc lập và nằm bên dưới bộ lọc này.
 
 Ví dụ:
 
@@ -199,7 +201,7 @@ Chạy `sudo -u pamsignal pamsignal --test-alert` để xem kiểu đã chọn n
 
 ## Các kênh cảnh báo
 
-Chỉ cấu hình những kênh bạn sử dụng. PAMSignal gửi cảnh báo đến tất cả các kênh đã có thông tin xác thực. Cảnh báo theo kiểu fire-and-forget: một lần gửi thất bại sẽ không được thử lại và không bao giờ làm dừng việc giám sát. Dùng `--test-alert` để xác nhận một kênh hoạt động.
+Chỉ cấu hình những kênh bạn sử dụng. PAMSignal gửi cảnh báo đến tất cả các kênh đã có thông tin xác thực. Cảnh báo theo kiểu fire-and-forget: một lần gửi thất bại sẽ không được thử lại và không bao giờ làm dừng việc giám sát. Ngoại lệ duy nhất là custom webhook với `webhook_delivery = journal`: mỗi sự kiện được gửi lại cho đến khi receiver nhận (xem [Cách gửi webhook](#cách-gửi-webhook)). Dùng `--test-alert` để xác nhận một kênh hoạt động.
 
 Các value được kiểm tra khi load. `slack_webhook_url`, `teams_webhook_url`, `discord_webhook_url` và `webhook_url` phải bắt đầu bằng `https://` và không chứa khoảng trắng, dấu nháy hay ký tự đặc biệt của shell. `telegram_bot_token` phải có dạng `123456:ABC...` (các chữ số, dấu hai chấm, rồi ít nhất 20 ký tự chữ, số, `_` hoặc `-`) và cần có `telegram_chat_id` (một số, âm với group, hoặc `@channelname`). Khi `whatsapp_access_token` được đặt, `whatsapp_phone_number_id` và `whatsapp_recipient` chỉ được chứa chữ số. Một value dài hơn mức key cho phép (511 ký tự với các key URL) là lỗi, không bao giờ bị cắt ngầm, và một dòng dài hơn 1022 ký tự cũng vậy.
 
@@ -262,6 +264,42 @@ Khóa mã hóa (protected bằng passphrase) không được hỗ trợ. Hãy qu
 
 Xem [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) để biết payload truyền qua mạng, bảng các pattern receiver (Bearer / X-API-Key / Splunk / Datadog / Wazuh), và hướng dẫn triển khai mTLS phía operator.
 
+## Cách gửi webhook
+
+| Khóa | Mặc định | Giá trị | Mô tả |
+|-----|---------|--------|-------------|
+| `webhook_delivery` | `direct` | `direct`, `journal` | Ai POST lên `webhook_url`: chính daemon, hay journal forwarder |
+
+- **`direct`** (mặc định): daemon POST từng cảnh báo lên `webhook_url` ngay khi nó xảy ra, theo kiểu fire-and-forget giống các kênh chat. Một lần POST thất bại (receiver sập, timeout) là mất luôn. `enable_notification_type` và `alert_cooldown_sec` được áp dụng.
+- **`journal`**: daemon không POST lên `webhook_url` nữa. Một tiến trình thứ hai, `pamsignal --forward` (unit `pamsignal-forward.service`, được cài ở trạng thái tắt), đọc lại các entry của daemon từ journal, POST từng entry một, chờ từng câu trả lời, và gửi lại cho đến khi mỗi entry được nhận. Journal chính là hàng đợi; forwarder chỉ giữ cursor của entry cuối cùng đã gửi xong, trong `/var/lib/pamsignal/forward.cursor`. Webhook nhận mọi sự kiện có cấu trúc, mọi phát hiện và mọi heartbeat: khi đó `enable_notification_type` và `alert_cooldown_sec` chỉ áp dụng cho kênh chat. Các kênh chat vẫn hoạt động như cũ.
+
+Để bật, đặt cả hai khóa, kiểm tra, reload daemon rồi bật forwarder:
+
+```ini
+webhook_url = https://siem.example.com/ingest/pamsignal
+webhook_delivery = journal
+```
+
+```bash
+sudo -u pamsignal pamsignal --check-config
+sudo systemctl reload pamsignal
+sudo systemctl enable --now pamsignal-forward
+```
+
+Khi đó `--check-config` in ra `webhook delivery: journal (sent by pamsignal-forward.service)`, và cảnh báo khi journal là volatile (không có `/var/log/journal/<machine-id>`): các entry chưa gửi xong sẽ mất khi reboot. Xem [Deployment → Gửi webhook tin cậy](deployment.md#gửi-webhook-tin-cậy).
+
+Forwarder xử lý từng câu trả lời như sau:
+
+| Câu trả lời | Hành động |
+|--------|--------|
+| `2xx` | Đã gửi xong; chuyển sang entry kế tiếp |
+| `400`, `413`, `415`, `422` | Receiver từ chối payload này. Ghi một cảnh báo vào log rồi bỏ qua, vì gửi lại đúng body đó sẽ chặn hàng đợi mãi mãi |
+| Mọi trường hợp khác: lỗi kết nối hoặc TLS, timeout, `401`, `403`, `404`, `408`, `429`, `5xx`, redirect | Gửi lại sau 1 giây, nhân đôi dần tới 5 phút, có jitter. `Retry-After` tính bằng giây được tôn trọng (tối đa 1 giờ). Không có gì bị bỏ qua, nên sửa token hoặc URL sai xong là phần tồn đọng được gửi đi |
+
+Việc gửi đảm bảo ít nhất một lần: nếu forwarder dừng giữa lúc receiver trả lời và lúc lưu cursor, entry đó sẽ được gửi lại. Receiver nên chống trùng theo `(host.hostname, event.id)`. Ở chế độ này mọi payload còn mang `event.sequence` và `pamsignal.stream`, heartbeat báo backlog của forwarder, và sự kiện `delivery_gap` báo những entry journal không còn giữ; xem [Alerts → Gửi tin cậy](./alerts.md#gửi-tin-cậy-chế-độ-journal).
+
+Forwarder chỉ đọc những entry mà journald gán cho `pamsignal.service` và user `pamsignal`, nên nó hoạt động với daemon được unit đi kèm khởi động, không với daemon chạy tay. Ở lần khởi động đầu tiên, khi chưa có cursor nào được lưu, nó gửi các entry của boot hiện tại. Đặt `webhook_delivery` về lại `direct` rồi reload cả hai unit sẽ dừng forwarder.
+
 ## Heartbeat
 
 | Khóa | Mặc định | Phạm vi | Mô tả |
@@ -269,7 +307,7 @@ Xem [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) 
 | `webhook_heartbeat_sec` | `300` | 0 - 86400 | Số giây giữa hai entry heartbeat trong journal (0 = tắt) |
 | `webhook_heartbeat_post` | `0` | 0 - 1 | `1` thì POST thêm mỗi heartbeat lên `webhook_url` |
 
-Daemon ghi một entry `heartbeat` vào journal ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây lại ghi một entry. Entry này mang version của daemon, stream ID và sequence number của sự kiện cuối cùng. Nhờ vậy bên đọc journal phân biệt được một máy đang yên tĩnh (vẫn có heartbeat, không có sự kiện) với một máy hoặc đường truyền đã ngừng báo về (không có gì), và nhận ra sự kiện bị mất ở cuối một stream. Danh sách trường nằm trong [tài liệu kiến trúc](architecture.md#các-trường-journal-có-cấu-trúc). Heartbeat không bao giờ được gửi lên kênh chat. Với `webhook_heartbeat_post = 1` và đã đặt `webhook_url`, mỗi heartbeat cũng được POST lên webhook (payload ở [Alerts → Custom webhook](./alerts.md#custom-webhook-ecs-json)); tùy chọn này mặc định tắt để receiver hiện có không nhận thêm payload mới. Forwarder đọc journal dự kiến trong [ADR-0001](adr/0001-reliable-webhook-delivery.md) sẽ chuyển heartbeat từ journal đi thay cho cách này. Thay đổi có hiệu lực ở lần reload kế tiếp và được tính từ heartbeat cuối cùng đã ghi.
+Daemon ghi một entry `heartbeat` vào journal ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây lại ghi một entry. Entry này mang version của daemon, stream ID và sequence number của sự kiện cuối cùng. Nhờ vậy bên đọc journal phân biệt được một máy đang yên tĩnh (vẫn có heartbeat, không có sự kiện) với một máy hoặc đường truyền đã ngừng báo về (không có gì), và nhận ra sự kiện bị mất ở cuối một stream. Danh sách trường nằm trong [tài liệu kiến trúc](architecture.md#các-trường-journal-có-cấu-trúc). Heartbeat không bao giờ được gửi lên kênh chat. Với `webhook_heartbeat_post = 1` và đã đặt `webhook_url`, mỗi heartbeat cũng được POST lên webhook (payload ở [Alerts → Custom webhook](./alerts.md#custom-webhook-ecs-json)); tùy chọn này mặc định tắt để receiver hiện có không nhận thêm payload mới. Với `webhook_delivery = journal`, forwarder gửi mọi heartbeat từ journal, bất kể `webhook_heartbeat_post` đặt thế nào. Thay đổi có hiệu lực ở lần reload kế tiếp và được tính từ heartbeat cuối cùng đã ghi.
 
 ## CLI flags
 
@@ -279,11 +317,12 @@ Daemon ghi một entry `heartbeat` vào journal ngay sau khi khởi động, r�
 | `--config PATH` | `-c PATH` | Sử dụng file config ở đường dẫn tùy chỉnh |
 | `--check-config` | `-t` | Kiểm tra file config, in ra các lỗi (nếu có) rồi thoát |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát |
+| `--forward` | | Chạy journal forwarder (`webhook_delivery = journal`): POST các entry journal của daemon lên `webhook_url` và gửi lại cho đến khi từng entry được nhận. Do `pamsignal-forward.service` khởi động; xem [Cách gửi webhook](#cách-gửi-webhook) |
 | `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal mà không gửi gì, in ra những file journal sẽ được đọc và lần đọc đầu tiên trả về gì (chỉ metadata) rồi thoát. `--follow SECONDS` tiếp tục đọc và đếm entry mới. Xem [Alert cũ sau khi restart](deployment.md#alert-cũ-sau-khi-restart) |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In tóm tắt cách dùng rồi thoát |
 
-Daemon, `--check-config`, `--test-alert` và `--diagnose-journal` đều từ chối chạy với quyền root; `--version` và `--help` chạy được dưới mọi user. Đường dẫn tương đối sẽ được chuyển thành đường dẫn tuyệt đối trước khi daemonize. Một option không được nhận diện, hoặc `-c` thiếu đường dẫn, là lỗi: pamsignal in ra thông báo và thoát với mã `2` thay vì khởi động.
+Daemon, `--forward`, `--check-config`, `--test-alert` và `--diagnose-journal` đều từ chối chạy với quyền root; `--version` và `--help` chạy được dưới mọi user. Đường dẫn tương đối sẽ được chuyển thành đường dẫn tuyệt đối trước khi daemonize. Một option không được nhận diện, hoặc `-c` thiếu đường dẫn, là lỗi: pamsignal in ra thông báo và thoát với mã `2` thay vì khởi động.
 
 ## Kiểm tra config và thử cảnh báo
 
@@ -331,3 +370,5 @@ sudo systemctl reload pamsignal
 ```
 
 Lệnh này gửi SIGHUP đến daemon. Nếu config mới hợp lệ, nó có hiệu lực ngay lập tức. Bảng theo dõi brute-force được giữ lại (số lần thất bại và cooldown vẫn còn sau khi reload); nếu `max_tracked_ips` giảm, các mục vượt quá kích thước mới bị bỏ đi. Nếu config có lỗi, daemon giữ nguyên config hiện tại và ghi log `config reload failed, keeping current config`.
+
+Với `webhook_delivery = journal`, hãy reload cả forwarder (`sudo systemctl reload pamsignal-forward`), ví dụ sau khi đổi `webhook_url` hoặc thông tin xác thực của webhook. Nó theo cùng quy tắc trên. Một config hợp lệ nhưng không còn đặt `webhook_delivery = journal`, hoặc không có `webhook_url`, sẽ dừng forwarder, để receiver không bao giờ nhận cùng một sự kiện từ hai nơi gửi.

@@ -37,4 +37,11 @@ esac
 
 #DEBHELPER#
 
+# debhelper does not start the forwarder (it ships disabled), so an upgrade
+# would leave a running one on the old binary. After #DEBHELPER#, so the
+# daemon-reload above has already picked up the new unit file.
+if [ "$1" = "configure" ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke try-restart pamsignal-forward.service >/dev/null 2>&1 || true
+fi
+
 exit 0

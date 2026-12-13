@@ -3,4 +3,8 @@
 
 #define PS_DEFAULT_CONFIG_PATH "@sysconfdir@/pamsignal/pamsignal.conf"
 
+// Forwarder state (the journal cursor) when systemd's StateDirectory= does
+// not set $STATE_DIRECTORY.
+#define PS_DEFAULT_STATE_DIR "@localstatedir@/lib/pamsignal"
+
 #endif /* PS_PATHS_H */

@@ -8,13 +8,16 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <syslog.h>
 #include <systemd/sd-daemon.h>
+#include <systemd/sd-id128.h>
 #include <systemd/sd-journal.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "config.h"
+#include "forward.h"
 #include "init.h"
 #include "journal_watch.h"
 #include "notify.h"
@@ -56,6 +59,11 @@ static void print_help(void) {
         "                         --runtime-journal-dir PATH), --boot-id ID,\n"
         "                         --start-monotonic USEC and --start-realtime\n"
         "                         USEC replay a captured journal layout.\n"
+        "      --forward          Run the journal forwarder: post the\n"
+        "                         daemon's journal entries to webhook_url\n"
+        "                         and retry until each one is delivered\n"
+        "                         (webhook_delivery = journal). Run by\n"
+        "                         pamsignal-forward.service.\n"
         "  -V, --version          Print version and exit.\n"
         "  -h, --help             Print this help message and exit.\n"
         "\n"
@@ -77,7 +85,8 @@ typedef enum {
     PS_MODE_DAEMON,
     PS_MODE_CHECK_CONFIG,
     PS_MODE_TEST_ALERT,
-    PS_MODE_DIAGNOSE_JOURNAL
+    PS_MODE_DIAGNOSE_JOURNAL,
+    PS_MODE_FORWARD
 } ps_run_mode_t;
 
 // Returns the argument of option argv[*i], advancing *i past it. Exits
@@ -140,6 +149,8 @@ static void parse_args(int argc, char *argv[], int *foreground,
             *mode = PS_MODE_TEST_ALERT;
         } else if (strcmp(argv[i], "--diagnose-journal") == 0) {
             *mode = PS_MODE_DIAGNOSE_JOURNAL;
+        } else if (strcmp(argv[i], "--forward") == 0) {
+            *mode = PS_MODE_FORWARD;
         } else if (strcmp(argv[i], "--journal-dir") == 0) {
             diag_only = argv[i];
             diag->journal_dir = option_arg(argc, argv, &i, "a PATH");
@@ -229,6 +240,21 @@ static int has_journal_access(void) {
     return 0;
 }
 
+// Whether journald keeps this machine's journal on disk. Without
+// /var/log/journal/<machine-id> it writes to /run only, and the forwarder's
+// queue does not survive a reboot.
+static int persistent_journal(void) {
+    sd_id128_t mid;
+    char id[SD_ID128_STRING_MAX];
+    char path[64];
+    struct stat st;
+    if (sd_id128_get_machine(&mid) < 0)
+        return 1; // cannot tell: do not warn
+    sd_id128_to_string(mid, id);
+    snprintf(path, sizeof(path), "/var/log/journal/%s", id);
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 // --check-config: the file has already loaded cleanly; summarise what the
 // daemon would do with it.
 static int run_check_config(void) {
@@ -264,6 +290,22 @@ static int run_check_config(void) {
                    : "");
     else
         printf("  heartbeat: off\n");
+    if (g_config.webhook_url[0]) {
+        if (g_config.webhook_delivery == PS_WEBHOOK_JOURNAL) {
+            printf("  webhook delivery: journal (sent by "
+                   "pamsignal-forward.service)\n");
+            if (!persistent_journal())
+                fprintf(stderr,
+                        "pamsignal: warning: the journal looks volatile (no "
+                        "/var/log/journal/<machine-id>); webhook events not "
+                        "yet delivered are lost on reboot\n");
+        } else {
+            printf("  webhook delivery: direct\n");
+        }
+    } else if (g_config.webhook_delivery == PS_WEBHOOK_JOURNAL) {
+        fprintf(stderr, "pamsignal: warning: webhook_delivery = journal has "
+                        "no effect without webhook_url\n");
+    }
     printf("  message style: %s\n",
            g_config.message_style == PS_MESSAGE_STYLE_PRETTY ? "pretty"
                                                              : "compact");
@@ -298,6 +340,28 @@ static int run_test_alert(void) {
     return 0;
 }
 
+// --forward: the journal forwarder, run in the foreground by
+// pamsignal-forward.service.
+static int run_forward(void) {
+    // Same guards as the daemon: no setuid escalation in curl children, and
+    // a cap on processes for the uid.
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal-forward: PR_SET_NO_NEW_PRIVS failed: %m");
+    struct rlimit rl_nproc = {.rlim_cur = 64, .rlim_max = 64};
+    if (setrlimit(RLIMIT_NPROC, &rl_nproc) < 0)
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal-forward: setrlimit(RLIMIT_NPROC) failed: "
+                         "%m");
+
+    int ret = ps_signal_init();
+    if (ret != PS_OK) {
+        sd_journal_print(LOG_ERR, "pamsignal-forward: signal init failed");
+        return 1;
+    }
+    return ps_forward_run();
+}
+
 int main(int argc, char *argv[]) {
     int foreground;
     const char *config_path;
@@ -305,7 +369,7 @@ int main(int argc, char *argv[]) {
     ps_diagnose_opts_t diag;
     parse_args(argc, argv, &foreground, &config_path, &mode, &diag);
 
-    if (geteuid() == 0 && mode != PS_MODE_DAEMON) {
+    if (geteuid() == 0 && mode != PS_MODE_DAEMON && mode != PS_MODE_FORWARD) {
         // Same non-root invariant as the daemon: the ownership checks on the
         // config and TLS key files are relative to the effective uid, and
         // which journal files are readable depends on it too, so the result
@@ -336,7 +400,7 @@ int main(int argc, char *argv[]) {
     // The config and alert checks never read the journal, so they do not
     // need the systemd-journal group; neither does a diagnosis of a journal
     // directory given on the command line.
-    int needs_journal = mode == PS_MODE_DAEMON ||
+    int needs_journal = mode == PS_MODE_DAEMON || mode == PS_MODE_FORWARD ||
                         (mode == PS_MODE_DIAGNOSE_JOURNAL && !diag.journal_dir);
     if (needs_journal && !has_journal_access()) {
         const char *user = getenv("USER");
@@ -367,7 +431,7 @@ int main(int argc, char *argv[]) {
         g_config_path = resolved_path;
     } else if (errno == ENOENT) {
         g_config_path = config_path;
-        if (mode != PS_MODE_DAEMON) {
+        if (mode != PS_MODE_DAEMON && mode != PS_MODE_FORWARD) {
             // The daemon tolerates a missing file (compiled defaults), but
             // an operator asking to check or test one almost certainly
             // mistyped the path.
@@ -381,7 +445,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (mode != PS_MODE_DAEMON)
+    if (mode != PS_MODE_DAEMON && mode != PS_MODE_FORWARD)
         ps_config_log_to_stderr(1);
 
     int ret = ps_config_load(g_config_path, &g_config);
@@ -402,6 +466,9 @@ int main(int argc, char *argv[]) {
                     strerror(errno));
         return run_test_alert();
     }
+
+    if (mode == PS_MODE_FORWARD)
+        return run_forward();
 
     ret = ps_fail_table_init(g_config.max_tracked_ips);
     if (ret != PS_OK) {

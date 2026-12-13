@@ -6,7 +6,7 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 	dh $@
 
 override_dh_auto_configure:
-	meson setup obj-debian --prefix=/usr --sysconfdir=/etc --buildtype=release
+	meson setup obj-debian --prefix=/usr --sysconfdir=/etc --localstatedir=/var --buildtype=release
 
 # Drive build/install through ninja (not `meson compile` / `meson install`).
 # The `meson compile -C` and `meson install -C` subcommands were added in
@@ -22,6 +22,14 @@ override_dh_auto_install:
 	# debhelper installs from that dir rather than its default `obj-<arch>`
 	# (which never gets created and would produce an empty package).
 	DESTDIR=$(CURDIR)/debian/pamsignal ninja -C obj-debian install
+
+# Two units ship in one package. pamsignal.service is enabled and started
+# as before. pamsignal-forward.service (webhook_delivery = journal) stays
+# disabled until the operator turns it on; postinst restarts it on upgrade
+# when it is running.
+override_dh_installsystemd:
+	dh_installsystemd --name=pamsignal
+	dh_installsystemd --name=pamsignal-forward --no-enable --no-start
 
 override_dh_auto_test:
 	meson test -C obj-debian

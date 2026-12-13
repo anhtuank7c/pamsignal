@@ -69,6 +69,7 @@ libsystemd_dep = dependency('libsystemd')
 # matching where install_data actually drops the file.
 paths_conf = configuration_data()
 paths_conf.set('sysconfdir', get_option('prefix') / get_option('sysconfdir'))
+paths_conf.set('localstatedir', get_option('prefix') / get_option('localstatedir'))
 
 configure_file(
   input: 'include/paths.h.in',
@@ -82,6 +83,7 @@ inc = include_directories('include', '.')
 
 srcs = [
   'src/config.c',
+  'src/forward.c',
   'src/init.c',
   'src/journal_watch.c',
   'src/main.c',
@@ -120,6 +122,16 @@ unit_conf.set('bindir', get_option('prefix') / get_option('bindir'))
 configure_file(
   input: 'pamsignal.service.in',
   output: 'pamsignal.service',
+  configuration: unit_conf,
+  install: true,
+  install_dir: systemd_unitdir,
+)
+
+# The journal forwarder (webhook_delivery = journal). Installed with the
+# daemon, enabled only by the operator; packages ship it disabled.
+configure_file(
+  input: 'pamsignal-forward.service.in',
+  output: 'pamsignal-forward.service',
   configuration: unit_conf,
   install: true,
   install_dir: systemd_unitdir,
@@ -199,6 +211,20 @@ if cmocka_dep.found()
     executable('test_journal_watch',
       'tests/test_journal_watch.c',
       'src/notify.c',
+      'src/utils.c',
+      'src/config.c',
+      include_directories: inc,
+      dependencies: [cmocka_dep, libsystemd_dep],
+    ),
+    protocol: 'exitcode',
+  )
+
+  test('test_forward',
+    executable('test_forward',
+      'tests/test_forward.c',
+      'src/forward.c',
+      'src/notify.c',
+      'src/init.c',
       'src/utils.c',
       'src/config.c',
       include_directories: inc,

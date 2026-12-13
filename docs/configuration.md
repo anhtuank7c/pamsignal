@@ -64,6 +64,8 @@ discord_webhook_url = <webhook_url>
 
 # Custom webhook
 webhook_url = <webhook_url>
+# Who posts to it: direct (the daemon, default) or journal (pamsignal-forward)
+webhook_delivery = direct
 
 # Custom webhook authentication (optional)
 webhook_auth_header = Authorization: Bearer <token>
@@ -153,7 +155,7 @@ A bare address means that single host. The prefix length must be at least 1 (`0.
 
 > **Upgrading with an explicit list?** `login_after_failures` is a new category. If your config already names specific tokens (for example `login_success,brute_force`), add `login_after_failures` to keep receiving that alert in chat; with `all` or the key omitted you get it automatically.
 
-**Scope.** This filter only gates chat dispatch (Telegram, Slack, Teams, WhatsApp, Discord, custom webhook). The local `journalctl -t pamsignal` trail records every event regardless, so the forensic log stays complete. The existing per-event suppression for sudo/su `LOGIN_FAILED` (only the brute-force alert fires) is independent and layered beneath this filter.
+**Scope.** This filter only gates chat dispatch (Telegram, Slack, Teams, WhatsApp, Discord, and the custom webhook in `direct` [delivery mode](#webhook-delivery); with `webhook_delivery = journal` the webhook receives every event). The local `journalctl -t pamsignal` trail records every event regardless, so the forensic log stays complete. The existing per-event suppression for sudo/su `LOGIN_FAILED` (only the brute-force alert fires) is independent and layered beneath this filter.
 
 Examples:
 
@@ -199,7 +201,7 @@ Run `sudo -u pamsignal pamsignal --test-alert` to see the chosen style in your c
 
 ## Alert channels
 
-Only configure the channels you use. PAMSignal sends alerts to all channels that have credentials set. Alerts are fire-and-forget: a failed delivery is not retried and never stops monitoring. Use `--test-alert` to confirm a channel works.
+Only configure the channels you use. PAMSignal sends alerts to all channels that have credentials set. Alerts are fire-and-forget: a failed delivery is not retried and never stops monitoring. The one exception is the custom webhook with `webhook_delivery = journal`, which is retried until delivered (see [Webhook delivery](#webhook-delivery)). Use `--test-alert` to confirm a channel works.
 
 Values are checked at load time. `slack_webhook_url`, `teams_webhook_url`, `discord_webhook_url` and `webhook_url` must start with `https://` and contain no whitespace, quotes or shell metacharacters. `telegram_bot_token` must look like `123456:ABC...` (digits, a colon, then at least 20 letters, digits, `_` or `-`) and needs a `telegram_chat_id` (a number, negative for groups, or `@channelname`). When `whatsapp_access_token` is set, `whatsapp_phone_number_id` and `whatsapp_recipient` must be digits only. A value longer than its key allows (511 characters for the URL keys) is an error, never silently cut off, and so is a line longer than 1022 characters.
 
@@ -262,6 +264,42 @@ Encrypted (passphrase-protected) keys are not supported. Manage key secrecy via 
 
 See [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) for the on-the-wire payload, the receiver-pattern table (Bearer / X-API-Key / Splunk / Datadog / Wazuh), and the operator-side mTLS deployment notes.
 
+## Webhook delivery
+
+| Key | Default | Values | Description |
+|-----|---------|--------|-------------|
+| `webhook_delivery` | `direct` | `direct`, `journal` | Who posts to `webhook_url`: the daemon itself, or the journal forwarder |
+
+- **`direct`** (default): the daemon posts each alert to `webhook_url` as it happens, fire-and-forget, like the chat channels. A post that fails (receiver down, timeout) is lost. `enable_notification_type` and `alert_cooldown_sec` apply.
+- **`journal`**: the daemon stops posting to `webhook_url`. A second process, `pamsignal --forward` (the `pamsignal-forward.service` unit, shipped disabled), reads the daemon's entries back from the journal, posts them one at a time, waits for each answer, and retries until each entry is delivered. The journal is the queue; the forwarder only keeps the cursor of the last delivered entry, in `/var/lib/pamsignal/forward.cursor`. The webhook receives every structured event, every detection and every heartbeat: `enable_notification_type` and `alert_cooldown_sec` then apply to chat channels only. Chat channels work as before.
+
+To turn it on, set both keys, check, reload the daemon and enable the forwarder:
+
+```ini
+webhook_url = https://siem.example.com/ingest/pamsignal
+webhook_delivery = journal
+```
+
+```bash
+sudo -u pamsignal pamsignal --check-config
+sudo systemctl reload pamsignal
+sudo systemctl enable --now pamsignal-forward
+```
+
+`--check-config` then prints `webhook delivery: journal (sent by pamsignal-forward.service)`, and warns when the journal is volatile (no `/var/log/journal/<machine-id>`): entries not yet delivered would be lost on reboot. See [Deployment → Reliable webhook delivery](deployment.md#reliable-webhook-delivery).
+
+What the forwarder does with each answer:
+
+| Answer | Action |
+|--------|--------|
+| `2xx` | Delivered; the next entry follows |
+| `400`, `413`, `415`, `422` | The receiver refused this payload. Logged as a warning and skipped, because sending the same body again would block the queue for good |
+| Anything else: connection or TLS error, timeout, `401`, `403`, `404`, `408`, `429`, `5xx`, a redirect | Retried after 1 s, doubling up to 5 minutes, with jitter. A `Retry-After` in seconds is honoured (up to 1 hour). Nothing is skipped, so fixing a wrong token or URL delivers the backlog |
+
+Delivery is at least once: if the forwarder stops between the receiver's answer and saving its cursor, that entry is sent again. Receivers should dedupe on `(host.hostname, event.id)`. In this mode every payload also carries `event.sequence` and `pamsignal.stream`, heartbeats report the forwarder's backlog, and a `delivery_gap` event reports entries the journal no longer holds; see [Alerts → Reliable delivery](./alerts.md#reliable-delivery-journal-mode).
+
+The forwarder reads only entries journald attributes to `pamsignal.service` and the `pamsignal` user, so it works with the daemon started by the shipped unit, not with a daemon run by hand. On its first start, with no cursor saved yet, it sends the current boot's entries. Setting `webhook_delivery` back to `direct` and reloading both units stops the forwarder.
+
 ## Heartbeat
 
 | Key | Default | Range | Description |
@@ -269,7 +307,7 @@ See [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) 
 | `webhook_heartbeat_sec` | `300` | 0 - 86400 | Seconds between heartbeat entries in the journal (0 = off) |
 | `webhook_heartbeat_post` | `0` | 0 - 1 | `1` also posts each heartbeat to `webhook_url` |
 
-The daemon writes a `heartbeat` entry to the journal right after it starts and then every `webhook_heartbeat_sec` seconds. It carries the daemon version, the stream ID and the last event sequence number, so a consumer of the journal can tell a quiet host (heartbeats arrive, no events) from a host or pipeline that stopped reporting (nothing arrives), and can spot events lost at the end of a stream. The fields are listed in the [architecture doc](architecture.md#structured-journal-fields). Heartbeats never go to chat channels. With `webhook_heartbeat_post = 1` and `webhook_url` set, each one is also posted to the webhook (payload in [Alerts → Custom webhook](./alerts.md#custom-webhook-ecs-json)); it is off by default so existing receivers get no new payloads. The journal forwarder planned in [ADR-0001](adr/0001-reliable-webhook-delivery.md) will deliver heartbeats from the journal instead. A change takes effect at the next reload and counts from the last heartbeat written.
+The daemon writes a `heartbeat` entry to the journal right after it starts and then every `webhook_heartbeat_sec` seconds. It carries the daemon version, the stream ID and the last event sequence number, so a consumer of the journal can tell a quiet host (heartbeats arrive, no events) from a host or pipeline that stopped reporting (nothing arrives), and can spot events lost at the end of a stream. The fields are listed in the [architecture doc](architecture.md#structured-journal-fields). Heartbeats never go to chat channels. With `webhook_heartbeat_post = 1` and `webhook_url` set, each one is also posted to the webhook (payload in [Alerts → Custom webhook](./alerts.md#custom-webhook-ecs-json)); it is off by default so existing receivers get no new payloads. With `webhook_delivery = journal` the forwarder delivers every heartbeat from the journal, whatever `webhook_heartbeat_post` says. A change takes effect at the next reload and counts from the last heartbeat written.
 
 ## CLI flags
 
@@ -279,11 +317,12 @@ The daemon writes a `heartbeat` entry to the journal right after it starts and t
 | `--config PATH` | `-c PATH` | Use alternative config file path |
 | `--check-config` | `-t` | Validate the config file, print any errors, and exit |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit |
+| `--forward` | | Run the journal forwarder (`webhook_delivery = journal`): post the daemon's journal entries to `webhook_url` and retry until each is delivered. Started by `pamsignal-forward.service`; see [Webhook delivery](#webhook-delivery) |
 | `--diagnose-journal` | | Rehearse startup against the journal without sending anything, print which journal files would be read and what the first read returns (metadata only), and exit. `--follow SECONDS` keeps reading and counts new entries. See [Old alerts after a restart](deployment.md#old-alerts-after-a-restart) |
 | `--version` | `-V` | Print the version and exit |
 | `--help` | `-h` | Print a usage summary and exit |
 
-The daemon, `--check-config`, `--test-alert` and `--diagnose-journal` refuse to run as root; `--version` and `--help` work as any user. Relative paths are resolved to absolute before daemonization. An unrecognized option, or `-c` without a path, is an error: pamsignal prints a message and exits with status `2` instead of starting.
+The daemon, `--forward`, `--check-config`, `--test-alert` and `--diagnose-journal` refuse to run as root; `--version` and `--help` work as any user. Relative paths are resolved to absolute before daemonization. An unrecognized option, or `-c` without a path, is an error: pamsignal prints a message and exits with status `2` instead of starting.
 
 ## Check the config and test your alerts
 
@@ -331,3 +370,5 @@ sudo systemctl reload pamsignal
 ```
 
 This sends SIGHUP to the daemon. If the new config is valid, it takes effect immediately. The brute-force tracking table is kept (failure counts and cooldowns survive the reload); if `max_tracked_ips` shrinks, entries beyond the new size are dropped. If the config has errors, the daemon keeps the current config and logs `config reload failed, keeping current config`.
+
+With `webhook_delivery = journal`, reload the forwarder too (`sudo systemctl reload pamsignal-forward`), for example after changing `webhook_url` or the webhook credentials. It follows the same rule. A valid config that no longer says `webhook_delivery = journal`, or has no `webhook_url`, stops the forwarder, so the receiver never gets the same events from two senders.

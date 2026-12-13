@@ -49,11 +49,54 @@ typedef struct {
     uint64_t last_sequence;
     int interval_sec;
     uint64_t timestamp_usec;
+    const char *version; // NULL: this build's version
 } ps_heartbeat_t;
 
 // Post a heartbeat to the custom webhook when webhook_heartbeat_post is set
 // and webhook_url is configured. Heartbeats never go to chat channels.
 void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb);
+
+// --- Forwarder (webhook_delivery = journal) ---
+
+// The answer to one webhook POST.
+typedef struct {
+    int curl_exit;       // curl's exit code; 128 when killed or not reaped,
+                         // -1 when curl could not be started
+    int http_status;     // status of the last response, 0 when none
+    int retry_after_sec; // Retry-After in seconds, -1 when absent or a date
+} ps_http_result_t;
+
+typedef enum {
+    PS_DELIVERY_OK,       // 2xx: delivered
+    PS_DELIVERY_RETRY,    // try again later
+    PS_DELIVERY_REJECTED, // the receiver refused this payload: skip it
+} ps_delivery_t;
+
+// Posts body to webhook_url and waits for curl. Fills res and returns 0, or
+// returns -1 when curl could not be started (res->curl_exit is then -1).
+// SIGCHLD must not be ignored by the caller.
+int ps_webhook_post_wait(const ps_config_t *cfg, char *body,
+                         ps_http_result_t *res);
+
+// Reads the status and Retry-After of the last response from curl's header
+// dump (several responses when there was a 100 Continue).
+void ps_parse_http_headers(const char *buf, size_t len, ps_http_result_t *res);
+
+// 2xx is delivered. 400, 413, 415 and 422 mean the receiver refused this
+// payload. Everything else (network errors, auth failures, 404, 408, 429,
+// 5xx, redirects) is retried: the payload may be fine, and skipping it
+// would lose it.
+ps_delivery_t ps_classify_delivery(const ps_http_result_t *res);
+
+struct ps_fwd_entry_s;
+
+// Renders the webhook JSON for a forwarded entry: the same body as direct
+// mode plus event.sequence and pamsignal.stream (and pamsignal.forwarder on
+// heartbeats). Returns 0, or -1 when the entry cannot be rendered in len
+// bytes.
+int ps_format_forward_json(const ps_config_t *cfg,
+                           const struct ps_fwd_entry_s *e, char *buf,
+                           size_t len);
 
 // Send a test message to every configured channel and wait for each curl to
 // finish, printing one result line per channel to stdout. Unlike the alert

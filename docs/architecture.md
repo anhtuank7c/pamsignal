@@ -78,6 +78,16 @@ Effect on the curl child's `/proc/<pid>/cmdline`: every alert dispatch produces 
 
 The `--proto =https` / `--proto-redir =https` flags stay on `argv` (not in the config file) so they're externally inspectable as a hardening guarantee: anyone reviewing the running process can confirm cleartext / non-HTTPS schemes are refused even before the validator gate.
 
+## Journal forwarder
+
+With `webhook_delivery = journal` (see [Configuration → Webhook delivery](configuration.md#webhook-delivery)) the daemon stops posting to `webhook_url`, and a second process from the same binary, `pamsignal --forward` (unit `pamsignal-forward.service`), delivers the webhook instead. The design is recorded in [ADR-0001](adr/0001-reliable-webhook-delivery.md).
+
+- **The journal is the queue.** The daemon writes every event as a structured journal entry before anything else, as it always has. The forwarder reads those entries back, matched on the fields journald itself sets from the sender's credentials (`_SYSTEMD_UNIT=pamsignal.service` and the `pamsignal` uid), so a local user who writes `SYSLOG_IDENTIFIER=pamsignal` cannot inject events into the webhook.
+- **The payload is rebuilt from the structured fields**, never from `MESSAGE`, with the same formatters, `json_escape` and size limits as direct mode, plus `event.sequence` and `pamsignal.stream`. Source IPs are validated again with `inet_pton`.
+- **One request at a time, waiting for the answer.** The forwarder forks the same hardened `curl` child as the daemon (memfd-backed secrets, cleared environment, `--proto =https`), with `-D -` so it can read the status line and `Retry-After` from a pipe. A `2xx` advances; `400`, `413`, `415` and `422` skip the entry; anything else is retried with capped exponential backoff.
+- **The only state is a cursor.** After a delivery the forwarder saves the journal cursor of that entry in `/var/lib/pamsignal/forward.cursor` (temporary file, `fsync`, `rename`, mode `0600`, `O_NOFOLLOW`), at most once a second while entries keep coming and always when it catches up or stops. On restart it seeks to that cursor. If no entry has it any more, because journald vacuumed it or because a flush from `/run` to `/var` copied it under a new cursor, the forwarder walks from the oldest entry and skips what it already sent, comparing boot ID and monotonic time within one boot and wall-clock time across boots. A gap is reported as a `delivery_gap` event.
+- **Isolated from detection.** The forwarder can stop, hang or crash without touching the daemon, which never waits for it. It runs as the `pamsignal` user with the same sandbox as the daemon's unit, and only `StateDirectory=` is writable.
+
 ## Structured journal fields
 
 PAMSignal writes events using `sd_journal_send()` with [Elastic Common Schema (ECS)] aligned field names so existing SIEM tooling can ingest the journal directly via the standard ECS field names rather than a vendor-specific dictionary. (Through the v0.2.x series PAMSignal also emitted a parallel `PAMSIGNAL_*` field set; those legacy fields were retired in v0.3.0, so update any `journalctl PAMSIGNAL_EVENT=…` queries to the ECS forms below. `PAMSIGNAL_ACTOR` is a newer, separate field, not one of the retired ones.)
@@ -179,7 +189,7 @@ Three concerns balanced:
 - **Isolation:** Child process crash cannot affect the parent. No HTTP library in the parent's address space.
 - **Simplicity:** `curl` is already on almost every Linux server (and the packages depend on it). No new library to compile or link.
 
-A separate relay (journal subscriber in Python) is the architecturally purest approach but doubles the operational complexity. Fork+exec achieves the same fault isolation with zero user-facing complexity.
+A separate relay (journal subscriber in Python) is the architecturally purest approach but doubles the operational complexity. Fork+exec achieves the same fault isolation with zero user-facing complexity. The one relay PAMSignal has, the [journal forwarder](#journal-forwarder), is opt-in and is the same binary reading the same config file; it exists because retrying until delivered needs a process that may wait, and the daemon must never wait.
 
 **Why one reader per journal file (not one handle over the whole journal)?**
 A single `sd_journal` handle merges all journal files into one stream by comparing entries: by sequence number inside one file chain, otherwise by monotonic time when the boot ID matches. Some container platforms (OpenVZ) keep the boot ID across a container restart while the monotonic clock starts again, so the monotonic times of two runs cannot be compared. The merge order then contradicts itself: a restart could replay old logins, and new entries could be skipped for days because they compared as older than the read position ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Newer systemd releases compare the same way. The daemon therefore opens only the files journald writes to (`system.journal`, `user-<uid>.journal`), each through its own handle that never compares entries across files. A file present at startup is read from its end, a file that appears later (rotation, a user's first session) from its start, and a file that is rotated away is read to its end before it is closed. inotify on the journal directories wakes the loop, and a rescan every 10 seconds covers lost events. Archived files are never opened, which also keeps the journal size out of the service's memory. At most 64 files are open at once; user journals may take 60 of them, so `system.journal`, which carries the sshd and login events, always gets a slot, and refused user journals are logged with a count. Since journald's flush from `/run` to `/var` writes the same entry into a second file, an entry already read from another file is dropped; only entries from a trusted executable enter that check.
@@ -193,7 +203,7 @@ The daemon only needs to read the journal. Running as root would widen the attac
 The table is bounded at `max_tracked_ips` entries (default 256). A flat array with linear scan is simpler, has no allocator overhead, and is fast enough for this scale. If you're tracking 100,000 IPs, you need a different tool.
 
 **Why INI config (not YAML/JSON)?**
-Zero dependencies. The config is a flat list of 23 `key = value` settings, and YAML/JSON parsing libraries add complexity for no benefit. Sysadmins can edit it with `vi` in 10 seconds.
+Zero dependencies. The config is a flat list of 26 `key = value` settings, and YAML/JSON parsing libraries add complexity for no benefit. Sysadmins can edit it with `vi` in 10 seconds.
 
 **Why no network code in the parent process?**
 Every network dependency (libcurl, sockets, TLS) is an attack surface. A security monitoring tool should minimize its own attack surface. The parent reads from the journal, writes to the journal, and forks children for alerts. The children exec `curl` and exit. The parent never makes a network call.

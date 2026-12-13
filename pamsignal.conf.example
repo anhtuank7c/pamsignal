@@ -104,6 +104,13 @@
 
 # Custom webhook (receives an ECS JSON POST, see docs/alerts.md)
 # webhook_url = <webhook_url>
+# Who posts to webhook_url. direct (default): the daemon, fire-and-forget,
+# so a post that fails is lost. journal: the daemon only writes the journal
+# and pamsignal-forward.service (enable it) posts each entry and retries
+# until the receiver accepts it. The webhook then receives every event;
+# enable_notification_type and alert_cooldown_sec apply to chat only. Needs
+# a persistent journal (/var/log/journal).
+# webhook_delivery = direct
 # Optional auth header sent with the custom webhook POST. Full
 # "Name: value" form so any header works (Bearer, API keys, HMAC).
 # The secret stays out of /proc/<pid>/cmdline (passed to curl via memfd).
@@ -127,5 +134,6 @@
 # webhook_heartbeat_sec = 300
 # 1 = also post each heartbeat to webhook_url (event.kind "state",
 # event.action "heartbeat"). Off by default so existing receivers see no new
-# payloads. Never sent to chat channels.
+# payloads. Never sent to chat channels. With webhook_delivery = journal the
+# forwarder sends every heartbeat whatever this says.
 # webhook_heartbeat_post = 0
