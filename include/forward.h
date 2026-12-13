@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <systemd/sd-id128.h>
 
 #include "config.h"
@@ -103,5 +104,17 @@ int ps_forward_cursor_save(int dirfd, const char *cursor);
 // Runs the forwarder with g_config until SIGTERM / SIGINT. Returns the
 // process exit status.
 int ps_forward_run(void);
+
+typedef struct {
+    const char *journal_dir; // NULL: the system journal
+    const char *state_dir;   // NULL: $STATE_DIRECTORY or the default
+    const char *boot_id;     // NULL: the running boot
+} ps_forward_diag_opts_t;
+
+// Read-only rehearsal of a forwarder start (--diagnose-forward): where it
+// would resume, whether it would send a delivery_gap event, and how many
+// entries it would send. Sends nothing and does not change the cursor.
+// Returns 0, 3 when a gap would be reported, 1 on error.
+int ps_forward_diagnose(const ps_forward_diag_opts_t *opts, FILE *out);
 
 #endif /* FORWARD_H */

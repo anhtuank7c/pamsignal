@@ -109,7 +109,7 @@ meson test -C build-asan --print-errorlogs
 
 | Workflow | Chạy khi | Làm gì |
 |----------|---------|--------------|
-| `.github/workflows/ci.yml` | Push lên `main`, pull request vào `main` | `sanitizers`: build và chạy mọi test suite với ASAN + UBSAN. `who-did-what`: `shellcheck` cùng bài test end-to-end `examples/who-did-what/tests/e2e.sh` trên một VM đầy đủ có auditd |
+| `.github/workflows/ci.yml` | Push lên `main`, pull request vào `main` | `sanitizers`: build và chạy mọi test suite với ASAN + UBSAN. `who-did-what`: `shellcheck` cùng bài test end-to-end `examples/who-did-what/tests/e2e.sh` trên một VM đầy đủ có auditd. `forwarder`: các ca forwarder của [lab bố cục journal](#lab-bố-cục-journal), rồi `tests/forward_e2e.sh` trên một VM đầy đủ (xem [Kiểm thử end-to-end](#kiểm-thử-end-to-end)) |
 | `.github/workflows/grafana-integration.yml` | Thay đổi trong `examples/grafana/` hoặc `docs/grafana-integration.md` | Dựng compose stack Grafana, Loki và Alloy rồi chạy script verify của nó |
 | `.github/workflows/release-packages.yml` | Khi publish release, hoặc chạy thủ công | Kiểm tra `meson.build`, `debian/changelog` và `pamsignal.spec` khớp phiên bản; build và ký `.deb` (Ubuntu 24.04 và Focal) và `.rpm` (Fedora, EL9); kiểm thử chúng (xem [Các distro được hỗ trợ](distros.md)); publish apt/dnf repo |
 | `.github/workflows/claude.yml` | Comment trong issue hoặc PR có nhắc `@claude` | Trợ lý Claude Code theo yêu cầu; không có review tự động cho mỗi PR |
@@ -215,11 +215,19 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Dùng config file path thay thế |
 | `--check-config` | `-t` | Kiểm tra config file, in ra các kênh đang bật rồi thoát (0 = hợp lệ). Từ chối chạy với quyền root |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát (0 = gửi được hết). Từ chối chạy với quyền root |
+| `--forward` | | Chạy journal forwarder (`webhook_delivery = journal`), như `pamsignal-forward.service` vẫn làm |
+| `--diagnose-forward` | | Diễn tập một lần khởi động forwarder: in ra forwarder sẽ tiếp tục từ đâu theo cursor đã lưu, có báo khoảng trống khi gửi hay không, và sẽ gửi bao nhiêu entry (0 = không có khoảng trống, 3 = có). `--journal-dir PATH`, `--state-dir PATH` (thư mục chứa `forward.cursor`) và `--boot-id ID` dùng để chạy lại một journal và cursor đã capture. Từ chối chạy với quyền root |
 | `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal và in ra những file sẽ được đọc cùng kết quả của lần đọc đầu tiên, chỉ metadata (0 = không có gì cũ, 3 = sẽ đọc lại entry cũ). `--follow SECONDS` tiếp tục đọc và đếm entry mới. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` và `--start-realtime USEC` dùng để chạy lại một bố cục đã capture; `--runtime-journal-dir PATH` thêm một thư mục runtime bên cạnh, để chạy lại một lần flush từ `/run` sang `/var`. Từ chối chạy với quyền root |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In hướng dẫn sử dụng rồi thoát |
 
 Hai script tự động hóa các bước kiểm tra thủ công: `test_e2e.sh` chạy binary vừa build dưới user `pamsignal` và tạo sự kiện; `tests/scenario.sh` build và cài `.deb` trên một host Debian/Ubuntu, rồi chạy các kịch bản brute-force sshd và sudo với một mock webhook (script này thay đổi host và sẽ hỏi trước khi bắt đầu).
+
+`tests/forward_e2e.sh` kiểm thử end-to-end việc gửi webhook tin cậy (`webhook_delivery = journal`). Script cài bản build vào `/usr/local`, chạy `pamsignal.service` và `pamsignal-forward.service` với một receiver HTTPS cục bộ, và tạo các lần đăng nhập sshd thật. Nó kiểm tra rằng mọi sự kiện đến đúng một lần và không hụt sequence khi receiver trả 503, bị tắt trong lúc forwarder restart, hoặc từ chối một payload bằng 400; rằng `--diagnose-forward` khớp với forwarder; rằng cursor bị vacuum hoặc không đọc được sinh ra sự kiện `delivery_gap`; và rằng reload sang `direct` làm forwarder dừng. Script thay đổi host, nên chỉ chạy trên VM hoặc container có systemd dùng xong bỏ, với quyền root, sau `meson setup build --prefix=/usr/local --sysconfdir=/etc --localstatedir=/var`:
+
+```bash
+sudo bash tests/forward_e2e.sh build
+```
 
 ## Lab bố cục journal
 
@@ -239,3 +247,9 @@ tests/journal_lab/run.sh --strict   # fail cả với những bố cục đánh 
 `run.sh` đi kèm hai bố cục đối chứng và các bố cục của issue #52: những lần khởi động lại giữ nguyên boot ID trong khi monotonic clock chạy lại từ 0, trong đó có một bố cục dựng lại từ host OpenVZ của người báo lỗi. Trên các bố cục đó, một handle libsystemd cho cả journal so sánh entry theo sequence number trong cùng một chuỗi file và theo thời gian monotonic giữa các chuỗi, hai cách so sánh mâu thuẫn nhau, và bộ đọc cũ gửi lại alert cho đăng nhập cũ hoặc ngừng đọc entry mới tùy theo tên file. Mọi bố cục phải khởi động `CLEAN`. Sau đó từng bố cục được kiểm tra trực tiếp: script ghi entry mới theo cách journald ghi trong khi bộ đọc đang chạy (ghi thêm vào file, một user journal mới, một bản sao entry trong file thứ hai, một lần rotate) và mỗi entry xác thực phải được đọc đúng một lần.
 
 Hãy chạy lab trên đúng phiên bản systemd nêu trong báo cáo. Một container Debian 12 (systemd 252) là đủ, vì không có bước nào cần journald đang chạy.
+
+`tests/journal_lab/forward.sh` làm điều tương tự cho forwarder. `gen_pamsignal.py` ghi các entry có cấu trúc của chính daemon (kèm các entry từ một uid khác nằm cạnh, phải bị bỏ qua), script ghi một file cursor, và `pamsignal --diagnose-forward --journal-dir DIR --state-dir DIR --boot-id ID` cho biết forwarder sẽ tiếp tục từ đâu. Các ca: lần khởi động đầu khi journal còn một boot trước, cursor ở cuối một boot và ở giữa một boot, cursor có entry đã bị vacuum (một `delivery_gap`), cùng các entry được một lần flush chép sang dưới cursor mới (không có khoảng trống, không gửi trùng) và một cursor không đọc được. Không có gì phụ thuộc thời gian, nên CI chạy nó trên mọi pull request.
+
+```bash
+tests/journal_lab/forward.sh        # cần python3, systemd-journal-remote và journalctl; không chạy bằng root
+```

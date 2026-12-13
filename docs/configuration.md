@@ -318,11 +318,12 @@ The daemon writes a `heartbeat` entry to the journal right after it starts and t
 | `--check-config` | `-t` | Validate the config file, print any errors, and exit |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit |
 | `--forward` | | Run the journal forwarder (`webhook_delivery = journal`): post the daemon's journal entries to `webhook_url` and retry until each is delivered. Started by `pamsignal-forward.service`; see [Webhook delivery](#webhook-delivery) |
+| `--diagnose-forward` | | Rehearse a forwarder start without sending anything: print where it would resume from the saved cursor, whether it would report a delivery gap, and how many entries it would send, then exit (0 = no gap, 3 = gap). See [Reliable webhook delivery](deployment.md#reliable-webhook-delivery) |
 | `--diagnose-journal` | | Rehearse startup against the journal without sending anything, print which journal files would be read and what the first read returns (metadata only), and exit. `--follow SECONDS` keeps reading and counts new entries. See [Old alerts after a restart](deployment.md#old-alerts-after-a-restart) |
 | `--version` | `-V` | Print the version and exit |
 | `--help` | `-h` | Print a usage summary and exit |
 
-The daemon, `--forward`, `--check-config`, `--test-alert` and `--diagnose-journal` refuse to run as root; `--version` and `--help` work as any user. Relative paths are resolved to absolute before daemonization. An unrecognized option, or `-c` without a path, is an error: pamsignal prints a message and exits with status `2` instead of starting.
+The daemon, `--forward`, `--check-config`, `--test-alert`, `--diagnose-journal` and `--diagnose-forward` refuse to run as root; `--version` and `--help` work as any user. Relative paths are resolved to absolute before daemonization. An unrecognized option, or `-c` without a path, is an error: pamsignal prints a message and exits with status `2` instead of starting.
 
 ## Check the config and test your alerts
 

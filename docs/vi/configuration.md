@@ -318,11 +318,12 @@ Daemon ghi một entry `heartbeat` vào journal ngay sau khi khởi động, r�
 | `--check-config` | `-t` | Kiểm tra file config, in ra các lỗi (nếu có) rồi thoát |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát |
 | `--forward` | | Chạy journal forwarder (`webhook_delivery = journal`): POST các entry journal của daemon lên `webhook_url` và gửi lại cho đến khi từng entry được nhận. Do `pamsignal-forward.service` khởi động; xem [Cách gửi webhook](#cách-gửi-webhook) |
+| `--diagnose-forward` | | Diễn tập một lần khởi động forwarder mà không gửi gì: in ra forwarder sẽ tiếp tục từ đâu theo cursor đã lưu, có báo khoảng trống khi gửi hay không, và sẽ gửi bao nhiêu entry, rồi thoát (0 = không có khoảng trống, 3 = có). Xem [Gửi webhook tin cậy](deployment.md#gửi-webhook-tin-cậy) |
 | `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal mà không gửi gì, in ra những file journal sẽ được đọc và lần đọc đầu tiên trả về gì (chỉ metadata) rồi thoát. `--follow SECONDS` tiếp tục đọc và đếm entry mới. Xem [Alert cũ sau khi restart](deployment.md#alert-cũ-sau-khi-restart) |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In tóm tắt cách dùng rồi thoát |
 
-Daemon, `--forward`, `--check-config`, `--test-alert` và `--diagnose-journal` đều từ chối chạy với quyền root; `--version` và `--help` chạy được dưới mọi user. Đường dẫn tương đối sẽ được chuyển thành đường dẫn tuyệt đối trước khi daemonize. Một option không được nhận diện, hoặc `-c` thiếu đường dẫn, là lỗi: pamsignal in ra thông báo và thoát với mã `2` thay vì khởi động.
+Daemon, `--forward`, `--check-config`, `--test-alert`, `--diagnose-journal` và `--diagnose-forward` đều từ chối chạy với quyền root; `--version` và `--help` chạy được dưới mọi user. Đường dẫn tương đối sẽ được chuyển thành đường dẫn tuyệt đối trước khi daemonize. Một option không được nhận diện, hoặc `-c` thiếu đường dẫn, là lỗi: pamsignal in ra thông báo và thoát với mã `2` thay vì khởi động.
 
 ## Kiểm tra config và thử cảnh báo
 
