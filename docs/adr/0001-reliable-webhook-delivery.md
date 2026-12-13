@@ -1,0 +1,173 @@
+# ADR-0001: Reliable webhook delivery
+
+> **English** · [Tiếng Việt](../vi/adr/0001-reliable-webhook-delivery.md)
+
+**Status:** Accepted
+**Date:** 2026-12-11
+**Deciders:** Maintainer
+
+## Decision log
+
+Accepted on 2026-12-11 with these points settled by the maintainer:
+
+- The forwarder runs as a second unit, `pamsignal-forward.service`, from the same binary and config, shipped disabled.
+- In journal mode the webhook receives every structured event; `enable_notification_type` and `alert_cooldown_sec` apply to chat channels only.
+- The dependency on a persistent journal is accepted. `--check-config` warns when the journal is volatile; no separate spool is built.
+
+## Context
+
+PAMSignal sends alerts fire-and-forget. For each alert the daemon forks a `curl` child, does not wait for it, and moves on ([Alert isolation model](../architecture.md#alert-isolation-model)). This is a good fit for chat channels: a person reads the message, and a missed message only costs one notification, because the journal entry is always written first.
+
+The custom webhook (`webhook_url`) has a different reader. It feeds programs: SIEM pipelines, ticketing, and receivers that keep a per-host timeline across many servers. For those readers, a lost event is worse than a late one. Today the webhook path has these gaps:
+
+1. **Loss on any transient failure.** If the receiver is down, restarting, or unreachable for longer than curl's 10 second timeout, the event is gone. Nothing retries it.
+2. **Loss is silent.** The receiver cannot tell "no logins happened" from "events were dropped" or "the host stopped reporting".
+3. **No stable identity.** A webhook payload has no ID. If an event is ever sent twice (for example a replay after a restart, see issue #52), the receiver cannot recognise the duplicate.
+4. **Filters meant for people also apply to programs.** `alert_cooldown_sec` and `enable_notification_type` drop webhook events the same way they drop chat messages, so a timeline built from the webhook has holes by design.
+
+Constraints this decision must respect:
+
+- The parent process does no network I/O, and every outbound request goes through the hardened fork+exec `curl` path (CLAUDE.md, [threat model](../threat-model.md)).
+- Single binary, single config file, `libsystemd` as the only library.
+- Users who do not opt in see no change in behavior, payload, or footprint.
+- No new categories of data leave the host.
+- Today the daemon keeps no state on disk ([design limitations](../threat-model.md#design-limitations-deliberate-trade-offs)). Any new state must be small, owner-only, and justified.
+
+The threat model lists durable delivery as a deliberate non-goal ([NS6](../threat-model.md#ns6-alert-delivery-durability-under-network-failure)): a queue needs on-disk state, and on-disk state invites corruption attacks and disk-full DoS, so operators are told to build their own queue behind a webhook receiver. This ADR proposes to narrow NS6. Any design chosen here must therefore answer both of NS6's objections, not just add retries.
+
+Scope: this ADR covers the custom webhook only. Chat channels stay fire-and-forget. A retried Telegram message is not worth the complexity, and chat APIs offer no way to dedupe.
+
+## Decision
+
+Add an opt-in **journal-backed delivery mode** for the webhook. The journal, which already holds every structured event before any alert is attempted, becomes the queue. A separate forwarder process reads PAMSignal's own entries from it, posts them, and records how far it got.
+
+1. **Journal is the queue.** With `webhook_delivery = journal`, the daemon no longer posts to `webhook_url` directly. It keeps writing structured entries as it does today, plus a few new fields (below).
+2. **Forwarder.** A new mode of the same binary, `pamsignal --forward`, runs as its own unit, `pamsignal-forward.service`. The unit ships disabled and has the same hardening as the main unit, plus `StateDirectory=pamsignal`. The forwarder:
+   - reads only entries written by the daemon, matched on journald's trusted fields (`_SYSTEMD_UNIT=pamsignal.service` and `_UID` of the `pamsignal` user), not on `SYSLOG_IDENTIFIER`, which any local user can set;
+   - rebuilds the ECS JSON from the structured fields (never from `MESSAGE`), with the same `json_escape` and size bounds the daemon uses now;
+   - posts each event through the existing memfd-backed `curl` path, waiting for the result as `--test-alert` already does;
+   - saves the journal cursor to `/var/lib/pamsignal/forward.cursor` only after a 2xx response (write to a temporary file, `fsync`, `rename`; mode 0600; `O_NOFOLLOW`).
+3. **Retry policy.** On a network error, HTTP 408, 429 or 5xx, the cursor stays put and the forwarder retries with exponential backoff and jitter (1 s doubling to a 5 min cap). It honours `Retry-After` when the receiver sends one. Any other 4xx means the receiver rejected the payload: retrying would block the queue forever, so the forwarder logs a warning, counts the event as rejected, and moves on.
+4. **Delivery guarantee: at least once.** A crash between a 2xx and the cursor write sends the event again. Receivers dedupe on `(host.hostname, event.id)`.
+5. **Stable event ID.** Each structured entry gets `EVENT_ID`, sent as ECS `event.id`. It is built from the source PAM entry's journal sequence (`<seqnum_id>-<seqnum>`, parsed from its cursor), with a suffix for detections (for example `-bf` for brute force). The same source entry always produces the same ID, so a replayed entry dedupes too. The ID carries no personal data. It is unique per host, not across hosts (a server cloned from an image that already held journal files continues the same journal sequence), so receivers dedupe on `(host.hostname, event.id)`.
+6. **Sequence numbers.** Each daemon start picks a random stream ID (`sd_id128_randomize`), and every structured entry gets the next number in that stream: `PAMSIGNAL_STREAM` and `EVENT_SEQUENCE`, sent as `pamsignal.stream` and ECS `event.sequence`. A receiver that sees sequence 41 then 44 in one stream knows two events are missing. A new stream marks a daemon restart, which is useful to see on its own. No counter is persisted, so the daemon still writes nothing to disk.
+7. **Heartbeat.** Every `webhook_heartbeat_sec` (default 300, 0 disables) the daemon writes a `heartbeat` entry (`event.kind: state`) carrying its version, stream ID and last sequence number. Heartbeats travel the same path as events: daemon, journal, forwarder, receiver. A heartbeat that arrives therefore proves the whole chain works, not only the forwarder. The forwarder adds its backlog when it sends one: the number of pending entries and the age of the oldest.
+8. **Gaps the forwarder cannot fill.** If journald has rotated or vacuumed away the entry the cursor points to (outage longer than journal retention), the forwarder resumes at the oldest entry still available and sends a `delivery_gap` event. The receiver already sees the missing sequence range. This event says why.
+9. **Filters.** In journal mode the webhook receives every structured event. `enable_notification_type` and `alert_cooldown_sec` still apply to chat channels. Filtering is the receiver's job, because a timeline with deliberate holes cannot show real ones.
+10. **Wire format.** Still one JSON object per POST, with today's fields unchanged. `event.id`, `event.sequence`, `pamsignal.stream` and the `heartbeat` / `delivery_gap` actions are additions. A receiver that ignores unknown fields keeps working.
+
+New config keys (both read by the daemon and by the forwarder from the same `pamsignal.conf`):
+
+| Key | Values | Default |
+|-----|--------|---------|
+| `webhook_delivery` | `direct`, `journal` | `direct` |
+| `webhook_heartbeat_sec` | `0` to `86400` | `300` |
+
+`pamsignal --check-config` warns when `webhook_delivery = journal` and the journal is volatile (`/run/log/journal` only), because queued events would then be lost on reboot.
+
+## Options Considered
+
+### Option A: Keep fire-and-forget, add `curl --retry`
+
+The child gets `--retry 5 --retry-all-errors --retry-max-time 300`.
+
+| Dimension | Assessment |
+|-----------|------------|
+| Complexity | Low: a few `argv` entries |
+| Durability | Survives blips of a few minutes. Lost on daemon restart, reboot, or a longer outage |
+| Gap detection | None |
+| Resource use | Children live up to 5 min. A burst during an outage can hit the `RLIMIT_NPROC` cap of 64, and then new alerts are dropped |
+| Footprint change | None |
+
+**Pros:** trivial; no new process, unit, or state.
+**Cons:** solves only the shortest outages; loss stays silent; it pushes the fork cap into play exactly when the receiver is down.
+
+### Option B: Dedicated spool directory
+
+The daemon writes each webhook payload to `/var/lib/pamsignal/spool/` (temporary file plus rename), and a sender drains it.
+
+| Dimension | Assessment |
+|-----------|------------|
+| Complexity | High: file format, quota, cleanup, corruption handling |
+| Durability | Good, independent of journal settings |
+| Gap detection | Possible, with the same sequence scheme |
+| Resource use | Second copy of every event on disk; needs a size cap and a policy for a full spool |
+| Footprint change | The main daemon writes to disk for every event; `ProtectSystem=strict` gains a writable path |
+
+**Pros:** works even with a volatile journal.
+**Cons:** duplicates what the journal already stores; adds disk writes and a quota policy to the security-critical process; more code in the parent.
+
+### Option C: Journal as queue, separate forwarder (chosen)
+
+| Dimension | Assessment |
+|-----------|------------|
+| Complexity | Medium: one new mode, one unit, a cursor file |
+| Durability | As good as the journal: survives restarts and reboots with a persistent journal, and outages up to journal retention |
+| Gap detection | Yes: sequence numbers, heartbeat, `delivery_gap` |
+| Resource use | One `curl` at a time from the forwarder; backlog lives in the journal, which already has size limits |
+| Footprint change | None unless enabled. When enabled: one more process and a cursor file of about 100 bytes, owned by the forwarder unit, not the daemon |
+
+**Pros:** no second copy of the data; the main daemon gains only a few journal fields and a heartbeat; the forwarder can crash, hang, or be stopped without touching detection; journald handles retention and rotation.
+**Cons:** depends on a persistent journal; adds a second unit, against the "no separate relay process" line in the [architecture](../architecture.md#design-decisions); reading the journal by cursor is the area where issue #52 showed edge cases.
+
+### Option D: Document an existing shipper (Vector, Fluent Bit, `systemd-journal-upload`)
+
+Leave PAMSignal as is. Point users to a log shipper with a journald source, checkpointing, and an HTTP sink.
+
+| Dimension | Assessment |
+|-----------|------------|
+| Complexity | None in PAMSignal; moderate for the user |
+| Durability | Good, these tools checkpoint and retry |
+| Gap detection | Partial: they retry, but nothing marks a host that went silent |
+| Resource use | A second agent per host, often larger than PAMSignal itself |
+| Footprint change | New dependency chosen and maintained by the user |
+
+**Pros:** no new code; teams that already run a shipper keep one pipeline.
+**Cons:** too heavy for the small fleets PAMSignal targets; each user rebuilds the ECS mapping; `systemd-journal-upload` sends journal export format to `systemd-journal-remote`, not JSON to an arbitrary endpoint.
+
+## Trade-off Analysis
+
+The real choice is between B and C. Both are durable and both support gap detection. The difference is where the queue lives. B adds storage, quota, and cleanup code inside the process that must never fail. C reuses storage that already exists, has limits, and is already the source of truth for PAMSignal events. C keeps the main daemon almost unchanged, and puts everything that can block or fail (network, backoff, a growing backlog) in a process whose failure leaves detection untouched.
+
+C's cost is the dependency on a persistent journal. Persistent storage is common on current distributions (action item 1 confirms which), `--check-config` warns when it is missing, and the heartbeat and sequence numbers make any resulting loss visible to the receiver instead of silent. A spool would protect against a volatile journal, but a host with a volatile journal loses its local authentication history on every reboot anyway. Fixing that is a journald setting, not PAMSignal's job.
+
+C also bends the "no separate relay process" principle. The principle exists to avoid a second thing to install and configure. Here the forwarder is the same binary and reads the same config file, ships in the same package, and runs only for users who enable it. The isolation reasons the principle was written for get stronger, not weaker.
+
+Option A is worth keeping as a separate, smaller change for `direct` mode, with a short `--retry-max-time` so children do not pile up. Option D stays documented for teams that already run a shipper. The new `EVENT_ID` and `EVENT_SEQUENCE` journal fields help them too.
+
+## Security and Privacy
+
+- **No new data categories.** Payloads keep today's fields. The new fields are identifiers and counters. Heartbeats carry version, hostname, stream ID, sequence number, and backlog size.
+- **Forged entries.** Any local user can write `SYSLOG_IDENTIFIER=pamsignal`. The forwarder matches on `_SYSTEMD_UNIT` and `_UID`, which journald sets from kernel credentials, so only the `pamsignal` user (or root, which is outside the threat model) can inject events into the webhook stream.
+- **Network boundary unchanged.** The daemon still does no network I/O. The forwarder makes requests only through the existing `curl` path: memfd secrets, cleared environment, `--proto =https`, fd hygiene, `RLIMIT_NPROC`.
+- **NS6's objections.** *State corruption:* the only new state is a cursor file, mode 0600, in a `StateDirectory=` owned by the forwarder unit. It holds a journal position, no event content. A corrupt or tampered cursor can only make the forwarder resend or skip events, and sequence numbers expose either outcome to the receiver. *Disk-full DoS:* the queue adds no storage. The backlog is entries journald already keeps, under journald's own `SystemMaxUse=` / `MaxRetentionSec=` limits. The daemon itself still writes nothing to disk, so the "no persistent state" limitation stays true for the daemon and needs narrowing only for the forwarder.
+- **Bounded resources.** One request in flight; capped backoff; backlog bounded by journal retention; payload size bounded by the existing buffers.
+- **Revocation.** Removing `webhook_url` or stopping the unit stops all outbound traffic. Nothing is cached outside the journal.
+
+## Consequences
+
+**Easier:**
+- Receivers can build a complete per-host timeline and tell when it is not complete (sequence gaps, silent hosts, `delivery_gap`).
+- Receiver maintenance (deploys, restarts) no longer loses events.
+- Replays like issue #52 become harmless to receivers that dedupe on `event.id`.
+
+**Harder:**
+- Two units to document, package, and test on every distro.
+- Receivers need to dedupe, track sequences, and watch heartbeats to benefit. The example receivers must show how.
+- More webhook traffic in journal mode, because filters no longer apply. A public SSH host can send thousands of `login_failure` events a day.
+
+**To revisit:**
+- Batching (NDJSON or a JSON array per POST) if per-event requests prove too slow during brute-force bursts. This needs a receiver-side opt-in.
+- Whether `direct` mode should stay the default once journal mode has run in production.
+- Payload signing (HMAC over the body), still out of scope per [NS8](../threat-model.md#ns8-hmac-signed-alert-payloads) because it needs a crypto library. `event.id` does replace NS8's suggested dedupe key `(host, @timestamp, event.action)` with an exact one.
+
+## Action Items
+
+1. [ ] Verify the default journal storage mode on every supported distro (Debian 12, Ubuntu 22.04/24.04, Fedora, AlmaLinux/Rocky 9) and record it in [deployment](../deployment.md).
+2. [ ] Daemon: add `EVENT_ID`, `PAMSIGNAL_STREAM`, `EVENT_SEQUENCE` to every structured entry; add the fields the webhook JSON needs but the journal lacks today (`PAMSIGNAL_AUTH_METHOD`, `PROCESS_USER_ID`); write `heartbeat` entries.
+3. [ ] Daemon: `webhook_delivery` and `webhook_heartbeat_sec` config keys, SIGHUP-reloadable; skip the direct webhook post in journal mode; `--check-config` volatile-journal warning.
+4. [ ] Forwarder: `--forward` mode (trusted-field matching, JSON rebuild, cursor file, HTTP status classification via `curl --write-out`, backoff, `delivery_gap`, backlog in heartbeats).
+5. [ ] `pamsignal-forward.service.in` with the main unit's hardening plus `StateDirectory=pamsignal`; deb and rpm packaging, unit disabled by default.
+6. [ ] Tests: CMocka for ID derivation, cursor file I/O, status classification and backoff schedule; extend the journal layout lab from PR #53 with a vacuumed-cursor case; an e2e test that stops the receiver, logs in, restarts the receiver, and checks every event arrives once.
+7. [ ] Docs (EN and VI): [configuration](../configuration.md), [alerts](../alerts.md) (receiver contract: dedupe, sequences, heartbeats), [architecture](../architecture.md), [threat model](../threat-model.md) (NS6, NS8 dedupe key, design limitations), man pages; update the example receivers to dedupe and flag gaps.
+8. [ ] Separate small change: bounded `curl --retry` for `direct` mode (Option A).

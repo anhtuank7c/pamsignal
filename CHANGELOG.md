@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Features
+- [x] **Event IDs and sequence numbers in the journal, `event.id` in the webhook** ([ADR-0001](docs/adr/0001-reliable-webhook-delivery.md), first step). Every structured entry now carries `EVENT_ID`, `PAMSIGNAL_STREAM` and `EVENT_SEQUENCE`. `EVENT_ID` is built from the source PAM entry's journal sequence number ID and sequence number, so an entry read twice (as in #52) gets the same ID; detections append `-bf` or `-laf`. The stream is random per daemon start and the sequence counts entries within it, so a consumer can see a lost entry (a missing number) or a restart (a new stream); nothing is stored on disk. The custom webhook sends the ID as ECS `event.id`, the first key of the `event` object; receivers that ignore unknown keys see no other change, and an empty ID is omitted. Entries also gain the fields the webhook JSON had but the journal lacked: `PROCESS_USER_ID` and `PAMSIGNAL_AUTH_METHOD` on login events, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS` / `PAMSIGNAL_FAILURES` and `PAMSIGNAL_WINDOW_SEC` on detections, and `PAMSIGNAL_TIMESTAMP_USEC` (the source entry's time) on every entry. `ps_notify_brute_force`, `ps_notify_local_brute_force` and `ps_notify_login_after_failures` take the detection's ID. If no random bytes are available the stream falls back to systemd's invocation ID. The architecture doc tells journal consumers to dedupe only on entries matched by `_SYSTEMD_UNIT=pamsignal.service` and the `pamsignal` UID, since `-t pamsignal` also matches entries any local user can forge. Documented in `docs/architecture.md` and `docs/alerts.md` (EN + VI).
+- [ ] Reliable webhook delivery (ADR-0001, remaining steps): heartbeat entries, `webhook_delivery` / `webhook_heartbeat_sec` config keys, `pamsignal --forward` with `pamsignal-forward.service`, receiver contract docs.
+
+### Documentation
+- [x] **ADR-0001: reliable webhook delivery** (`docs/adr/`, EN + VI). Accepted design for durable, gap-aware webhook delivery: the journal is the queue, an opt-in forwarder unit sends entries with retry and records its position, and stable IDs, sequence numbers and heartbeats let a receiver dedupe and detect loss. Narrows threat-model non-goal NS6.
+
 ## 0.8.3 - 2026-12-13
 
 Patch release. 0.8.2 aborted at startup with libsystemd older than 252 (Ubuntu 20.04 and 22.04 when built from source), and its Ubuntu 20.04 `.deb` was not built. Journal files are now opened in a way every supported libsystemd accepts. Packages from the apt and dnf repositories were not affected; upgrading from 0.8.2 changes nothing else.
