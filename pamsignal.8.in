@@ -22,7 +22,9 @@ pamsignal \- real-time PAM authentication monitor with multi-channel alerts
 .B pamsignal
 .B \-\-diagnose\-journal
 .RB [ \-\-journal\-dir
-.IR PATH ]
+.IR PATH
+.RB [ \-\-runtime\-journal\-dir
+.IR PATH ]]
 .RB [ \-\-boot\-id
 .IR ID ]
 .RB [ \-\-start\-monotonic
@@ -161,6 +163,20 @@ Read the journal files in
 .I PATH
 instead of the local journal. Every entry in the directory counts as
 recorded before startup.
+.TP
+.BI \-\-runtime\-journal\-dir " PATH"
+With
+.BR \-\-journal\-dir ,
+also read
+.I PATH
+as the runtime journal
+.RI ( /run/log/journal )
+and treat the
+.B \-\-journal\-dir
+directory as the persistent one
+.RI ( /var/log/journal ),
+to replay a flush from one to the other. The report then also counts the
+entries skipped as copies made by the flush.
 .TP
 .BI \-\-boot\-id " ID"
 Use

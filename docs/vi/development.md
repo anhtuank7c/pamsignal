@@ -215,7 +215,7 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Dùng config file path thay thế |
 | `--check-config` | `-t` | Kiểm tra config file, in ra các kênh đang bật rồi thoát (0 = hợp lệ). Từ chối chạy với quyền root |
 | `--test-alert` | `-T` | Gửi một tin nhắn thử tới mọi kênh đã cấu hình rồi thoát (0 = gửi được hết). Từ chối chạy với quyền root |
-| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal và in ra những file sẽ được đọc cùng kết quả của lần đọc đầu tiên, chỉ metadata (0 = không có gì cũ, 3 = sẽ đọc lại entry cũ). `--follow SECONDS` tiếp tục đọc và đếm entry mới. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` và `--start-realtime USEC` dùng để chạy lại một bố cục đã capture. Từ chối chạy với quyền root |
+| `--diagnose-journal` | | Diễn tập quá trình khởi động trên journal và in ra những file sẽ được đọc cùng kết quả của lần đọc đầu tiên, chỉ metadata (0 = không có gì cũ, 3 = sẽ đọc lại entry cũ). `--follow SECONDS` tiếp tục đọc và đếm entry mới. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` và `--start-realtime USEC` dùng để chạy lại một bố cục đã capture; `--runtime-journal-dir PATH` thêm một thư mục runtime bên cạnh, để chạy lại một lần flush từ `/run` sang `/var`. Từ chối chạy với quyền root |
 | `--version` | `-V` | In phiên bản rồi thoát |
 | `--help` | `-h` | In hướng dẫn sử dụng rồi thoát |
 

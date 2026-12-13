@@ -1259,6 +1259,87 @@ static int count_open_fds(void) {
 }
 
 // Journal files are opened through /proc/self/fd, which a test host has.
+// A flush copies /run entries into /var with their boot ID and monotonic
+// time. Only persistent-directory entries at or before the newest runtime
+// entry of the same boot are copies.
+static void test_flush_copy_rule(void **state) {
+    (void)state;
+    ps_journal_watch_t w;
+    memset(&w, 0, sizeof(w));
+    w.dir_count = PS_DIRS_MAX;
+    sd_id128_t boot = {.bytes = {1}};
+    sd_id128_t other = {.bytes = {2}};
+    ps_entry_key_t k = {.boot = boot, .mono = 500};
+
+    // Nothing read from /run yet: nothing in /var is a copy.
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 0);
+
+    ps_runtime_mark(&w, PS_DIR_RUNTIME, &k);
+    assert_int_equal(w.have_runtime_mark, 1);
+    assert_int_equal(w.runtime_mono, 500);
+
+    // At or before the mark, same boot: a copy.
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 1);
+    k.mono = 100;
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 1);
+    // After the mark: written to /var after the flush.
+    k.mono = 501;
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 0);
+    // Another boot: not comparable.
+    k.boot = other;
+    k.mono = 100;
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 0);
+    // Entries in /run itself are never copies.
+    k.boot = boot;
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_RUNTIME, &k), 0);
+}
+
+// The mark only moves forward, only from the runtime directory, and an
+// entry from another boot replaces it.
+static void test_runtime_mark_updates(void **state) {
+    (void)state;
+    ps_journal_watch_t w;
+    memset(&w, 0, sizeof(w));
+    w.dir_count = PS_DIRS_MAX;
+    sd_id128_t boot = {.bytes = {1}};
+    sd_id128_t other = {.bytes = {2}};
+    ps_entry_key_t k = {.boot = boot, .mono = 500};
+
+    ps_runtime_mark(&w, PS_DIR_PERSISTENT, &k);
+    assert_int_equal(w.have_runtime_mark, 0);
+
+    ps_runtime_mark(&w, PS_DIR_RUNTIME, &k);
+    k.mono = 300;
+    ps_runtime_mark(&w, PS_DIR_RUNTIME, &k);
+    assert_int_equal(w.runtime_mono, 500);
+    k.mono = 700;
+    ps_runtime_mark(&w, PS_DIR_RUNTIME, &k);
+    assert_int_equal(w.runtime_mono, 700);
+
+    k.boot = other;
+    k.mono = 10;
+    ps_runtime_mark(&w, PS_DIR_RUNTIME, &k);
+    assert_true(sd_id128_equal(w.runtime_boot, other));
+    assert_int_equal(w.runtime_mono, 10);
+}
+
+// With one directory (--journal-dir alone) there is no runtime directory,
+// so the rule never applies; the ring of recent entries still does.
+static void test_flush_copy_needs_two_dirs(void **state) {
+    (void)state;
+    ps_journal_watch_t w;
+    memset(&w, 0, sizeof(w));
+    w.dir_count = 1;
+    ps_entry_key_t k = {.boot = {.bytes = {1}}, .mono = 500};
+
+    ps_runtime_mark(&w, PS_DIR_RUNTIME, &k);
+    assert_int_equal(w.have_runtime_mark, 0);
+    w.have_runtime_mark = 1;
+    w.runtime_boot = k.boot;
+    w.runtime_mono = 900;
+    assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 0);
+}
+
 static void test_proc_fd_check(void **state) {
     (void)state;
     assert_int_equal(ps_proc_fd_check(), 0);
@@ -1285,7 +1366,7 @@ static void test_watch_scan_skips_non_journals(void **state) {
 
     ps_journal_watch_t *w = NULL;
     int calls = 0;
-    assert_int_equal(ps_watch_new(&w, dir, 1), 0);
+    assert_int_equal(ps_watch_new(&w, dir, NULL, 1), 0);
     ps_watch_scan(w, 1, count_entry, &calls);
     assert_int_equal(w->source_count, 0);
     ps_watch_step(w, 0, count_entry, &calls);
@@ -1301,7 +1382,7 @@ static void test_watch_scan_skips_non_journals(void **state) {
     rmdir(dir);
 
     // Gone directory: nothing to read, no crash, retried on later scans.
-    assert_int_equal(ps_watch_new(&w, dir, 1), 0);
+    assert_int_equal(ps_watch_new(&w, dir, NULL, 1), 0);
     ps_watch_scan(w, 1, count_entry, &calls);
     assert_int_equal(w->source_count, 0);
     ps_watch_free(w);
@@ -1459,6 +1540,9 @@ int main(void) {
         cmocka_unit_test(test_mask_machine_id),
         cmocka_unit_test(test_cursor_drop_hash),
         cmocka_unit_test(test_proc_fd_check),
+        cmocka_unit_test(test_flush_copy_rule),
+        cmocka_unit_test(test_runtime_mark_updates),
+        cmocka_unit_test(test_flush_copy_needs_two_dirs),
         cmocka_unit_test(test_watch_scan_skips_non_journals),
         cmocka_unit_test(test_diag_time_formats_utc),
         cmocka_unit_test_teardown(test_diagnose_reports_errors, teardown_gate),

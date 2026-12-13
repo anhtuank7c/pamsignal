@@ -52,7 +52,8 @@ static void print_help(void) {
         "                         exit (0 = nothing old, 3 = old entries\n"
         "                         would be read). --follow SECONDS keeps\n"
         "                         reading and counts new entries. With it:\n"
-        "                         --journal-dir PATH, --boot-id ID,\n"
+        "                         --journal-dir PATH (plus\n"
+        "                         --runtime-journal-dir PATH), --boot-id ID,\n"
         "                         --start-monotonic USEC and --start-realtime\n"
         "                         USEC replay a captured journal layout.\n"
         "  -V, --version          Print version and exit.\n"
@@ -142,6 +143,9 @@ static void parse_args(int argc, char *argv[], int *foreground,
         } else if (strcmp(argv[i], "--journal-dir") == 0) {
             diag_only = argv[i];
             diag->journal_dir = option_arg(argc, argv, &i, "a PATH");
+        } else if (strcmp(argv[i], "--runtime-journal-dir") == 0) {
+            diag_only = argv[i];
+            diag->runtime_journal_dir = option_arg(argc, argv, &i, "a PATH");
         } else if (strcmp(argv[i], "--boot-id") == 0) {
             diag_only = argv[i];
             diag->boot_id = option_arg(argc, argv, &i, "an ID");

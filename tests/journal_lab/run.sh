@@ -287,6 +287,45 @@ fi
 printf '%-7s %-34s new_entries_read=%s/%s files_not_read=%s\n' "$status" \
     "70 user journals, live" "${got:-?}" "$want" "${refused:-?}"
 
+# --- Layout: a flush from /run to /var while the daemon runs -----------
+# Volatile storage at startup; then persistent storage is enabled and
+# journald copies the runtime journal into a new file in /var
+# (journalctl --flush) and removes it from /run. The copies keep their
+# boot ID and timestamps but get new cursors. More auth entries than the
+# ring of recent entries holds were read from /run before the flush: none
+# may be read again, and entries written to /var afterwards are new.
+P="$WORK/flush-var"
+R="$WORK/flush-run"
+mkdir -p "$P" "$R"
+up=$UPTIME
+old() { entries $BOOT $((NOW - UPTIME)) 1000000 200 $UPTIME fo; }
+run() { entries $BOOT $((NOW + 120000000)) $((up + 120000000)) 800 80000000 fr; }
+old | write "$R/system.journal"
+out="$WORK/flush.out"
+"$BIN" --diagnose-journal --journal-dir "$P" --runtime-journal-dir "$R" \
+    --boot-id "$BOOT" --start-monotonic $((up + 60000000)) \
+    --start-realtime $((NOW + 60000000)) --follow 5 >"$out" 2>&1 &
+pid=$!
+sleep 1
+run | write "$R/system.journal"
+want=400
+sleep 1
+{ old; run; } | write "$P/system.journal"
+rm "$R/system.journal"
+dir=$P
+batch system.journal 300 fn
+wait "$pid" || true
+got=$(sed -n 's/^follow.passed_gate: //p' "$out")
+copies=$(sed -n 's/^skipped_flush_copies: //p' "$out")
+status=ok
+if [ "$got" != "$want" ] || [ "${copies:-0}" -eq 0 ]; then
+    status=FAIL
+    FAILED=1
+fi
+printf '%-7s %-34s new_entries_read=%s/%s flush_copies_skipped=%s\n' \
+    "$status" "flush from /run to /var, live" "${got:-?}" "$want" \
+    "${copies:-?}"
+
 if [ "$FAILED" -ne 0 ]; then
     echo "journal_lab: FAILED"
     exit 1
