@@ -301,6 +301,18 @@ three paths are opened with
 .B O_NOFOLLOW
 and must be regular files owned by root or the daemon user.
 
+.SH HEARTBEAT
+.TP
+.B webhook_heartbeat_sec
+Seconds between heartbeat entries in the journal. A heartbeat
+.RB ( EVENT_ACTION=heartbeat ", " EVENT_KIND=state )
+is written right after startup and then once per interval, with the
+daemon version, the stream ID and the last event sequence number, so a
+journal consumer can tell a quiet host from one that stopped reporting.
+Heartbeats are not sent to chat channels or to the webhook. 0 disables
+them.
+Range: 0\(en86400. Default: 300.
+
 .SH RELOAD
 Send
 .B SIGHUP

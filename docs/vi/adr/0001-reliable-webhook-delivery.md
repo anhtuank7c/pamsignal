@@ -14,6 +14,12 @@
 - Ở chế độ journal, webhook nhận mọi sự kiện có cấu trúc; `enable_notification_type` và `alert_cooldown_sec` chỉ áp dụng cho kênh chat.
 - Chấp nhận phụ thuộc journal persistent. `--check-config` cảnh báo khi journal là volatile; không xây spool riêng.
 
+Chốt thêm trong lúc triển khai (2026-12-13):
+
+- **Heartbeat không lấy sequence number.** Heartbeat mang `PAMSIGNAL_LAST_SEQUENCE`, tức `EVENT_SEQUENCE` cuối cùng đã cấp, thay vì một số của riêng nó. Nhờ vậy sequence chỉ đếm sự kiện, và receiver phát hiện được sự kiện bị mất ở cuối một stream, điều mà việc kiểm tra khoảng trống không thấy được cho tới khi sự kiện kế tiếp tới. Heartbeat đầu tiên được ghi ngay sau khi khởi động, nên một stream mới được báo ngay cả trên máy không có ai đăng nhập. ID của nó là `<stream>-hb-<count>`. `webhook_heartbeat_sec` đã có; cho tới khi có forwarder, heartbeat chỉ nằm trong journal, chưa lên webhook.
+- **Flush làm bản sao có cursor mới.** Khi journald flush `/run/log/journal` sang `/var/log/journal`, entry được chép giữ nguyên boot ID và timestamp nhưng không giữ cursor. Đo trên systemd 249, 252 và 257 thì sequence number ID đổi; trên 255 thì sequence number bị đánh số lại. `EVENT_ID` không bị ảnh hưởng, vì daemon tính nó một lần, lúc đọc entry. Bộ đọc của daemon nhận ra bản sao qua boot ID và timestamp, không bao giờ qua cursor (một lần flush hơn 256 entry auth từng lọt qua; đã sửa riêng, xem CHANGELOG). Forwarder phải chạy sau `systemd-journal-flush.service` và phải tính đến trường hợp cursor đã lưu không còn khớp entry nào; mục 6 thêm một case lab cho việc này.
+- **Chế độ lưu journal mặc định** (mục 1, mới xong một phần). Debian 12 và 13, Ubuntu 22.04 và 24.04: persistent, vì gói `systemd` tạo `/var/log/journal` khi cài mới. AlmaLinux 9 (tức cả Rocky Linux 9 và RHEL 9): gói không tạo thư mục này, nên journal là volatile trừ khi trình cài đặt hoặc image tạo nó. Còn phải kiểm tra: Fedora, và cloud image của từng distro.
+
 ## Bối cảnh
 
 PAMSignal gửi cảnh báo theo kiểu fire-and-forget. Với mỗi cảnh báo, daemon fork một tiến trình con `curl`, không chờ kết quả và đi tiếp ([Mô hình cô lập cảnh báo](../architecture.md#mô-hình-cô-lập-cảnh-báo)). Cách này hợp với các kênh chat: người đọc tin nhắn, và mất một tin chỉ là mất một thông báo, vì bản ghi journal luôn được ghi trước.
@@ -163,9 +169,9 @@ Phương án A đáng giữ như một thay đổi riêng, nhỏ hơn, cho chế
 
 ## Việc cần làm
 
-1. [ ] Kiểm tra chế độ lưu journal mặc định trên mọi distro được hỗ trợ (Debian 12, Ubuntu 22.04/24.04, Fedora, AlmaLinux/Rocky 9) và ghi vào [deployment](../deployment.md).
-2. [ ] Daemon: thêm `EVENT_ID`, `PAMSIGNAL_STREAM`, `EVENT_SEQUENCE` vào mọi entry có cấu trúc; thêm các trường JSON webhook cần mà journal hiện chưa có (`PAMSIGNAL_AUTH_METHOD`, `PROCESS_USER_ID`); ghi entry `heartbeat`.
-3. [ ] Daemon: config key `webhook_delivery` và `webhook_heartbeat_sec`, reload được bằng SIGHUP; bỏ POST webhook trực tiếp ở chế độ journal; cảnh báo journal volatile trong `--check-config`.
+1. [ ] (Mới xong một phần, xem nhật ký quyết định.) Kiểm tra chế độ lưu journal mặc định trên mọi distro được hỗ trợ (Debian 12, Ubuntu 22.04/24.04, Fedora, AlmaLinux/Rocky 9) và ghi vào [deployment](../deployment.md).
+2. [x] Daemon: thêm `EVENT_ID`, `PAMSIGNAL_STREAM`, `EVENT_SEQUENCE` vào mọi entry có cấu trúc; thêm các trường JSON webhook cần mà journal hiện chưa có (`PAMSIGNAL_AUTH_METHOD`, `PROCESS_USER_ID`); ghi entry `heartbeat`.
+3. [ ] Daemon: config key `webhook_delivery` và `webhook_heartbeat_sec` (đã xong), reload được bằng SIGHUP; bỏ POST webhook trực tiếp ở chế độ journal; cảnh báo journal volatile trong `--check-config`.
 4. [ ] Forwarder: chế độ `--forward` (so khớp theo trường tin cậy, dựng lại JSON, file cursor, phân loại HTTP status qua `curl --write-out`, backoff, `delivery_gap`, backlog trong heartbeat).
 5. [ ] `pamsignal-forward.service.in` với hardening của unit chính cộng `StateDirectory=pamsignal`; đóng gói deb và rpm, unit tắt mặc định.
 6. [ ] Test: CMocka cho việc tạo ID, đọc ghi file cursor, phân loại status và lịch backoff; mở rộng lab bố cục journal từ PR #53 với trường hợp cursor bị vacuum; test e2e dừng receiver, đăng nhập, bật lại receiver, rồi kiểm tra mọi sự kiện đến đúng một lần.

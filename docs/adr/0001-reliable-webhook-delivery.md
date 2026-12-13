@@ -14,6 +14,12 @@ Accepted on 2026-12-11 with these points settled by the maintainer:
 - In journal mode the webhook receives every structured event; `enable_notification_type` and `alert_cooldown_sec` apply to chat channels only.
 - The dependency on a persistent journal is accepted. `--check-config` warns when the journal is volatile; no separate spool is built.
 
+Settled during implementation (2026-12-13):
+
+- **Heartbeats take no sequence number.** A heartbeat carries `PAMSIGNAL_LAST_SEQUENCE`, the last `EVENT_SEQUENCE` handed out, instead of a number of its own. The sequence then counts events only, and a receiver can detect events lost at the end of a stream, which a gap check cannot see until the next event arrives. The first heartbeat is written right after startup, so a new stream is announced even on a quiet host. Its ID is `<stream>-hb-<count>`. `webhook_heartbeat_sec` is in place now; until the forwarder exists, heartbeats reach the journal only, not the webhook.
+- **A flush gives copies new cursors.** When journald flushes `/run/log/journal` into `/var/log/journal`, the copied entries keep their boot ID and timestamps but not their cursors. Measured on systemd 249, 252 and 257 the sequence number ID changes; on 255 the sequence numbers are renumbered. `EVENT_ID` is not affected, because the daemon derives it once, when it reads the entry. The daemon's reader recognises copies by boot ID and timestamps, never by cursor (a flush of more than 256 auth entries used to slip past it; fixed separately, see the CHANGELOG). The forwarder must start after `systemd-journal-flush.service` and must expect a saved cursor that no longer matches an entry; item 6 adds a lab case for it.
+- **Default journal storage** (item 1, partly done). Debian 12 and 13 and Ubuntu 22.04 and 24.04: persistent, because the `systemd` package creates `/var/log/journal` on new installs. AlmaLinux 9 (so Rocky Linux 9 and RHEL 9): the package does not create it, so the journal is volatile unless the installer or the image does. Still to check: Fedora, and the cloud images of each distro.
+
 ## Context
 
 PAMSignal sends alerts fire-and-forget. For each alert the daemon forks a `curl` child, does not wait for it, and moves on ([Alert isolation model](../architecture.md#alert-isolation-model)). This is a good fit for chat channels: a person reads the message, and a missed message only costs one notification, because the journal entry is always written first.
@@ -163,9 +169,9 @@ Option A is worth keeping as a separate, smaller change for `direct` mode, with 
 
 ## Action Items
 
-1. [ ] Verify the default journal storage mode on every supported distro (Debian 12, Ubuntu 22.04/24.04, Fedora, AlmaLinux/Rocky 9) and record it in [deployment](../deployment.md).
-2. [ ] Daemon: add `EVENT_ID`, `PAMSIGNAL_STREAM`, `EVENT_SEQUENCE` to every structured entry; add the fields the webhook JSON needs but the journal lacks today (`PAMSIGNAL_AUTH_METHOD`, `PROCESS_USER_ID`); write `heartbeat` entries.
-3. [ ] Daemon: `webhook_delivery` and `webhook_heartbeat_sec` config keys, SIGHUP-reloadable; skip the direct webhook post in journal mode; `--check-config` volatile-journal warning.
+1. [ ] (Partly done, see the decision log.) Verify the default journal storage mode on every supported distro (Debian 12, Ubuntu 22.04/24.04, Fedora, AlmaLinux/Rocky 9) and record it in [deployment](../deployment.md).
+2. [x] Daemon: add `EVENT_ID`, `PAMSIGNAL_STREAM`, `EVENT_SEQUENCE` to every structured entry; add the fields the webhook JSON needs but the journal lacks today (`PAMSIGNAL_AUTH_METHOD`, `PROCESS_USER_ID`); write `heartbeat` entries.
+3. [ ] Daemon: `webhook_delivery` and `webhook_heartbeat_sec` (done) config keys, SIGHUP-reloadable; skip the direct webhook post in journal mode; `--check-config` volatile-journal warning.
 4. [ ] Forwarder: `--forward` mode (trusted-field matching, JSON rebuild, cursor file, HTTP status classification via `curl --write-out`, backoff, `delivery_gap`, backlog in heartbeats).
 5. [ ] `pamsignal-forward.service.in` with the main unit's hardening plus `StateDirectory=pamsignal`; deb and rpm packaging, unit disabled by default.
 6. [ ] Tests: CMocka for ID derivation, cursor file I/O, status classification and backoff schedule; extend the journal layout lab from PR #53 with a vacuumed-cursor case; an e2e test that stops the receiver, logs in, restarts the receiver, and checks every event arrives once.

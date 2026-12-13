@@ -56,6 +56,7 @@ void ps_config_defaults(ps_config_t *cfg) {
     cfg->fail_window_sec = PS_DEFAULT_FAIL_WINDOW_SEC;
     cfg->max_tracked_ips = PS_DEFAULT_MAX_TRACKED_IPS;
     cfg->alert_cooldown_sec = PS_DEFAULT_ALERT_COOLDOWN_SEC;
+    cfg->webhook_heartbeat_sec = PS_DEFAULT_WEBHOOK_HEARTBEAT_SEC;
     cfg->enable_notification_type = PS_NOTIFY_ALL;
 }
 
@@ -341,6 +342,7 @@ static const cfg_entry_t config_keys[] = {
     CFG_INT(fail_window_sec, 1, 86400),
     CFG_INT(max_tracked_ips, 1, 100000),
     CFG_INT(alert_cooldown_sec, 0, 86400),
+    CFG_INT(webhook_heartbeat_sec, 0, 86400),
     CFG_INT(success_after_fail_threshold, 0, 10000),
     CFG_NOTIFY(enable_notification_type),
     CFG_CIDRS(trusted_sources),
@@ -833,6 +835,7 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             "whatsapp=%s discord=%s webhook=%s webhook_auth=%s "
             "webhook_mtls=%s fail_threshold=%d fail_window_sec=%d "
             "max_tracked_ips=%d alert_cooldown_sec=%d "
+            "webhook_heartbeat_sec=%d "
             "success_after_fail_threshold=%d trusted_sources=%d "
             "enable_notification_type=0x%02x message_style=%s "
             "provider=%s service_name=%s",
@@ -845,8 +848,8 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             cfg->webhook_auth_header[0] ? "on" : "off",
             cfg->webhook_client_cert[0] ? "on" : "off", cfg->fail_threshold,
             cfg->fail_window_sec, cfg->max_tracked_ips, cfg->alert_cooldown_sec,
-            cfg->success_after_fail_threshold, cfg->trusted_sources_count,
-            cfg->enable_notification_type,
+            cfg->webhook_heartbeat_sec, cfg->success_after_fail_threshold,
+            cfg->trusted_sources_count, cfg->enable_notification_type,
             cfg->message_style == PS_MESSAGE_STYLE_PRETTY ? "pretty"
                                                           : "compact",
             cfg->provider[0] ? cfg->provider : "none",

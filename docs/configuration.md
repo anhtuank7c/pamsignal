@@ -72,6 +72,9 @@ webhook_auth_header = Authorization: Bearer <token>
 webhook_client_cert = /etc/pamsignal/webhook-client.crt
 webhook_client_key  = /etc/pamsignal/webhook-client.key
 webhook_ca_bundle   = /etc/pamsignal/webhook-ca.pem
+
+# Heartbeat entries in the journal (0 = off)
+webhook_heartbeat_sec = 300
 ```
 
 ## Brute-force detection
@@ -257,6 +260,14 @@ webhook_ca_bundle   = /etc/pamsignal/internal-ca.pem
 Encrypted (passphrase-protected) keys are not supported. Manage key secrecy via filesystem permissions, `systemd-creds`, or your cert manager's secret-injection model.
 
 See [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) for the on-the-wire payload, the receiver-pattern table (Bearer / X-API-Key / Splunk / Datadog / Wazuh), and the operator-side mTLS deployment notes.
+
+## Heartbeat
+
+| Key | Default | Range | Description |
+|-----|---------|-------|-------------|
+| `webhook_heartbeat_sec` | `300` | 0 - 86400 | Seconds between heartbeat entries in the journal (0 = off) |
+
+The daemon writes a `heartbeat` entry to the journal right after it starts and then every `webhook_heartbeat_sec` seconds. It carries the daemon version, the stream ID and the last event sequence number, so a consumer of the journal can tell a quiet host (heartbeats arrive, no events) from a host or pipeline that stopped reporting (nothing arrives), and can spot events lost at the end of a stream. The fields are listed in the [architecture doc](architecture.md#structured-journal-fields). Heartbeats are not sent to chat channels or posted to the webhook; the journal forwarder planned in [ADR-0001](adr/0001-reliable-webhook-delivery.md) will deliver them. A change takes effect at the next reload and counts from the last heartbeat written.
 
 ## CLI flags
 
