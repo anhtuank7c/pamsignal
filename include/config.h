@@ -6,10 +6,11 @@
 #include "paths.h"
 
 // Defaults for brute-force detection
-#define PS_DEFAULT_FAIL_THRESHOLD     5
-#define PS_DEFAULT_FAIL_WINDOW_SEC    300
-#define PS_DEFAULT_MAX_TRACKED_IPS    256
-#define PS_DEFAULT_ALERT_COOLDOWN_SEC 60
+#define PS_DEFAULT_FAIL_THRESHOLD        5
+#define PS_DEFAULT_FAIL_WINDOW_SEC       300
+#define PS_DEFAULT_MAX_TRACKED_IPS       256
+#define PS_DEFAULT_ALERT_COOLDOWN_SEC    60
+#define PS_DEFAULT_WEBHOOK_HEARTBEAT_SEC 300
 
 // Default for login-after-failures detection: a successful login from an IP
 // with at least this many recent failures is flagged as a likely guessed
@@ -88,6 +89,11 @@ typedef struct {
 
     // Alert rate limiting
     int alert_cooldown_sec; // 0..86400 (0 = no cooldown)
+
+    // Seconds between heartbeat journal entries (0 = none).
+    int webhook_heartbeat_sec; // 0..86400
+    // 1: also post each heartbeat to webhook_url. Default 0.
+    int webhook_heartbeat_post; // 0..1
 
     // Chat-dispatch filter (bitmask of PS_NOTIFY_*). Default PS_NOTIFY_ALL.
     unsigned int enable_notification_type;

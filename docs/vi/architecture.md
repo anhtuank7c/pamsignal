@@ -125,6 +125,21 @@ Mọi entry, dù là login, session hay phát hiện, đều có thêm các trư
 
 `-t pamsignal` khớp theo `SYSLOG_IDENTIFIER`, trường mà bất kỳ user local nào cũng đặt được bằng `logger -t pamsignal`. Để bỏ trùng hoặc phát hiện mất entry bằng `EVENT_ID` và `EVENT_SEQUENCE`, chỉ lấy những entry do chính daemon ghi, dựa trên các trường do journald đặt mà user không giả mạo được: `_SYSTEMD_UNIT=pamsignal.service` và `_UID` của user `pamsignal`. Nếu không, một entry giả có thể chiếm ID của một sự kiện thật chưa được ghi và che mất nó. Webhook không bị ảnh hưởng: chỉ daemon mới tạo JSON của nó.
 
+Daemon cũng ghi một entry heartbeat (`PRIORITY=6`, info) ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây (mặc định 300, 0 = tắt; xem [cấu hình](configuration.md#heartbeat)). Heartbeat chứng minh daemon và journal vẫn hoạt động, kể cả khi không có ai đăng nhập:
+
+| Trường | Ví dụ | Mô tả |
+|-------|---------|-------------|
+| `EVENT_ACTION`, `EVENT_CATEGORY`, `EVENT_KIND`, `EVENT_MODULE` | `heartbeat`, `process`, `state`, `pamsignal` | Giá trị cố định |
+| `HOST_HOSTNAME` | `web-01` | Tên máy lúc ghi heartbeat |
+| `PAMSIGNAL_VERSION` | `0.8.3` | Version của daemon |
+| `PAMSIGNAL_STREAM` | `5f0c...9a21` | Cùng stream ID với các sự kiện của lần khởi động này |
+| `PAMSIGNAL_LAST_SEQUENCE` | `42` | `EVENT_SEQUENCE` cuối cùng đã cấp trong stream, 0 khi chưa có sự kiện nào. Bên tiêu thụ nhận được ít sự kiện hơn số này là đã mất phần còn lại, kể cả ở cuối stream, nơi không còn sự kiện nào sau đó để lộ ra khoảng trống |
+| `PAMSIGNAL_HEARTBEAT_SEC` | `300` | Khoảng thời gian đang áp dụng, để bên tiêu thụ biết khi nào chờ heartbeat tiếp theo |
+| `EVENT_ID` | `5f0c...9a21-hb-000000000000001a` | Stream ID, `-hb-` và số thứ tự heartbeat trong stream (16 chữ số hex) |
+| `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | Thời điểm ghi heartbeat |
+
+Heartbeat không lấy số `EVENT_SEQUENCE`, nên sequence chỉ đếm sự kiện.
+
 Ví dụ query:
 
 ```bash

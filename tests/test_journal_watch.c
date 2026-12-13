@@ -1258,7 +1258,6 @@ static int count_open_fds(void) {
     return n;
 }
 
-// Journal files are opened through /proc/self/fd, which a test host has.
 // A flush copies /run entries into /var with their boot ID and monotonic
 // time. Only persistent-directory entries at or before the newest runtime
 // entry of the same boot are copies.
@@ -1340,6 +1339,44 @@ static void test_flush_copy_needs_two_dirs(void **state) {
     assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 0);
 }
 
+// A heartbeat is due at once, then every interval; 0 turns them off.
+static void test_heartbeat_due(void **state) {
+    (void)state;
+    const uint64_t sec = 1000000ULL;
+    assert_int_equal(ps_heartbeat_due(5 * sec, 0, 300), 1);
+    assert_int_equal(ps_heartbeat_due(5 * sec, 0, 0), 0);
+    assert_int_equal(ps_heartbeat_due(5 * sec, 0, -1), 0);
+    assert_int_equal(ps_heartbeat_due(304 * sec, 5 * sec, 300), 0);
+    assert_int_equal(ps_heartbeat_due(305 * sec, 5 * sec, 300), 1);
+    // An interval shortened by SIGHUP counts from the last heartbeat.
+    assert_int_equal(ps_heartbeat_due(70 * sec, 5 * sec, 60), 1);
+    // A clock that went backwards must not stop heartbeats.
+    assert_int_equal(ps_heartbeat_due(1 * sec, 5 * sec, 300), 1);
+    // The largest interval does not overflow.
+    assert_int_equal(ps_heartbeat_due(86404 * sec, 5 * sec, 86400), 0);
+    assert_int_equal(ps_heartbeat_due(86405 * sec, 5 * sec, 86400), 1);
+}
+
+// Heartbeat IDs are the stream plus a fixed-width count, and pass the
+// webhook's event ID check (hex digits, letters and dashes).
+static void test_heartbeat_id(void **state) {
+    (void)state;
+    char buf[PS_EVENT_ID_MAX];
+    const char *stream = "0123456789abcdef0123456789abcdef";
+    assert_int_equal(ps_heartbeat_id(stream, 26, buf, sizeof(buf)), 0);
+    assert_string_equal(buf,
+                        "0123456789abcdef0123456789abcdef-hb-000000000000001a");
+
+    char small[16] = "x";
+    assert_int_equal(ps_heartbeat_id(stream, 1, small, sizeof(small)), -1);
+    assert_string_equal(small, "");
+    assert_int_equal(ps_heartbeat_id("", 1, buf, sizeof(buf)), -1);
+    assert_string_equal(buf, "");
+    assert_int_equal(ps_heartbeat_id(NULL, 1, buf, sizeof(buf)), -1);
+    assert_int_equal(ps_heartbeat_id(stream, 1, NULL, 0), -1);
+}
+
+// Journal files are opened through /proc/self/fd, which a test host has.
 static void test_proc_fd_check(void **state) {
     (void)state;
     assert_int_equal(ps_proc_fd_check(), 0);
@@ -1543,6 +1580,8 @@ int main(void) {
         cmocka_unit_test(test_flush_copy_rule),
         cmocka_unit_test(test_runtime_mark_updates),
         cmocka_unit_test(test_flush_copy_needs_two_dirs),
+        cmocka_unit_test(test_heartbeat_due),
+        cmocka_unit_test(test_heartbeat_id),
         cmocka_unit_test(test_watch_scan_skips_non_journals),
         cmocka_unit_test(test_diag_time_formats_utc),
         cmocka_unit_test_teardown(test_diagnose_reports_errors, teardown_gate),

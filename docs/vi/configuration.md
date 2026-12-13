@@ -72,6 +72,10 @@ webhook_auth_header = Authorization: Bearer <token>
 webhook_client_cert = /etc/pamsignal/webhook-client.crt
 webhook_client_key  = /etc/pamsignal/webhook-client.key
 webhook_ca_bundle   = /etc/pamsignal/webhook-ca.pem
+
+# Heartbeat entries in the journal (0 = off), optionally posted to the webhook
+webhook_heartbeat_sec = 300
+webhook_heartbeat_post = 0
 ```
 
 ## Phát hiện brute-force
@@ -257,6 +261,15 @@ webhook_ca_bundle   = /etc/pamsignal/internal-ca.pem
 Khóa mã hóa (protected bằng passphrase) không được hỗ trợ. Hãy quản lý bí mật của key thông qua quyền filesystem, `systemd-creds`, hoặc mô hình secret injection của cert manager.
 
 Xem [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) để biết payload truyền qua mạng, bảng các pattern receiver (Bearer / X-API-Key / Splunk / Datadog / Wazuh), và hướng dẫn triển khai mTLS phía operator.
+
+## Heartbeat
+
+| Khóa | Mặc định | Phạm vi | Mô tả |
+|-----|---------|-------|-------------|
+| `webhook_heartbeat_sec` | `300` | 0 - 86400 | Số giây giữa hai entry heartbeat trong journal (0 = tắt) |
+| `webhook_heartbeat_post` | `0` | 0 - 1 | `1` thì POST thêm mỗi heartbeat lên `webhook_url` |
+
+Daemon ghi một entry `heartbeat` vào journal ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây lại ghi một entry. Entry này mang version của daemon, stream ID và sequence number của sự kiện cuối cùng. Nhờ vậy bên đọc journal phân biệt được một máy đang yên tĩnh (vẫn có heartbeat, không có sự kiện) với một máy hoặc đường truyền đã ngừng báo về (không có gì), và nhận ra sự kiện bị mất ở cuối một stream. Danh sách trường nằm trong [tài liệu kiến trúc](architecture.md#các-trường-journal-có-cấu-trúc). Heartbeat không bao giờ được gửi lên kênh chat. Với `webhook_heartbeat_post = 1` và đã đặt `webhook_url`, mỗi heartbeat cũng được POST lên webhook (payload ở [Alerts → Custom webhook](./alerts.md#custom-webhook-ecs-json)); tùy chọn này mặc định tắt để receiver hiện có không nhận thêm payload mới. Forwarder đọc journal dự kiến trong [ADR-0001](adr/0001-reliable-webhook-delivery.md) sẽ chuyển heartbeat từ journal đi thay cho cách này. Thay đổi có hiệu lực ở lần reload kế tiếp và được tính từ heartbeat cuối cùng đã ghi.
 
 ## CLI flags
 

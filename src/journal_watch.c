@@ -1772,6 +1772,104 @@ int ps_journal_watch_init(ps_journal_watch_t **w) {
     return PS_OK;
 }
 
+// --- Heartbeat (docs/adr/0001-reliable-webhook-delivery.md) ----------
+//
+// Every webhook_heartbeat_sec the daemon writes a heartbeat entry: the first
+// one right after startup (it announces the new stream), then one per
+// interval. A heartbeat takes no EVENT_SEQUENCE number, so the sequence keeps
+// counting events only. It carries the last number handed out instead
+// (PAMSIGNAL_LAST_SEQUENCE, 0 before the first event), which lets a receiver
+// notice lost events at the end of a stream, where no later event would
+// reveal the gap. Its EVENT_ID is "<stream>-hb-<count, 16 hex digits>".
+
+static uint64_t heartbeat_count = 0;
+static uint64_t heartbeat_last_usec = 0; // CLOCK_MONOTONIC; 0 = none yet
+
+// Returns 1 when a heartbeat is due at monotonic time now: none sent yet, or
+// interval_sec or more since the last one. interval_sec <= 0 disables them.
+static int ps_heartbeat_due(uint64_t now, uint64_t last, int interval_sec) {
+    if (interval_sec <= 0)
+        return 0;
+    if (last == 0 || now < last)
+        return 1;
+    return now - last >= (uint64_t)interval_sec * 1000000ULL;
+}
+
+// Formats a heartbeat's event ID. Returns 0, or -1 (buf emptied) when the
+// stream is empty or the ID does not fit.
+static int ps_heartbeat_id(const char *stream, uint64_t count, char *buf,
+                           size_t size) {
+    if (!buf || size == 0)
+        return -1;
+    buf[0] = '\0';
+    if (!stream || stream[0] == '\0')
+        return -1;
+    // "-hb-" plus 16 hex digits after the stream, and the terminator.
+    if (strlen(stream) + 4 + 16 >= size)
+        return -1;
+    int n = snprintf(buf, size, "%s-hb-%016" PRIx64, stream, count);
+    if (n <= 0 || (size_t)n >= size) {
+        buf[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+static void ps_emit_heartbeat(int interval_sec) {
+    char host[256] = "unknown";
+    if (gethostname(host, sizeof(host)) == 0)
+        host[sizeof(host) - 1] = '\0';
+    else
+        snprintf(host, sizeof(host), "unknown");
+    // Same rule as sanitize_string() in utils.c for parsed fields.
+    for (char *c = host; *c; c++) {
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7f)
+            *c = '?';
+    }
+
+    heartbeat_count++;
+    char event_id[PS_EVENT_ID_MAX];
+    ps_heartbeat_id(ps_stream_id(), heartbeat_count, event_id,
+                    sizeof(event_id));
+    char last_seq[24];
+    char ts[24];
+    char interval[16];
+    snprintf(last_seq, sizeof(last_seq), "%" PRIu64, stream_seq);
+    uint64_t now_rt = ps_clock_usec(CLOCK_REALTIME);
+    snprintf(ts, sizeof(ts), "%" PRIu64, now_rt);
+    snprintf(interval, sizeof(interval), "%d", interval_sec);
+
+    sd_journal_send(
+        "MESSAGE=pamsignal: heartbeat last_sequence=%s every=%ss", last_seq,
+        interval, "PRIORITY=%d", LOG_INFO, "SYSLOG_IDENTIFIER=pamsignal",
+        "EVENT_ACTION=heartbeat", "EVENT_CATEGORY=process", "EVENT_KIND=state",
+        "EVENT_MODULE=pamsignal", "HOST_HOSTNAME=%s", host,
+        "PAMSIGNAL_VERSION=%s", PAMSIGNAL_VERSION, "PAMSIGNAL_STREAM=%s",
+        ps_stream_id(), "PAMSIGNAL_LAST_SEQUENCE=%s", last_seq,
+        "PAMSIGNAL_HEARTBEAT_SEC=%s", interval, "EVENT_ID=%s", event_id,
+        "PAMSIGNAL_TIMESTAMP_USEC=%s", ts, NULL);
+
+    ps_heartbeat_t hb = {.event_id = event_id,
+                         .stream = ps_stream_id(),
+                         .hostname = host,
+                         .last_sequence = stream_seq,
+                         .interval_sec = interval_sec,
+                         .timestamp_usec = now_rt};
+    ps_notify_heartbeat(&g_config, &hb);
+}
+
+// Writes a heartbeat when one is due. Called once per loop iteration, so a
+// heartbeat is at most about a second late; an interval changed by SIGHUP
+// counts from the last heartbeat written.
+static void ps_heartbeat_tick(void) {
+    uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
+    int interval_sec = g_config.webhook_heartbeat_sec;
+    if (!ps_heartbeat_due(now, heartbeat_last_usec, interval_sec))
+        return;
+    ps_emit_heartbeat(interval_sec);
+    heartbeat_last_usec = now;
+}
+
 int ps_journal_watch_run(ps_journal_watch_t *w) {
     while (running) {
         // Pet the systemd watchdog at the top of every iteration. The unit
@@ -1812,6 +1910,7 @@ int ps_journal_watch_run(ps_journal_watch_t *w) {
         }
 
         ps_watch_step(w, 1000, ps_daemon_entry, NULL);
+        ps_heartbeat_tick();
 
         if (stale_skipped > 0) {
             sd_journal_print(LOG_INFO,

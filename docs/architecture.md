@@ -125,6 +125,21 @@ Every entry, login, session or detection, also carries identity fields, so a con
 
 `-t pamsignal` matches `SYSLOG_IDENTIFIER`, which any local user can set with `logger -t pamsignal`. To drop duplicates or detect losses by `EVENT_ID` and `EVENT_SEQUENCE`, match only the entries the daemon itself wrote, on fields journald sets and a user cannot forge: `_SYSTEMD_UNIT=pamsignal.service` and `_UID` of the `pamsignal` user. Otherwise a forged entry can claim the ID of a real event that has not been written yet and hide it. The webhook is not affected: only the daemon builds its JSON.
 
+The daemon also writes a heartbeat entry (`PRIORITY=6`, info) right after it starts and then every `webhook_heartbeat_sec` seconds (default 300, 0 = off; see [configuration](configuration.md#heartbeat)). A heartbeat proves the daemon and the journal are working even when nobody logs in:
+
+| Field | Example | Description |
+|-------|---------|-------------|
+| `EVENT_ACTION`, `EVENT_CATEGORY`, `EVENT_KIND`, `EVENT_MODULE` | `heartbeat`, `process`, `state`, `pamsignal` | Fixed values |
+| `HOST_HOSTNAME` | `web-01` | The host name when the heartbeat was written |
+| `PAMSIGNAL_VERSION` | `0.8.3` | Daemon version |
+| `PAMSIGNAL_STREAM` | `5f0c...9a21` | The same stream ID as the events of this daemon start |
+| `PAMSIGNAL_LAST_SEQUENCE` | `42` | The last `EVENT_SEQUENCE` handed out in this stream, 0 before the first event. A consumer that has received fewer events lost the rest, also at the end of a stream where no later event would show the gap |
+| `PAMSIGNAL_HEARTBEAT_SEC` | `300` | The interval in force, so a consumer knows when to expect the next one |
+| `EVENT_ID` | `5f0c...9a21-hb-000000000000001a` | The stream ID, `-hb-` and the heartbeat count in this stream (16 hex digits) |
+| `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | When the heartbeat was written |
+
+A heartbeat takes no `EVENT_SEQUENCE` number, so the sequence counts events only.
+
 Query examples:
 
 ```bash

@@ -353,6 +353,30 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 }
 ```
 
+**Heartbeat** (chỉ khi `webhook_heartbeat_post = 1`; không phải sự kiện xác thực):
+
+```json
+{
+  "@timestamp": "2026-03-29T14:35:00+0000",
+  "event": {
+    "id": "5f0c3e2a9b8d4c1e8f7a6b5c4d3e9a21-hb-000000000000001a",
+    "action": "heartbeat",
+    "category": ["process"],
+    "kind": "state",
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "pamsignal": {
+    "event_type": "HEARTBEAT",
+    "version": "0.8.3",
+    "stream": "5f0c3e2a9b8d4c1e8f7a6b5c4d3e9a21",
+    "last_sequence": 42,
+    "heartbeat_sec": 300
+  }
+}
+```
+
 Mọi payload đều có cùng object `labels` khi `provider` hoặc `service_name` được đặt.
 
 **Chi tiết HTTP:**
@@ -426,33 +450,43 @@ Cột cuối cùng là token cần liệt kê trong `enable_notification_type` �
 
 `pamsignal --test-alert` gửi thêm một payload không phải là phát hiện: `event.action` = `test_alert`, `event.category` = `["configuration"]`, `pamsignal.event_type` = `TEST_ALERT`, severity 3, chỉ gồm `@timestamp`, `event.*`, `host.hostname` và `labels` (nếu có) (xem ví dụ ở trên). Receiver có thể bỏ qua hoặc dùng nó để kiểm tra kết nối.
 
+Với `webhook_heartbeat_post = 1`, daemon cũng POST một heartbeat ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây (xem [Cấu hình → Heartbeat](./configuration.md#heartbeat)). Tùy chọn này mặc định tắt, nên receiver hiện có không nhận thêm payload nào. Heartbeat có `event.kind` = `state` và `event.action` = `heartbeat`, và không có `user`, `source`, `process`, `event.outcome` hay `event.severity`. Hãy lưu nó tách khỏi timeline sự kiện. Nó trả lời hai câu hỏi:
+- **Máy còn báo về không?** Không có heartbeat quá hai chu kỳ nghĩa là daemon, máy hoặc đường mạng đã ngừng; có heartbeat mà không có sự kiện nghĩa là máy đang yên tĩnh.
+- **Có sự kiện bị mất không?** `pamsignal.last_sequence` là `EVENT_SEQUENCE` cuối cùng trong journal của lần khởi động này (`pamsignal.stream`). Payload webhook hiện chưa mang sequence (forwarder đọc journal sẽ thêm vào), nên tạm thời hãy so nó với journal, không phải với những gì receiver đã lưu.
+
+Heartbeat không bao giờ được gửi lên kênh chat, và `enable_notification_type` cùng `alert_cooldown_sec` không áp dụng cho nó.
+
 ### Tham chiếu trường (ECS webhook JSON)
 
 | Đường dẫn | Kiểu | Có mặt trong | Mô tả |
 |---|---|---|---|
 | `@timestamp` | string | Tất cả | ISO 8601 với timezone offset |
 | `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại). Trùng với trường journal `EVENT_ID` |
-| `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, hoặc `test_alert` |
-| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"` |
-| `event.kind` | string | Tất cả | `"event"` cho quan sát và test alert, `"alert"` cho brute-force và login-after-failures |
-| `event.outcome` | string | Tất cả | `"success"`, `"failure"` hoặc `"unknown"` (brute-force) |
-| `event.severity` | integer | Tất cả | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
+| `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, `test_alert`, hoặc `heartbeat` |
+| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat chỉ có `"process"` |
+| `event.kind` | string | Tất cả | `"event"` cho quan sát và test alert, `"alert"` cho brute-force và login-after-failures, `"state"` cho heartbeat |
+| `event.outcome` | string | Tất cả trừ heartbeat | `"success"`, `"failure"` hoặc `"unknown"` (brute-force) |
+| `event.severity` | integer | Tất cả trừ heartbeat | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | Tất cả | Luôn là `"pamsignal"` |
 | `event.dataset` | string | Tất cả | Luôn là `"pamsignal.events"` |
 | `host.hostname` | string | Tất cả | Hostname của server |
-| `user.name` | string | Tất cả trừ test alert | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
+| `user.name` | string | Tất cả trừ test alert và heartbeat | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
 | `user.target.name` | string | Brute-force nội bộ | Tài khoản mà actor cố leo thang lên |
 | `service.name` | string | Login, session, brute-force nội bộ, login-after-failures | PAM service: `sshd`, `sudo`, `su`, `login`, `other` |
 | `source.ip` | string | Login + brute-force từ xa + login-after-failures | Remote IP (được xác thực qua `inet_pton`); chuỗi rỗng khi dòng log không có IP (ví dụ `login` nội bộ thất bại) |
 | `source.port` | integer | Login + Login-after-failures | Remote port (0 khi không rõ) |
-| `process.pid` | integer | Tất cả trừ test alert | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
+| `process.pid` | integer | Tất cả trừ test alert và heartbeat | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
 | `process.user.id` | string | Login/Session | UID của tiến trình được PAM xử lý |
-| `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, ...). Vẫn được gửi trong mọi payload |
+| `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, ...). Vẫn được gửi trong mọi payload |
 | `pamsignal.actor` | string | Session opened (nếu có) | Tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó, thường là người đã chạy lệnh (xem lưu ý về `su` ở phần định dạng văn bản chat phía trên). `user.name` vẫn là user của session. Không có mặt khi trùng với `user.name` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), hoặc khi pam_unix không ghi tên |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive` hoặc `unknown` |
 | `pamsignal.attempts` | integer | Brute-force | Số lần thất bại đã vượt ngưỡng |
 | `pamsignal.failures` | integer | Login-after-failures | Độ dài chuỗi lần thất bại xảy ra ngay trước lần đăng nhập thành công |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Cửa sổ thời gian đã cấu hình |
+| `pamsignal.version` | string | Heartbeat | Version của daemon |
+| `pamsignal.stream` | string | Heartbeat | ID ngẫu nhiên của lần khởi động này; giá trị mới nghĩa là daemon vừa restart |
+| `pamsignal.last_sequence` | integer | Heartbeat | `EVENT_SEQUENCE` cuối cùng trong journal đã cấp trong stream này, 0 khi chưa có sự kiện nào |
+| `pamsignal.heartbeat_sec` | integer | Heartbeat | Khoảng thời gian đang áp dụng, để receiver biết khi nào chờ heartbeat tiếp theo |
 | `labels.provider` | string | Tất cả, khi được đặt | Giá trị config `provider` |
 | `labels.service_name` | string | Tất cả, khi được đặt | Giá trị config `service_name` |
 

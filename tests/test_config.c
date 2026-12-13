@@ -49,6 +49,9 @@ static void test_config_defaults(void **state) {
     assert_int_equal(cfg.fail_window_sec, PS_DEFAULT_FAIL_WINDOW_SEC);
     assert_int_equal(cfg.max_tracked_ips, PS_DEFAULT_MAX_TRACKED_IPS);
     assert_int_equal(cfg.alert_cooldown_sec, PS_DEFAULT_ALERT_COOLDOWN_SEC);
+    assert_int_equal(cfg.webhook_heartbeat_sec,
+                     PS_DEFAULT_WEBHOOK_HEARTBEAT_SEC);
+    assert_int_equal(cfg.webhook_heartbeat_post, 0);
 
     // All string fields should be empty
     assert_int_equal(cfg.telegram_bot_token[0], '\0');
@@ -219,6 +222,38 @@ static void test_config_load_boundary_max(void **state) {
     assert_int_equal(cfg.fail_window_sec, 86400);
     assert_int_equal(cfg.max_tracked_ips, 100000);
     assert_int_equal(cfg.alert_cooldown_sec, 86400);
+    cleanup_tmp();
+}
+
+// webhook_heartbeat_sec: 0 turns heartbeats off, up to one a day.
+static void test_config_heartbeat_range(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    write_tmp_config("webhook_heartbeat_sec = 0\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.webhook_heartbeat_sec, 0);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_sec = 86400\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.webhook_heartbeat_sec, 86400);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_sec = 86401\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_sec = -1\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_post = 1\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.webhook_heartbeat_post, 1);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_post = 2\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
     cleanup_tmp();
 }
 
@@ -1259,6 +1294,7 @@ int main(void) {
         cmocka_unit_test(test_config_load_whitespace_all_kinds),
         cmocka_unit_test(test_config_load_boundary_min),
         cmocka_unit_test(test_config_load_boundary_max),
+        cmocka_unit_test(test_config_heartbeat_range),
         cmocka_unit_test(test_config_load_out_of_range_high),
         cmocka_unit_test(test_config_load_out_of_range_low),
         cmocka_unit_test(test_config_load_negative_value),
