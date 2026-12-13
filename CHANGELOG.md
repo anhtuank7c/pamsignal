@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.3 - 2026-12-13
+
+Patch release. 0.8.2 aborted at startup with libsystemd older than 252 (Ubuntu 20.04 and 22.04 when built from source), and its Ubuntu 20.04 `.deb` was not built. Journal files are now opened in a way every supported libsystemd accepts. Packages from the apt and dnf repositories were not affected; upgrading from 0.8.2 changes nothing else.
+
 ### Fixed
 - [x] **0.8.2 aborted at startup with libsystemd older than 252** (seen with 245 on Ubuntu 20.04 and 249 on Ubuntu 22.04; the 0.8.2 Focal `.deb` was not built because its unit tests caught it). The new journal reader opened each file with `sd_journal_open_files_fd()`, and those libsystemd versions abort inside it (`Assertion 'q' failed ... path_hash_func()`), because they look the file up by path and a descriptor has none. Each file is now opened through its `/proc/self/fd` path with `sd_journal_open_files()`, which reopens the same inode, so the `O_NOFOLLOW` and regular-file checks made on the descriptor still hold; the descriptor is closed right after. The daemon and `--diagnose-journal` now stop with an error naming `/proc/self/fd` when it is not available, instead of starting and reading nothing. Unit tests and the whole journal lab pass with libsystemd 245, 249 and 252, and the scan test now checks that a file that fails to open leaves no descriptor behind.
 
