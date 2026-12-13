@@ -30,6 +30,10 @@ typedef struct {
     // or generated layout). Every entry already in it counts as recorded
     // before startup.
     const char *journal_dir;
+    // With journal_dir: read this directory too, as the runtime journal
+    // (/run) next to journal_dir as the persistent one (/var), to replay a
+    // flush from one to the other.
+    const char *runtime_journal_dir;
     // Use this boot ID for the startup gate instead of the detected one.
     const char *boot_id;
     // Use this monotonic start point instead of the current clock.

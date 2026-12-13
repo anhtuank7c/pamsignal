@@ -1120,11 +1120,21 @@ static void ps_daemon_entry(sd_journal *j, void *ctx) {
 //
 // The same entry can sit in two files: journald copies the runtime journal
 // (/run) into the persistent one (/var) when it flushes, keeping the
-// entry's timestamps. A small ring of recently read entries drops such
-// copies, as the merged handle did.
+// entry's boot ID and timestamps but not its cursor (the sequence number ID
+// or the sequence number changes, depending on the systemd version). Within
+// one boot journald never writes an entry to /var that is older than one it
+// already wrote to /run, so an entry in /var from the same boot whose
+// monotonic time is at or before the newest one read from /run is a copy.
+// That rule covers a flush of any size. A small ring of recently read
+// entries also drops copies of the few entries a flush can race with, and
+// copies between two files of one directory (a layout given with
+// --journal-dir).
 
 #define PS_SOURCES_MAX 64
 #define PS_DIRS_MAX    2
+// With two directories: the persistent one first, then the runtime one.
+#define PS_DIR_PERSISTENT 0
+#define PS_DIR_RUNTIME    1
 // User journals may fill all but these slots, so system.journal (sshd and
 // login events) always gets one in each directory, even while a rotated
 // one is still open.
@@ -1184,6 +1194,12 @@ struct ps_journal_watch {
     ps_entry_key_t recent[PS_RECENT_MAX];
     unsigned recent_next;
     unsigned recent_count;
+    // Newest entry read from the runtime directory, for spotting the copies
+    // a flush writes to the persistent one.
+    int have_runtime_mark;
+    sd_id128_t runtime_boot;
+    uint64_t runtime_mono;
+    unsigned long flush_copies; // entries dropped as flush copies
 };
 
 typedef void (*ps_entry_fn_t)(sd_journal *j, void *ctx);
@@ -1273,6 +1289,30 @@ static int ps_recent_seen(ps_journal_watch_t *w, const ps_entry_key_t *k) {
     if (w->recent_count < PS_RECENT_MAX)
         w->recent_count++;
     return 0;
+}
+
+// Returns 1 when k, read from a file in directory dir, is a copy of an
+// entry already read from the runtime directory (see "Journal sources").
+static int ps_flush_copy(const ps_journal_watch_t *w, int dir,
+                         const ps_entry_key_t *k) {
+    return w->dir_count == PS_DIRS_MAX && dir == PS_DIR_PERSISTENT &&
+           w->have_runtime_mark && sd_id128_equal(k->boot, w->runtime_boot) &&
+           k->mono <= w->runtime_mono;
+}
+
+// Moves the runtime mark forward to k when k was read from the runtime
+// directory. The runtime directory is emptied at every boot, so an entry
+// from another boot than the mark's replaces it.
+static void ps_runtime_mark(ps_journal_watch_t *w, int dir,
+                            const ps_entry_key_t *k) {
+    if (w->dir_count != PS_DIRS_MAX || dir != PS_DIR_RUNTIME)
+        return;
+    if (w->have_runtime_mark && sd_id128_equal(k->boot, w->runtime_boot) &&
+        k->mono <= w->runtime_mono)
+        return;
+    w->have_runtime_mark = 1;
+    w->runtime_boot = k->boot;
+    w->runtime_mono = k->mono;
 }
 
 // Returns 1 when a warning limited by *last may be logged now (at most
@@ -1371,8 +1411,13 @@ static void ps_source_drain(ps_journal_watch_t *w, ps_source_t *s,
         if (ps_entry_exe_trusted(s->j) && ps_entry_key(s->j, &key) == 0) {
             key.dev = s->dev;
             key.ino = s->ino;
+            if (ps_flush_copy(w, s->dir, &key)) {
+                w->flush_copies++;
+                continue;
+            }
             if (ps_recent_seen(w, &key))
                 continue;
+            ps_runtime_mark(w, s->dir, &key);
         }
         fn(s->j, ctx);
     }
@@ -1620,7 +1665,10 @@ static void ps_mask_machine_id(const char *path, char *buf, size_t size) {
     buf[o] = '\0';
 }
 
-static int ps_watch_new(ps_journal_watch_t **out, const char *dir, int quiet) {
+// dir: read this directory instead of the local journal; runtime_dir (only
+// with dir) is then the runtime directory and dir the persistent one.
+static int ps_watch_new(ps_journal_watch_t **out, const char *dir,
+                        const char *runtime_dir, int quiet) {
     ps_journal_watch_t *w = calloc(1, sizeof(*w));
     if (!w)
         return -ENOMEM;
@@ -1636,6 +1684,17 @@ static int ps_watch_new(ps_journal_watch_t **out, const char *dir, int quiet) {
         }
         ps_mask_machine_id(w->dirs[0], w->labels[0], PS_PATH_MAX);
         w->dir_count = 1;
+        if (runtime_dir) {
+            n = snprintf(w->dirs[PS_DIR_RUNTIME], PS_PATH_MAX, "%s",
+                         runtime_dir);
+            if (n <= 0 || n >= PS_PATH_MAX) {
+                free(w);
+                return -ENAMETOOLONG;
+            }
+            ps_mask_machine_id(w->dirs[PS_DIR_RUNTIME],
+                               w->labels[PS_DIR_RUNTIME], PS_PATH_MAX);
+            w->dir_count = PS_DIRS_MAX;
+        }
     } else {
         sd_id128_t machine;
         char id[SD_ID128_STRING_MAX];
@@ -1695,7 +1754,7 @@ int ps_journal_watch_init(ps_journal_watch_t **w) {
         return PS_ERR_JOURNAL;
     }
 
-    r = ps_watch_new(w, NULL, 0);
+    r = ps_watch_new(w, NULL, NULL, 0);
     if (r < 0) {
         sd_journal_print(LOG_ERR,
                          "pamsignal: cannot locate the journal "
@@ -2010,6 +2069,15 @@ int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
     if (opts->journal_dir)
         ps_mask_machine_id(opts->journal_dir, journal, sizeof(journal));
     fprintf(out, "journal: %s\n", journal);
+    if (opts->runtime_journal_dir) {
+        if (!opts->journal_dir) {
+            fprintf(out, "error: a runtime journal directory needs a "
+                         "journal directory\n");
+            return 1;
+        }
+        ps_mask_machine_id(opts->runtime_journal_dir, journal, sizeof(journal));
+        fprintf(out, "journal.runtime: %s\n", journal);
+    }
     fprintf(out, "clock.realtime: %s (%" PRIu64 " usec)\n", when, now_rt);
     fprintf(out, "clock.monotonic_usec: %" PRIu64 "\n",
             ps_clock_usec(CLOCK_MONOTONIC));
@@ -2072,8 +2140,11 @@ int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
         fprintf(out, "gate.run_start: unreadable\n");
     }
 
-    if (opts->journal_dir) {
-        DIR *probe = opendir(opts->journal_dir);
+    const char *given[] = {opts->journal_dir, opts->runtime_journal_dir};
+    for (size_t i = 0; i < sizeof(given) / sizeof(given[0]); i++) {
+        if (!given[i])
+            continue;
+        DIR *probe = opendir(given[i]);
         if (!probe) {
             fprintf(out, "error: cannot open journal directory: %s\n",
                     strerror(errno));
@@ -2091,7 +2162,7 @@ int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
     }
 
     ps_journal_watch_t *w = NULL;
-    r = ps_watch_new(&w, opts->journal_dir, 1);
+    r = ps_watch_new(&w, opts->journal_dir, opts->runtime_journal_dir, 1);
     if (r < 0) {
         fprintf(out, "error: cannot locate the journal: %s\n", strerror(-r));
         return 1;
@@ -2125,6 +2196,7 @@ int ps_journal_diagnose(const ps_diagnose_opts_t *opts, FILE *out) {
         fprintf(out, "follow.events: %lu\n", follow.events);
         fprintf(out, "follow.files_read: %d\n", w->source_count);
     }
+    fprintf(out, "skipped_flush_copies: %lu\n", w->flush_copies);
 
     int rc = 0;
     if (walk.passed_old > 0) {

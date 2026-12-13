@@ -223,7 +223,7 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Use alternative config file path |
 | `--check-config` | `-t` | Validate the config file, print enabled channels, exit (0 = valid). Refuses to run as root |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit (0 = all delivered). Refuses to run as root |
-| `--diagnose-journal` | | Rehearse startup against the journal and print which files would be read and what the first read returns, metadata only (0 = nothing old, 3 = old entries would be read). `--follow SECONDS` keeps reading and counts new entries. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` and `--start-realtime USEC` replay a captured layout. Refuses to run as root |
+| `--diagnose-journal` | | Rehearse startup against the journal and print which files would be read and what the first read returns, metadata only (0 = nothing old, 3 = old entries would be read). `--follow SECONDS` keeps reading and counts new entries. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` and `--start-realtime USEC` replay a captured layout; `--runtime-journal-dir PATH` adds a runtime directory next to it, to replay a flush from `/run` to `/var`. Refuses to run as root |
 | `--version` | `-V` | Print version and exit |
 | `--help` | `-h` | Print usage and exit |
 
