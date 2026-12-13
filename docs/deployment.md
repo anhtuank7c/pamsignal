@@ -159,6 +159,44 @@ sudo systemctl reload pamsignal
 
 This sends SIGHUP: no downtime, no restart. The daemon loads the file into a temporary copy and swaps it in only if it is valid; otherwise it logs `pamsignal: config reload failed, keeping current config` and keeps running with the old settings. A successful reload keeps the brute-force failure counters and cooldowns (the table is only trimmed if `max_tracked_ips` shrinks). Run `--check-config` first to see why a file is rejected.
 
+## Reliable webhook delivery
+
+By default the daemon posts to `webhook_url` fire-and-forget, so an event is lost when the receiver is unreachable. With `webhook_delivery = journal` a second unit, `pamsignal-forward.service`, reads the daemon's events back from the journal and retries each one until the receiver accepts it ([Configuration → Webhook delivery](configuration.md#webhook-delivery)). The packages install that unit disabled. To turn it on:
+
+```bash
+# 1. In /etc/pamsignal/pamsignal.conf, next to webhook_url:
+#      webhook_delivery = journal
+sudo -u pamsignal pamsignal --check-config
+sudo systemctl reload pamsignal
+sudo systemctl enable --now pamsignal-forward
+
+# Status and logs of the forwarder
+sudo systemctl status pamsignal-forward
+journalctl -u pamsignal-forward -f
+```
+
+The forwarder logs a warning for every failed attempt (`webhook delivery failed (HTTP 503), retrying event ... in 8 s`), one notice when the receiver is reachable again, and a warning for every payload the receiver refused. Its position in the journal is the cursor file `/var/lib/pamsignal/forward.cursor` (mode `0600`, owned by `pamsignal`). Deleting the file makes the next start send the current boot's events again; receivers that dedupe on `event.id` drop the copies.
+
+### Persistent journal
+
+In this mode the journal is the queue, so it must survive a reboot: journald has to store it in `/var/log/journal`, not only in `/run/log/journal`. `--check-config` warns when `/var/log/journal/<machine-id>` does not exist.
+
+| Distribution | Default journal storage |
+|---|---|
+| Debian 12, 13; Ubuntu 22.04, 24.04 | Persistent (the `systemd` package creates `/var/log/journal`) |
+| AlmaLinux 9, Rocky Linux 9, RHEL 9 | Volatile, unless the image or installer created `/var/log/journal` |
+| Fedora | Not verified yet: check for `/var/log/journal` |
+
+To make a volatile journal persistent:
+
+```bash
+sudo mkdir -p /var/log/journal
+sudo systemd-tmpfiles --create --prefix /var/log/journal
+sudo journalctl --flush
+```
+
+How long an outage the queue can bridge depends on journald's retention (`SystemMaxUse=`, `MaxRetentionSec=`, see [Keep the journal size bounded](#keep-the-journal-size-bounded)). When the entry the forwarder stopped at has been rotated away, it resumes at the oldest entry left and sends a `delivery_gap` event first ([Alerts → Reliable delivery](alerts.md#reliable-delivery-journal-mode)).
+
 ## Stop
 
 ```bash

@@ -159,6 +159,44 @@ sudo systemctl reload pamsignal
 
 Lệnh này gửi SIGHUP: không có downtime, không cần restart. Daemon nạp file vào một bản tạm và chỉ thay thế khi file hợp lệ; nếu không, nó ghi log `pamsignal: config reload failed, keeping current config` và tiếp tục chạy với cấu hình cũ. Một lần reload thành công vẫn giữ các bộ đếm login thất bại và cooldown của brute-force tracker (bảng chỉ bị cắt bớt khi `max_tracked_ips` nhỏ đi). Hãy chạy `--check-config` trước để xem lý do file bị từ chối.
 
+## Gửi webhook tin cậy
+
+Mặc định daemon POST lên `webhook_url` theo kiểu fire-and-forget, nên một sự kiện sẽ mất khi receiver không truy cập được. Với `webhook_delivery = journal`, một unit thứ hai, `pamsignal-forward.service`, đọc lại các sự kiện của daemon từ journal và gửi lại từng sự kiện cho đến khi receiver nhận ([Configuration → Cách gửi webhook](configuration.md#cách-gửi-webhook)). Các gói cài unit này ở trạng thái tắt. Để bật:
+
+```bash
+# 1. Trong /etc/pamsignal/pamsignal.conf, cạnh webhook_url:
+#      webhook_delivery = journal
+sudo -u pamsignal pamsignal --check-config
+sudo systemctl reload pamsignal
+sudo systemctl enable --now pamsignal-forward
+
+# Trạng thái và log của forwarder
+sudo systemctl status pamsignal-forward
+journalctl -u pamsignal-forward -f
+```
+
+Forwarder ghi một cảnh báo cho mỗi lần gửi thất bại (`webhook delivery failed (HTTP 503), retrying event ... in 8 s`), một thông báo khi receiver truy cập được trở lại, và một cảnh báo cho mỗi payload bị receiver từ chối. Vị trí của nó trong journal là file cursor `/var/lib/pamsignal/forward.cursor` (mode `0600`, thuộc `pamsignal`). Xóa file này thì lần khởi động sau sẽ gửi lại các sự kiện của boot hiện tại; receiver chống trùng theo `event.id` sẽ bỏ các bản sao.
+
+### Journal lưu bền vững
+
+Ở chế độ này journal chính là hàng đợi, nên nó phải còn sau khi reboot: journald phải lưu nó trong `/var/log/journal`, không chỉ trong `/run/log/journal`. `--check-config` cảnh báo khi `/var/log/journal/<machine-id>` không tồn tại.
+
+| Bản phân phối | Cách lưu journal mặc định |
+|---|---|
+| Debian 12, 13; Ubuntu 22.04, 24.04 | Persistent (gói `systemd` tạo `/var/log/journal`) |
+| AlmaLinux 9, Rocky Linux 9, RHEL 9 | Volatile, trừ khi image hoặc trình cài đặt đã tạo `/var/log/journal` |
+| Fedora | Chưa kiểm tra: hãy xem có `/var/log/journal` không |
+
+Để chuyển journal volatile sang persistent:
+
+```bash
+sudo mkdir -p /var/log/journal
+sudo systemd-tmpfiles --create --prefix /var/log/journal
+sudo journalctl --flush
+```
+
+Hàng đợi chịu được một lần gián đoạn dài bao lâu tùy vào thời gian lưu giữ của journald (`SystemMaxUse=`, `MaxRetentionSec=`, xem [Giới hạn dung lượng journal](#giới-hạn-dung-lượng-journal)). Khi entry mà forwarder dừng lại đã bị rotate mất, nó tiếp tục từ entry cũ nhất còn lại và gửi trước một sự kiện `delivery_gap` ([Alerts → Gửi tin cậy](alerts.md#gửi-tin-cậy-chế-độ-journal)).
+
 ## Dừng
 
 ```bash

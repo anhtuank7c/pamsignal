@@ -268,6 +268,38 @@ and the
 .I docs/alerts.md
 file in the source tree for the exact payload shape.
 
+.TP
+.B webhook_delivery
+Who posts to
+.BR webhook_url .
+.B direct
+(the default): the daemon, fire-and-forget like the chat channels; a
+failed post is lost.
+.BR journal :
+the daemon stops posting to the webhook and the journal forwarder
+.RB ( "pamsignal \-\-forward" ,
+unit
+.BR pamsignal\-forward.service ,
+shipped disabled) posts the daemon's journal entries one at a time and
+retries until each is delivered. In this mode the webhook receives every
+event, detection and heartbeat;
+.B enable_notification_type
+and
+.B alert_cooldown_sec
+apply to chat channels only. Payloads gain
+.B event.sequence
+and
+.BR pamsignal.stream .
+Needs a persistent journal
+.RI ( /var/log/journal );
+.B \-\-check\-config
+warns when it is missing.
+Values:
+.BR direct ,
+.BR journal .
+Default:
+.BR direct .
+
 .SH CUSTOM WEBHOOK AUTHENTICATION (OPTIONAL)
 Two independent mechanisms may be used with
 .BR webhook_url .
@@ -318,7 +350,9 @@ Range: 0\(en86400. Default: 300.
 as ECS JSON
 .RB ( event.kind " state, " event.action " heartbeat),"
 with the stream ID, the last event sequence number and the interval.
-Off by default, so existing receivers see no new payloads.
+Off by default, so existing receivers see no new payloads. With
+.B webhook_delivery = journal
+the forwarder delivers every heartbeat whatever this key says.
 Range: 0\(en1. Default: 0.
 
 .SH RELOAD

@@ -587,6 +587,11 @@ jobs:
           # ExecStart resolved by meson configure_file at build time
           grep -q '^ExecStart=/usr/bin/pamsignal' \
             /usr/lib/systemd/system/pamsignal.service
+          # The forwarder unit ships too, disabled and not running.
+          grep -q '^ExecStart=/usr/bin/pamsignal --forward' \
+            /usr/lib/systemd/system/pamsignal-forward.service
+          [ "$(systemctl is-enabled pamsignal-forward.service || true)" = "disabled" ]
+          ! systemctl is-active --quiet pamsignal-forward.service
           # Config perms set by postinst
           perms=$(stat -c '%U:%G %a' /etc/pamsignal/pamsignal.conf)
           echo "Config perms: $perms"
@@ -614,6 +619,8 @@ jobs:
           # ProtectSystem=strict, MemoryDenyWriteExecute, etc., each worth
           # 5+ internal points).
           sudo systemd-analyze security --threshold=20 pamsignal.service
+          # The forwarder unit carries the same hardening.
+          sudo systemd-analyze security --threshold=20 pamsignal-forward.service
 
       - name: Generate trusted self-signed cert for localhost
         run: |
@@ -1079,6 +1086,8 @@ jobs:
           # ExecStart was filled by meson configure_file at build time
           # and points at the same path the package installed.
           grep -q "^ExecStart=$binpath" /usr/lib/systemd/system/pamsignal.service
+          grep -q "^ExecStart=$binpath --forward" \
+            /usr/lib/systemd/system/pamsignal-forward.service
           # System user created by %pre
           getent passwd pamsignal
           # Config perms set by %post

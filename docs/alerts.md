@@ -353,7 +353,7 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 }
 ```
 
-**Heartbeat** (only with `webhook_heartbeat_post = 1`; not an authentication event):
+**Heartbeat** (with `webhook_delivery = journal`, or with `webhook_heartbeat_post = 1`; not an authentication event):
 
 ```json
 {
@@ -387,7 +387,7 @@ Every payload gets the same `labels` object when `provider` or `service_name` is
 | Content-Type | `application/json` |
 | Scheme | HTTPS only: `webhook_url` must start with `https://`, and curl runs with `--proto =https --proto-redir =https` |
 | Timeout | 10 seconds (`--max-time 10`) |
-| Response | Not checked. Delivery is fire-and-forget, so a non-2xx status is not logged. `pamsignal --test-alert` does check it (curl `-f`) and reports each channel as `ok` or `FAILED` |
+| Response | `webhook_delivery = direct`: not checked. Delivery is fire-and-forget, so a non-2xx status is not logged. `pamsignal --test-alert` does check it (curl `-f`) and reports each channel as `ok` or `FAILED`. `webhook_delivery = journal`: the forwarder reads the status and retries; see [Reliable delivery](#reliable-delivery-journal-mode) |
 
 **Authentication (optional):**
 
@@ -446,15 +446,55 @@ mTLS combines additively with `webhook_auth_header`. Operators with receivers li
 | `brute_force_detected` | `BRUTE_FORCE_DETECTED` | Failed attempts from one IP **or** from one local actor (sudo/su) exceeded the threshold within the window | 8 (alert) | `brute_force` |
 | `login_after_failures` | `LOGIN_AFTER_FAILURES` | A login succeeds from an IP with at least `success_after_fail_threshold` recent failures: a likely guessed password | 9 (critical) | `login_after_failures` |
 
-The last column is the token to list in `enable_notification_type` to receive that category as a chat alert. The default (`all`, or the key omitted) enables every category. The filter gates both chat and custom-webhook dispatch; `journalctl -t pamsignal` records every event regardless. See [Configuration → Notification-type filter](./configuration.md#notification-type-filter) for the full reference.
+The last column is the token to list in `enable_notification_type` to receive that category as a chat alert. The default (`all`, or the key omitted) enables every category. The filter gates chat dispatch and, in the default `direct` delivery mode, the custom webhook; `journalctl -t pamsignal` records every event regardless. With `webhook_delivery = journal` the webhook receives every event in this table, including the sudo/su failures that never alert in chat. See [Configuration → Notification-type filter](./configuration.md#notification-type-filter) for the full reference.
 
 `pamsignal --test-alert` sends one extra payload that is not a detection: `event.action` = `test_alert`, `event.category` = `["configuration"]`, `pamsignal.event_type` = `TEST_ALERT`, severity 3, with only `@timestamp`, `event.*`, `host.hostname` and any `labels` (see the example above). Receivers can ignore it or use it as a connectivity check.
 
-With `webhook_heartbeat_post = 1` the daemon also posts a heartbeat right after it starts and then every `webhook_heartbeat_sec` seconds (see [Configuration → Heartbeat](./configuration.md#heartbeat)). It is off by default, so existing receivers see no new payloads. A heartbeat has `event.kind` = `state` and `event.action` = `heartbeat`, and no `user`, `source`, `process`, `event.outcome` or `event.severity`. Store it apart from the event timeline. It answers two questions:
+With `webhook_heartbeat_post = 1` the daemon also posts a heartbeat right after it starts and then every `webhook_heartbeat_sec` seconds (see [Configuration → Heartbeat](./configuration.md#heartbeat)). It is off by default, so existing receivers see no new payloads. With `webhook_delivery = journal` the forwarder delivers every heartbeat instead, with its backlog added. A heartbeat has `event.kind` = `state` and `event.action` = `heartbeat`, and no `user`, `source`, `process`, `event.outcome` or `event.severity`. Store it apart from the event timeline. It answers two questions:
 - **Is the host still reporting?** No heartbeat for more than two intervals means the daemon, the host or the network path is down; heartbeats without events mean a quiet host.
-- **Did events go missing?** `pamsignal.last_sequence` is the last journal `EVENT_SEQUENCE` of this daemon start (`pamsignal.stream`). The webhook payloads do not carry the sequence yet (the journal forwarder will add it), so for now compare it with the journal, not with what the receiver stored.
+- **Did events go missing?** `pamsignal.last_sequence` is the last journal `EVENT_SEQUENCE` of this daemon start (`pamsignal.stream`). With `webhook_delivery = journal` every event carries its `event.sequence`, so compare the two (see [Reliable delivery](#reliable-delivery-journal-mode)). In `direct` mode the payloads carry no sequence; compare with the journal instead.
 
 A heartbeat is never sent to chat channels, and `enable_notification_type` and `alert_cooldown_sec` do not apply to it.
+
+### Reliable delivery (journal mode)
+
+With `webhook_delivery = journal` the webhook is fed by the journal forwarder, `pamsignal-forward.service` (see [Configuration → Webhook delivery](./configuration.md#webhook-delivery)). It posts one entry at a time, waits for the answer and retries until the receiver accepts it, so a receiver that is down, restarting or overloaded loses nothing: it gets the backlog, in order, when it comes back. The payloads are the ones above, with these additions:
+
+- **`event.sequence`**: the event's number in its stream, `1`, `2`, `3`, ... Heartbeats and `delivery_gap` have none.
+- **`pamsignal.stream`**: the random ID of the daemon start that wrote the event. A new value means the daemon restarted, and its sequence starts again at `1`.
+- **`pamsignal.forwarder`** (heartbeats only): `backlog`, the number of entries waiting behind this heartbeat (counted up to 10000), and `oldest_age_sec`, how long ago this heartbeat was written. A large age means the forwarder is catching up after an outage.
+
+What a receiver should do:
+
+1. **Dedupe on `(host.hostname, event.id)`.** Delivery is at least once: an entry is sent again when the forwarder stops between the receiver's answer and saving its position. Answer `2xx` for a duplicate too.
+2. **Track sequences per `(host.hostname, pamsignal.stream)`.** Sequence 41 followed by 44 in one stream means two events are missing. A heartbeat's `pamsignal.last_sequence` above the highest sequence received means events are missing at the end of the stream.
+3. **Watch heartbeats.** No heartbeat for more than two `pamsignal.heartbeat_sec` intervals: the daemon, the forwarder, the host or the network path is down.
+4. **Answer with the status that says what happened.** `2xx` means stored. `400`, `413`, `415` or `422` means "this payload is wrong, never send it again": the forwarder logs a warning and moves on. Any other status, `401`, `403`, `404`, `429` and `5xx` included, makes the forwarder retry the same payload (1 s, doubling to 5 minutes, or after `Retry-After` seconds), and the entries behind it wait.
+
+When the journal no longer holds the entry the forwarder stopped at (journald rotated or vacuumed it during a long outage, or a volatile journal was lost on reboot), the forwarder resumes at the oldest entry still available and first sends a `delivery_gap` event:
+
+```json
+{
+  "@timestamp": "2026-03-29T15:02:11+0000",
+  "event": {
+    "id": "gap-0b4c2f1e9a8d4c7b6e5f4a3b2c1d0e9f-00000000000004d2",
+    "action": "delivery_gap",
+    "category": ["process"],
+    "kind": "state",
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "pamsignal": {
+    "event_type": "DELIVERY_GAP",
+    "reason": "cursor_vacuumed",
+    "after": "2026-03-27T09:14:05+0000",
+    "until": "2026-03-29T06:00:12+0000"
+  }
+}
+```
+
+`after` is when the last delivered entry was written and `until` is when the oldest entry still in the journal was written: events between the two may be lost. The sequence numbers show exactly which ones. `reason` is `cursor_vacuumed`, or `cursor_unreadable` when the saved position itself could not be read (then `after` is absent and the forwarder restarts at the current boot).
 
 ### Field reference (ECS webhook JSON)
 
@@ -462,31 +502,37 @@ A heartbeat is never sent to chat channels, and `enable_notification_type` and `
 |---|---|---|---|
 | `@timestamp` | string | All | ISO 8601 with timezone offset |
 | `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force) or `-laf` (login after failures). Matches the `EVENT_ID` journal field |
-| `event.action` | string | All | One of the values in the table above, `test_alert`, or `heartbeat` |
-| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat only `"process"` |
-| `event.kind` | string | All | `"event"` for observations and the test alert, `"alert"` for brute-force and login-after-failures, `"state"` for the heartbeat |
-| `event.outcome` | string | All except heartbeat | `"success"`, `"failure"`, or `"unknown"` (brute-force) |
-| `event.severity` | integer | All except heartbeat | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
+| `event.sequence` | integer | Journal mode: all except heartbeat and `delivery_gap` | Number of the event in its stream (`pamsignal.stream`), from 1. Matches the `EVENT_SEQUENCE` journal field |
+| `event.action` | string | All | One of the values in the table above, `test_alert`, `heartbeat`, or `delivery_gap` |
+| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat and `delivery_gap` only `"process"` |
+| `event.kind` | string | All | `"event"` for observations and the test alert, `"alert"` for brute-force and login-after-failures, `"state"` for the heartbeat and `delivery_gap` |
+| `event.outcome` | string | All except heartbeat and `delivery_gap` | `"success"`, `"failure"`, or `"unknown"` (brute-force) |
+| `event.severity` | integer | All except heartbeat and `delivery_gap` | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | All | Always `"pamsignal"` |
 | `event.dataset` | string | All | Always `"pamsignal.events"` |
 | `host.hostname` | string | All | Server hostname |
-| `user.name` | string | All except test alert and heartbeat | Username from the PAM message; for local brute-force, the actor |
+| `user.name` | string | All except test alert, heartbeat and `delivery_gap` | Username from the PAM message; for local brute-force, the actor |
 | `user.target.name` | string | Local brute-force | The account the actor tried to become |
 | `service.name` | string | Login, session, local brute-force, login-after-failures | PAM service: `sshd`, `sudo`, `su`, `login`, `other` |
 | `source.ip` | string | Login + remote brute-force + login-after-failures | Remote IP (validated via `inet_pton`); empty string when the log line had none (e.g. a local `login` failure) |
 | `source.port` | integer | Login + Login-after-failures | Remote port (0 when unknown) |
-| `process.pid` | integer | All except test alert and heartbeat | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
+| `process.pid` | integer | All except test alert, heartbeat and `delivery_gap` | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
 | `process.user.id` | string | Login/Session | UID of the PAM-handled process |
-| `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, ...). Still sent in every payload |
+| `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Still sent in every payload |
 | `pamsignal.actor` | string | Session opened (when known) | Account that logged in to the session `sudo`/`su` ran from, usually who ran it (see the chat text format above for the `su` caveat). `user.name` stays the session's user. Absent when it equals `user.name` (an SSH login), for a console login (`LOGIN`), or when pam_unix logs no name |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive`, or `unknown` |
 | `pamsignal.attempts` | integer | Brute-force | Number of failed attempts that breached the threshold |
 | `pamsignal.failures` | integer | Login-after-failures | Length of the run of failed attempts that preceded the successful login |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Configured time window |
 | `pamsignal.version` | string | Heartbeat | Daemon version |
-| `pamsignal.stream` | string | Heartbeat | Random ID of this daemon start; a new value means the daemon restarted |
+| `pamsignal.stream` | string | Heartbeat; journal mode: all except `delivery_gap` | Random ID of the daemon start that wrote the event; a new value means the daemon restarted |
 | `pamsignal.last_sequence` | integer | Heartbeat | Last journal `EVENT_SEQUENCE` handed out in this stream, 0 before the first event |
 | `pamsignal.heartbeat_sec` | integer | Heartbeat | Interval in force, so the receiver knows when to expect the next heartbeat |
+| `pamsignal.forwarder.backlog` | integer | Heartbeat, journal mode | Entries waiting behind this heartbeat when it was sent, counted up to 10000 |
+| `pamsignal.forwarder.oldest_age_sec` | integer | Heartbeat, journal mode | Seconds since this heartbeat was written; how far behind the forwarder is |
+| `pamsignal.reason` | string | `delivery_gap` | `cursor_vacuumed` or `cursor_unreadable` |
+| `pamsignal.after` | string | `delivery_gap`, when known | ISO 8601 time of the last delivered entry |
+| `pamsignal.until` | string | `delivery_gap`, when known | ISO 8601 time of the oldest entry still in the journal |
 | `labels.provider` | string | All, when set | The `provider` config value |
 | `labels.service_name` | string | All, when set | The `service_name` config value |
 

@@ -45,6 +45,15 @@ typedef enum {
     PS_MESSAGE_STYLE_PRETTY
 } ps_message_style_t;
 
+// How the custom webhook is fed (docs/adr/0001-reliable-webhook-delivery.md).
+typedef enum {
+    // The daemon posts each alert itself, fire-and-forget (default).
+    PS_WEBHOOK_DIRECT,
+    // The daemon only writes the journal; pamsignal --forward reads it and
+    // posts every event with retries.
+    PS_WEBHOOK_JOURNAL
+} ps_webhook_delivery_t;
+
 // One trusted_sources entry: an IPv4 or IPv6 network in CIDR form. addr holds
 // the network-order address bytes (4 used for AF_INET, 16 for AF_INET6).
 typedef struct {
@@ -94,6 +103,9 @@ typedef struct {
     int webhook_heartbeat_sec; // 0..86400
     // 1: also post each heartbeat to webhook_url. Default 0.
     int webhook_heartbeat_post; // 0..1
+
+    // Who posts to webhook_url. Default PS_WEBHOOK_DIRECT.
+    ps_webhook_delivery_t webhook_delivery;
 
     // Chat-dispatch filter (bitmask of PS_NOTIFY_*). Default PS_NOTIFY_ALL.
     unsigned int enable_notification_type;

@@ -353,7 +353,7 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 }
 ```
 
-**Heartbeat** (chỉ khi `webhook_heartbeat_post = 1`; không phải sự kiện xác thực):
+**Heartbeat** (khi `webhook_delivery = journal`, hoặc khi `webhook_heartbeat_post = 1`; không phải sự kiện xác thực):
 
 ```json
 {
@@ -387,7 +387,7 @@ Mọi payload đều có cùng object `labels` khi `provider` hoặc `service_na
 | Content-Type | `application/json` |
 | Scheme | Chỉ HTTPS: `webhook_url` phải bắt đầu bằng `https://`, và curl chạy với `--proto =https --proto-redir =https` |
 | Timeout | 10 giây (`--max-time 10`) |
-| Response | Không được kiểm tra. Việc gửi là fire-and-forget nên status non-2xx không được ghi log. `pamsignal --test-alert` thì có kiểm tra (curl `-f`) và báo từng kênh là `ok` hoặc `FAILED` |
+| Response | `webhook_delivery = direct`: không được kiểm tra. Việc gửi là fire-and-forget nên status non-2xx không được ghi log. `pamsignal --test-alert` thì có kiểm tra (curl `-f`) và báo từng kênh là `ok` hoặc `FAILED`. `webhook_delivery = journal`: forwarder đọc status và gửi lại; xem [Gửi tin cậy](#gửi-tin-cậy-chế-độ-journal) |
 
 **Xác thực (tùy chọn):**
 
@@ -446,15 +446,55 @@ mTLS kết hợp cộng thêm với `webhook_auth_header`. Các operator có rec
 | `brute_force_detected` | `BRUTE_FORCE_DETECTED` | Số lần thất bại từ một IP **hoặc** từ một actor nội bộ (sudo/su) vượt ngưỡng trong cửa sổ thời gian | 8 (alert) | `brute_force` |
 | `login_after_failures` | `LOGIN_AFTER_FAILURES` | Một lần đăng nhập thành công từ IP có ít nhất `success_after_fail_threshold` lần thất bại gần đây: nhiều khả năng mật khẩu đã bị đoán trúng | 9 (critical) | `login_after_failures` |
 
-Cột cuối cùng là token cần liệt kê trong `enable_notification_type` để nhận loại sự kiện đó dưới dạng cảnh báo chat. Mặc định (`all`, hoặc bỏ qua key) bật mọi loại. Bộ lọc kiểm soát cả việc gửi chat lẫn custom webhook; `journalctl -t pamsignal` ghi lại mọi sự kiện bất kể cài đặt. Xem [Configuration → Bộ lọc loại thông báo](./configuration.md#bộ-lọc-loại-thông-báo) để biết tham chiếu đầy đủ.
+Cột cuối cùng là token cần liệt kê trong `enable_notification_type` để nhận loại sự kiện đó dưới dạng cảnh báo chat. Mặc định (`all`, hoặc bỏ qua key) bật mọi loại. Bộ lọc kiểm soát việc gửi chat và, ở chế độ gửi mặc định `direct`, cả custom webhook; `journalctl -t pamsignal` ghi lại mọi sự kiện bất kể cài đặt. Với `webhook_delivery = journal`, webhook nhận mọi sự kiện trong bảng này, kể cả những lần sudo/su thất bại vốn không bao giờ báo qua chat. Xem [Configuration → Bộ lọc loại thông báo](./configuration.md#bộ-lọc-loại-thông-báo) để biết tham chiếu đầy đủ.
 
 `pamsignal --test-alert` gửi thêm một payload không phải là phát hiện: `event.action` = `test_alert`, `event.category` = `["configuration"]`, `pamsignal.event_type` = `TEST_ALERT`, severity 3, chỉ gồm `@timestamp`, `event.*`, `host.hostname` và `labels` (nếu có) (xem ví dụ ở trên). Receiver có thể bỏ qua hoặc dùng nó để kiểm tra kết nối.
 
-Với `webhook_heartbeat_post = 1`, daemon cũng POST một heartbeat ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây (xem [Cấu hình → Heartbeat](./configuration.md#heartbeat)). Tùy chọn này mặc định tắt, nên receiver hiện có không nhận thêm payload nào. Heartbeat có `event.kind` = `state` và `event.action` = `heartbeat`, và không có `user`, `source`, `process`, `event.outcome` hay `event.severity`. Hãy lưu nó tách khỏi timeline sự kiện. Nó trả lời hai câu hỏi:
+Với `webhook_heartbeat_post = 1`, daemon cũng POST một heartbeat ngay sau khi khởi động, rồi cứ mỗi `webhook_heartbeat_sec` giây (xem [Cấu hình → Heartbeat](./configuration.md#heartbeat)). Tùy chọn này mặc định tắt, nên receiver hiện có không nhận thêm payload nào. Với `webhook_delivery = journal`, forwarder gửi mọi heartbeat thay cho daemon, kèm thêm backlog của nó. Heartbeat có `event.kind` = `state` và `event.action` = `heartbeat`, và không có `user`, `source`, `process`, `event.outcome` hay `event.severity`. Hãy lưu nó tách khỏi timeline sự kiện. Nó trả lời hai câu hỏi:
 - **Máy còn báo về không?** Không có heartbeat quá hai chu kỳ nghĩa là daemon, máy hoặc đường mạng đã ngừng; có heartbeat mà không có sự kiện nghĩa là máy đang yên tĩnh.
-- **Có sự kiện bị mất không?** `pamsignal.last_sequence` là `EVENT_SEQUENCE` cuối cùng trong journal của lần khởi động này (`pamsignal.stream`). Payload webhook hiện chưa mang sequence (forwarder đọc journal sẽ thêm vào), nên tạm thời hãy so nó với journal, không phải với những gì receiver đã lưu.
+- **Có sự kiện bị mất không?** `pamsignal.last_sequence` là `EVENT_SEQUENCE` cuối cùng trong journal của lần khởi động này (`pamsignal.stream`). Với `webhook_delivery = journal`, mọi sự kiện mang `event.sequence` của nó, nên hãy so hai giá trị này (xem [Gửi tin cậy](#gửi-tin-cậy-chế-độ-journal)). Ở chế độ `direct` payload không mang sequence; khi đó hãy so với journal.
 
 Heartbeat không bao giờ được gửi lên kênh chat, và `enable_notification_type` cùng `alert_cooldown_sec` không áp dụng cho nó.
+
+### Gửi tin cậy (chế độ journal)
+
+Với `webhook_delivery = journal`, webhook được journal forwarder `pamsignal-forward.service` cấp dữ liệu (xem [Configuration → Cách gửi webhook](./configuration.md#cách-gửi-webhook)). Nó POST từng entry một, chờ câu trả lời và gửi lại cho đến khi receiver nhận, nên một receiver đang sập, đang restart hay quá tải không mất gì: khi quay lại, nó nhận phần tồn đọng theo đúng thứ tự. Payload giống các payload ở trên, cộng thêm:
+
+- **`event.sequence`**: số thứ tự của sự kiện trong stream của nó, `1`, `2`, `3`, ... Heartbeat và `delivery_gap` không có.
+- **`pamsignal.stream`**: ID ngẫu nhiên của lần khởi động daemon đã ghi sự kiện. Giá trị mới nghĩa là daemon vừa restart, và sequence của nó bắt đầu lại từ `1`.
+- **`pamsignal.forwarder`** (chỉ ở heartbeat): `backlog`, số entry đang chờ phía sau heartbeat này (đếm tới 10000), và `oldest_age_sec`, heartbeat này đã được ghi cách đây bao lâu. Tuổi lớn nghĩa là forwarder đang đuổi theo sau một lần gián đoạn.
+
+Receiver nên làm gì:
+
+1. **Chống trùng theo `(host.hostname, event.id)`.** Việc gửi đảm bảo ít nhất một lần: một entry được gửi lại khi forwarder dừng giữa lúc receiver trả lời và lúc lưu vị trí. Với bản trùng cũng hãy trả `2xx`.
+2. **Theo dõi sequence theo `(host.hostname, pamsignal.stream)`.** Sequence 41 rồi tới 44 trong cùng một stream nghĩa là thiếu hai sự kiện. `pamsignal.last_sequence` của một heartbeat lớn hơn sequence cao nhất đã nhận nghĩa là thiếu sự kiện ở cuối stream.
+3. **Theo dõi heartbeat.** Không có heartbeat trong hơn hai khoảng `pamsignal.heartbeat_sec`: daemon, forwarder, host hoặc đường mạng đang có vấn đề.
+4. **Trả về status nói đúng chuyện đã xảy ra.** `2xx` nghĩa là đã lưu. `400`, `413`, `415` hoặc `422` nghĩa là "payload này sai, đừng bao giờ gửi lại": forwarder ghi một cảnh báo và đi tiếp. Mọi status khác, kể cả `401`, `403`, `404`, `429` và `5xx`, khiến forwarder gửi lại đúng payload đó (1 giây, nhân đôi tới 5 phút, hoặc sau `Retry-After` giây), và các entry phía sau phải chờ.
+
+Khi journal không còn giữ entry mà forwarder đã dừng lại (journald đã rotate hoặc vacuum nó trong một lần gián đoạn dài, hoặc journal volatile đã mất khi reboot), forwarder tiếp tục từ entry cũ nhất còn lại và gửi trước một sự kiện `delivery_gap`:
+
+```json
+{
+  "@timestamp": "2026-03-29T15:02:11+0000",
+  "event": {
+    "id": "gap-0b4c2f1e9a8d4c7b6e5f4a3b2c1d0e9f-00000000000004d2",
+    "action": "delivery_gap",
+    "category": ["process"],
+    "kind": "state",
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "pamsignal": {
+    "event_type": "DELIVERY_GAP",
+    "reason": "cursor_vacuumed",
+    "after": "2026-03-27T09:14:05+0000",
+    "until": "2026-03-29T06:00:12+0000"
+  }
+}
+```
+
+`after` là thời điểm entry cuối cùng đã gửi xong được ghi, còn `until` là thời điểm entry cũ nhất còn trong journal được ghi: các sự kiện nằm giữa hai mốc này có thể đã mất. Sequence number cho biết chính xác là những sự kiện nào. `reason` là `cursor_vacuumed`, hoặc `cursor_unreadable` khi chính vị trí đã lưu không đọc được (khi đó không có `after` và forwarder bắt đầu lại từ boot hiện tại).
 
 ### Tham chiếu trường (ECS webhook JSON)
 
@@ -462,31 +502,37 @@ Heartbeat không bao giờ được gửi lên kênh chat, và `enable_notificat
 |---|---|---|---|
 | `@timestamp` | string | Tất cả | ISO 8601 với timezone offset |
 | `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại). Trùng với trường journal `EVENT_ID` |
-| `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, `test_alert`, hoặc `heartbeat` |
-| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat chỉ có `"process"` |
-| `event.kind` | string | Tất cả | `"event"` cho quan sát và test alert, `"alert"` cho brute-force và login-after-failures, `"state"` cho heartbeat |
-| `event.outcome` | string | Tất cả trừ heartbeat | `"success"`, `"failure"` hoặc `"unknown"` (brute-force) |
-| `event.severity` | integer | Tất cả trừ heartbeat | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
+| `event.sequence` | integer | Chế độ journal: tất cả trừ heartbeat và `delivery_gap` | Số thứ tự của sự kiện trong stream của nó (`pamsignal.stream`), bắt đầu từ 1. Trùng với trường journal `EVENT_SEQUENCE` |
+| `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, `test_alert`, `heartbeat`, hoặc `delivery_gap` |
+| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat và `delivery_gap` chỉ có `"process"` |
+| `event.kind` | string | Tất cả | `"event"` cho quan sát và test alert, `"alert"` cho brute-force và login-after-failures, `"state"` cho heartbeat và `delivery_gap` |
+| `event.outcome` | string | Tất cả trừ heartbeat và `delivery_gap` | `"success"`, `"failure"` hoặc `"unknown"` (brute-force) |
+| `event.severity` | integer | Tất cả trừ heartbeat và `delivery_gap` | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | Tất cả | Luôn là `"pamsignal"` |
 | `event.dataset` | string | Tất cả | Luôn là `"pamsignal.events"` |
 | `host.hostname` | string | Tất cả | Hostname của server |
-| `user.name` | string | Tất cả trừ test alert và heartbeat | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
+| `user.name` | string | Tất cả trừ test alert, heartbeat và `delivery_gap` | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
 | `user.target.name` | string | Brute-force nội bộ | Tài khoản mà actor cố leo thang lên |
 | `service.name` | string | Login, session, brute-force nội bộ, login-after-failures | PAM service: `sshd`, `sudo`, `su`, `login`, `other` |
 | `source.ip` | string | Login + brute-force từ xa + login-after-failures | Remote IP (được xác thực qua `inet_pton`); chuỗi rỗng khi dòng log không có IP (ví dụ `login` nội bộ thất bại) |
 | `source.port` | integer | Login + Login-after-failures | Remote port (0 khi không rõ) |
-| `process.pid` | integer | Tất cả trừ test alert và heartbeat | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
+| `process.pid` | integer | Tất cả trừ test alert, heartbeat và `delivery_gap` | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
 | `process.user.id` | string | Login/Session | UID của tiến trình được PAM xử lý |
-| `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, ...). Vẫn được gửi trong mọi payload |
+| `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Vẫn được gửi trong mọi payload |
 | `pamsignal.actor` | string | Session opened (nếu có) | Tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó, thường là người đã chạy lệnh (xem lưu ý về `su` ở phần định dạng văn bản chat phía trên). `user.name` vẫn là user của session. Không có mặt khi trùng với `user.name` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), hoặc khi pam_unix không ghi tên |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive` hoặc `unknown` |
 | `pamsignal.attempts` | integer | Brute-force | Số lần thất bại đã vượt ngưỡng |
 | `pamsignal.failures` | integer | Login-after-failures | Độ dài chuỗi lần thất bại xảy ra ngay trước lần đăng nhập thành công |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Cửa sổ thời gian đã cấu hình |
 | `pamsignal.version` | string | Heartbeat | Version của daemon |
-| `pamsignal.stream` | string | Heartbeat | ID ngẫu nhiên của lần khởi động này; giá trị mới nghĩa là daemon vừa restart |
+| `pamsignal.stream` | string | Heartbeat; chế độ journal: tất cả trừ `delivery_gap` | ID ngẫu nhiên của lần khởi động daemon đã ghi sự kiện; giá trị mới nghĩa là daemon vừa restart |
 | `pamsignal.last_sequence` | integer | Heartbeat | `EVENT_SEQUENCE` cuối cùng trong journal đã cấp trong stream này, 0 khi chưa có sự kiện nào |
 | `pamsignal.heartbeat_sec` | integer | Heartbeat | Khoảng thời gian đang áp dụng, để receiver biết khi nào chờ heartbeat tiếp theo |
+| `pamsignal.forwarder.backlog` | integer | Heartbeat, chế độ journal | Số entry đang chờ phía sau heartbeat này lúc nó được gửi, đếm tới 10000 |
+| `pamsignal.forwarder.oldest_age_sec` | integer | Heartbeat, chế độ journal | Số giây kể từ khi heartbeat này được ghi; forwarder đang chậm bao xa |
+| `pamsignal.reason` | string | `delivery_gap` | `cursor_vacuumed` hoặc `cursor_unreadable` |
+| `pamsignal.after` | string | `delivery_gap`, khi biết | Thời điểm ISO 8601 của entry cuối cùng đã gửi xong |
+| `pamsignal.until` | string | `delivery_gap`, khi biết | Thời điểm ISO 8601 của entry cũ nhất còn trong journal |
 | `labels.provider` | string | Tất cả, khi được đặt | Giá trị config `provider` |
 | `labels.service_name` | string | Tất cả, khi được đặt | Giá trị config `service_name` |
 

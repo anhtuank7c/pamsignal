@@ -72,7 +72,9 @@ getent group systemd-journal >/dev/null 2>&1 && \
 exit 0
 
 %post
-%systemd_post pamsignal.service
+# pamsignal-forward.service (webhook_delivery = journal) follows the preset,
+# which leaves it disabled unless the operator enables it.
+%systemd_post pamsignal.service pamsignal-forward.service
 
 # The config file holds alert credentials (Telegram tokens, webhook URLs).
 # Owner stays root so only admins can edit; group is pamsignal mode 0640 so
@@ -83,10 +85,10 @@ if [ -f %{_sysconfdir}/pamsignal/pamsignal.conf ]; then
 fi
 
 %preun
-%systemd_preun pamsignal.service
+%systemd_preun pamsignal.service pamsignal-forward.service
 
 %postun
-%systemd_postun_with_restart pamsignal.service
+%systemd_postun_with_restart pamsignal.service pamsignal-forward.service
 # The pamsignal user is intentionally NOT removed: it may own journal
 # entries or runtime state outside our control.
 
@@ -95,6 +97,7 @@ fi
 %doc README.md CHANGELOG.md
 %{_bindir}/pamsignal
 %{_unitdir}/pamsignal.service
+%{_unitdir}/pamsignal-forward.service
 # Trailing * matches the .gz suffix added by Fedora's brp-compress hook so
 # the file list is correct whether or not compression ran.
 %{_mandir}/man8/pamsignal.8*

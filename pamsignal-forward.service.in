@@ -1,0 +1,70 @@
+[Unit]
+Description=PAMSignal journal forwarder (reliable webhook delivery)
+Documentation=https://github.com/anhtuank7c/pamsignal/blob/main/docs/adr/0001-reliable-webhook-delivery.md
+# The journal is the queue. Start after journald has moved /run/log/journal
+# into /var/log/journal: the flush gives copied entries new cursors, and
+# reading before it would only mean resuming from a cursor that is gone.
+After=systemd-journald.service systemd-journal-flush.service pamsignal.service
+
+[Service]
+# Only for webhook_delivery = journal in pamsignal.conf. The daemon then
+# stops posting to webhook_url itself; this unit reads its journal entries
+# (matched on _SYSTEMD_UNIT=pamsignal.service and the pamsignal uid), posts
+# them one at a time, retries until each is delivered, and saves the cursor
+# of the last delivered entry in /var/lib/pamsignal/forward.cursor.
+Type=notify
+NotifyAccess=main
+# A post waits up to 10 s for curl; the loop pings the watchdog between
+# posts and every second while it waits to retry.
+WatchdogSec=60s
+ExecStart=@bindir@/pamsignal --forward
+User=pamsignal
+Group=pamsignal
+SupplementaryGroups=systemd-journal
+Restart=on-failure
+RestartSec=5
+ExecReload=/bin/kill -HUP $MAINPID
+
+Environment=PATH=/usr/bin:/bin
+
+# ProcSubset=pid below hides /proc/sys/kernel/random/boot_id. On its first
+# start the forwarder sends this boot's entries, so it needs the boot ID.
+Environment=PAMSIGNAL_BOOT_ID=%b
+
+# The cursor file, owner-only. ProtectSystem=strict below leaves this the
+# only writable path.
+StateDirectory=pamsignal
+StateDirectoryMode=0700
+ConfigurationDirectory=pamsignal
+
+# Security hardening: the same set as pamsignal.service (see the comments
+# there for why each line is safe for this binary).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallArchitectures=native
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+UMask=0077
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

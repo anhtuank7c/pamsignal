@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "forward.h"
 #include "notify.h"
 #include "ps_cleanup.h"
 #include "utils.h"
@@ -262,101 +263,145 @@ static int build_secrets_memfd(const curl_config_t *cfg) {
 static int sync_dispatch = 0;
 static int sync_result = PS_SYNC_NOT_RUN;
 
-static void fire_curl(int raw_memfd, char *body) {
-    _cleanup_close_ int memfd =
-        raw_memfd; /* RAII close on all function exits (parent path) */
+// How a curl child is run.
+typedef enum {
+    PS_CURL_ASYNC,   // alert: fire-and-forget, output discarded by curl -s
+    PS_CURL_TEST,    // --test-alert: HTTP errors fail, body to /dev/null
+    PS_CURL_FORWARD, // forwarder: body to /dev/null, headers to stdout
+} ps_curl_mode_t;
+
+// Makes fd available as target across execv. dup2 clears FD_CLOEXEC on the
+// copy, but does nothing when fd already is target: the memfd is created
+// with MFD_CLOEXEC and can be handed out as fd 9 itself, so clear the flag
+// explicitly in that case. Returns 0 or -1.
+static int keep_fd_at(int fd, int target) {
+    if (fd != target)
+        return dup2(fd, target) < 0 ? -1 : 0;
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0)
+        return -1;
+    return fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0 ? -1 : 0;
+}
+
+// Forks and execs curl with the secrets memfd at fd 9. out_fd >= 0 becomes
+// the child's stdout. Returns the child PID, or -1 when fork failed. The
+// caller keeps ownership of memfd and out_fd.
+static pid_t spawn_curl(int memfd, char *body, ps_curl_mode_t mode,
+                        int out_fd) {
     pid_t pid = fork();
     if (pid < 0) {
         sd_journal_print(LOG_WARNING, "pamsignal: fork failed for alert");
-        return; /* memfd closed automatically by _cleanup_close_ */
+        return -1;
     }
-    if (pid == 0) {
-        // Child: pin memfd at fd 9 (dup2 clears CLOEXEC on the destination)
-        // so curl inherits it across execv.
-        const int target_fd = 9;
-        if (memfd >= 0 && memfd != target_fd) {
-            if (dup2(memfd, target_fd) < 0)
-                _exit(127);
-        }
+    if (pid > 0)
+        return pid;
 
-        // Close every other inherited fd (journal stream, pidfile, etc.).
-        // close_range avoids the RLIMIT_NOFILE>1024 leak hazard of a manual
-        // loop. We split into two ranges so we keep target_fd. Fall back to a
-        // bounded loop if the kernel doesn't have close_range (Linux <5.9).
-#ifdef SYS_close_range
-        if (syscall(SYS_close_range, 3, (unsigned)target_fd - 1, 0) != 0 &&
-            errno == ENOSYS) {
-            for (int fd = 3; fd < target_fd; fd++)
-                close(fd);
-        }
-        if (syscall(SYS_close_range, (unsigned)target_fd + 1, ~0U, 0) != 0 &&
-            errno == ENOSYS) {
-            for (int fd = target_fd + 1; fd < 1024; fd++)
-                close(fd);
-        }
-#else
-        for (int fd = 3; fd < 1024; fd++) {
-            if (fd == target_fd)
-                continue;
-            close(fd);
-        }
-#endif
+    // Child: the response headers go to out_fd (forwarder only).
+    if (out_fd >= 0 && keep_fd_at(out_fd, STDOUT_FILENO) < 0)
+        _exit(127);
 
-        // Reset signal handlers inherited from the parent.
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        signal(SIGINT, SIG_DFL);
-
-        // Sanitize the environment so a tampered PATH or LD_PRELOAD cannot
-        // redirect the curl invocation.
-        clearenv();
-        setenv("PATH", "/usr/bin:/bin", 1);
-
-        char fdpath[32];
-        snprintf(fdpath, sizeof(fdpath), "/dev/fd/%d", target_fd);
-
-        char *argv[20];
-        int argc = 0;
-        argv[argc++] = "curl";
-        argv[argc++] = "-s";
-        argv[argc++] = "-S";
-        if (sync_dispatch) {
-            // --test-alert: make an HTTP error status (bad token, revoked
-            // webhook) a non-zero exit, and keep the response body off the
-            // operator's terminal.
-            argv[argc++] = "-f";
-            argv[argc++] = "-o";
-            argv[argc++] = "/dev/null";
-        }
-        argv[argc++] = "--max-time";
-        argv[argc++] = "10";
-        argv[argc++] = "--proto";
-        argv[argc++] = "=https";
-        argv[argc++] = "--proto-redir";
-        argv[argc++] = "=https";
-        argv[argc++] = "-H";
-        argv[argc++] = "Content-Type: application/json";
-        argv[argc++] = "-K";
-        argv[argc++] = fdpath;
-        argv[argc++] = "-d";
-        argv[argc++] = body;
-        argv[argc] = NULL;
-
-        // Absolute path: avoid PATH search even though we just sanitized PATH.
-        execv("/usr/bin/curl", argv);
+    // Pin memfd at fd 9 so curl inherits it across execv.
+    const int target_fd = 9;
+    if (memfd >= 0 && keep_fd_at(memfd, target_fd) < 0) {
         _exit(127);
     }
 
+    // Close every other inherited fd (journal stream, pidfile, pipe ends,
+    // etc.). close_range avoids the RLIMIT_NOFILE>1024 leak hazard of a
+    // manual loop. We split into two ranges so we keep target_fd. Fall back
+    // to a bounded loop if the kernel doesn't have close_range (Linux <5.9).
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3, (unsigned)target_fd - 1, 0) != 0 &&
+        errno == ENOSYS) {
+        for (int fd = 3; fd < target_fd; fd++)
+            close(fd);
+    }
+    if (syscall(SYS_close_range, (unsigned)target_fd + 1, ~0U, 0) != 0 &&
+        errno == ENOSYS) {
+        for (int fd = target_fd + 1; fd < 1024; fd++)
+            close(fd);
+    }
+#else
+    for (int fd = 3; fd < 1024; fd++) {
+        if (fd == target_fd)
+            continue;
+        close(fd);
+    }
+#endif
+
+    // Reset signal handlers inherited from the parent.
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+
+    // Sanitize the environment so a tampered PATH or LD_PRELOAD cannot
+    // redirect the curl invocation.
+    clearenv();
+    setenv("PATH", "/usr/bin:/bin", 1);
+
+    char fdpath[32];
+    snprintf(fdpath, sizeof(fdpath), "/dev/fd/%d", target_fd);
+
+    char *argv[24];
+    int argc = 0;
+    argv[argc++] = "curl";
+    argv[argc++] = "-s";
+    argv[argc++] = "-S";
+    if (mode == PS_CURL_TEST) {
+        // --test-alert: make an HTTP error status (bad token, revoked
+        // webhook) a non-zero exit, and keep the response body off the
+        // operator's terminal.
+        argv[argc++] = "-f";
+        argv[argc++] = "-o";
+        argv[argc++] = "/dev/null";
+    } else if (mode == PS_CURL_FORWARD) {
+        // Forwarder: drop the body, write the response headers (status
+        // line, Retry-After) to stdout for ps_parse_http_headers.
+        argv[argc++] = "-o";
+        argv[argc++] = "/dev/null";
+        argv[argc++] = "-D";
+        argv[argc++] = "-";
+    }
+    argv[argc++] = "--max-time";
+    argv[argc++] = "10";
+    argv[argc++] = "--proto";
+    argv[argc++] = "=https";
+    argv[argc++] = "--proto-redir";
+    argv[argc++] = "=https";
+    argv[argc++] = "-H";
+    argv[argc++] = "Content-Type: application/json";
+    argv[argc++] = "-K";
+    argv[argc++] = fdpath;
+    argv[argc++] = "-d";
+    argv[argc++] = body;
+    argv[argc] = NULL;
+
+    // Absolute path: avoid PATH search even though we just sanitized PATH.
+    execv("/usr/bin/curl", argv);
+    _exit(127);
+}
+
+// Waits for a curl child. Returns its exit code, or 128 when it was killed
+// by a signal or could not be reaped, so it is never mistaken for 0.
+static int wait_curl(pid_t pid) {
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    return (w == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : 128;
+}
+
+static void fire_curl(int raw_memfd, char *body) {
+    _cleanup_close_ int memfd =
+        raw_memfd; /* RAII close on all function exits (parent path) */
+    pid_t pid = spawn_curl(memfd, body,
+                           sync_dispatch ? PS_CURL_TEST : PS_CURL_ASYNC, -1);
+    if (pid < 0)
+        return; /* memfd closed automatically by _cleanup_close_ */
+
     if (sync_dispatch) {
-        int status = 0;
-        pid_t w;
-        do {
-            w = waitpid(pid, &status, 0);
-        } while (w < 0 && errno == EINTR);
-        // 128 stands in for "killed by a signal / could not be reaped" so it
-        // can never be mistaken for a curl exit code of 0.
-        sync_result =
-            (w == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : 128;
+        sync_result = wait_curl(pid);
         return;
     }
     // Parent: fire-and-forget; SIGCHLD is set to SIG_IGN | SA_NOCLDWAIT so
@@ -370,6 +415,14 @@ static void post_alert(const curl_config_t *cc, char *body) {
         return;
     fire_curl(memfd, body); /* ownership transferred; closed inside fire_curl
                                via local _cleanup_close_ */
+}
+
+// Returns 1 when the daemon itself posts to the custom webhook. In journal
+// mode (webhook_delivery = journal) pamsignal --forward posts every event
+// from the journal instead, so the daemon only writes the journal.
+static int webhook_direct(const ps_config_t *cfg) {
+    return cfg->webhook_url[0] != '\0' &&
+           cfg->webhook_delivery == PS_WEBHOOK_DIRECT;
 }
 
 static curl_config_t webhook_curl_config(const ps_config_t *cfg) {
@@ -810,12 +863,14 @@ static void format_heartbeat_json(const ps_config_t *cfg,
                                   const ps_heartbeat_t *hb, char *buf,
                                   size_t len) {
     char timebuf[32];
-    char esc_host[512], esc_stream[80];
+    char esc_host[512], esc_stream[80], esc_version[80];
     char labels_json[320];
     char id_json[PS_EVENT_ID_MAX + 8];
     ps_format_timestamp(hb->timestamp_usec, timebuf, sizeof(timebuf));
     json_escape(hb->hostname ? hb->hostname : "", esc_host, sizeof(esc_host));
     json_escape(hb->stream ? hb->stream : "", esc_stream, sizeof(esc_stream));
+    json_escape(hb->version ? hb->version : PAMSIGNAL_VERSION, esc_version,
+                sizeof(esc_version));
     format_labels_json(cfg, labels_json, sizeof(labels_json));
     format_event_id_json(hb->event_id, id_json, sizeof(id_json));
 
@@ -828,7 +883,7 @@ static void format_heartbeat_json(const ps_config_t *cfg,
              "\"pamsignal\":{\"event_type\":\"HEARTBEAT\","
              "\"version\":\"%s\",\"stream\":\"%s\","
              "\"last_sequence\":%" PRIu64 ",\"heartbeat_sec\":%d}%s}",
-             timebuf, id_json, esc_host, PAMSIGNAL_VERSION, esc_stream,
+             timebuf, id_json, esc_host, esc_version, esc_stream,
              hb->last_sequence, hb->interval_sec, labels_json);
 }
 
@@ -1740,7 +1795,7 @@ void ps_notify_event(const ps_config_t *cfg, const ps_pam_event_t *event) {
     }
     dispatch_chat(cfg, text, pretty_ptr);
 
-    if (cfg->webhook_url[0]) {
+    if (webhook_direct(cfg)) {
         char json[2048];
         format_event_json(cfg, event, json, sizeof(json));
         curl_config_t cc = webhook_curl_config(cfg);
@@ -1770,7 +1825,7 @@ void ps_notify_brute_force(const ps_config_t *cfg, const char *event_id,
     }
     dispatch_chat(cfg, text, pretty_ptr);
 
-    if (cfg->webhook_url[0]) {
+    if (webhook_direct(cfg)) {
         char json[2048];
         format_brute_json(cfg, event_id, source_ip, attempts, window_sec,
                           last_username, hostname, timestamp_usec, last_pid,
@@ -1805,7 +1860,7 @@ void ps_notify_local_brute_force(const ps_config_t *cfg, const char *event_id,
     }
     dispatch_chat(cfg, text, pretty_ptr);
 
-    if (cfg->webhook_url[0]) {
+    if (webhook_direct(cfg)) {
         char json[2048];
         format_local_brute_json(cfg, event_id, service, actor_username,
                                 target_username, attempts, window_sec, hostname,
@@ -1836,7 +1891,7 @@ void ps_notify_login_after_failures(const ps_config_t *cfg,
     }
     dispatch_chat(cfg, text, pretty_ptr);
 
-    if (cfg->webhook_url[0]) {
+    if (webhook_direct(cfg)) {
         char json[2048];
         format_login_after_failures_json(cfg, event_id, event, failures,
                                          window_sec, json, sizeof(json));
@@ -1846,12 +1901,300 @@ void ps_notify_login_after_failures(const ps_config_t *cfg,
 }
 
 void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb) {
-    if (!cfg || !hb || !cfg->webhook_heartbeat_post || !cfg->webhook_url[0])
+    if (!cfg || !hb || !cfg->webhook_heartbeat_post || !webhook_direct(cfg))
         return;
     char json[2048];
     format_heartbeat_json(cfg, hb, json, sizeof(json));
     curl_config_t cc = webhook_curl_config(cfg);
     post_alert(&cc, json);
+}
+
+// --- Forwarder (webhook_delivery = journal) ---
+
+// Response headers kept from one POST; the rest is read and dropped.
+#define PS_HTTP_HEADERS_MAX 16384
+
+static int ascii_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+// Whether line (of length n) starts with name, compared without case.
+static int header_is(const char *line, size_t n, const char *name) {
+    size_t k = strlen(name);
+    if (n < k)
+        return 0;
+    for (size_t i = 0; i < k; i++) {
+        if (ascii_lower((unsigned char)line[i]) != name[i])
+            return 0;
+    }
+    return 1;
+}
+
+// Parses up to 9 decimal digits starting at p (bounded by end). Returns the
+// value, or -1 when there is no digit or the number is too long.
+static int parse_small_uint(const char *p, const char *end) {
+    int v = 0, digits = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (++digits > 9)
+            return -1;
+        v = v * 10 + (*p - '0');
+        p++;
+    }
+    return digits ? v : -1;
+}
+
+void ps_parse_http_headers(const char *buf, size_t len, ps_http_result_t *res) {
+    res->http_status = 0;
+    res->retry_after_sec = -1;
+    const char *p = buf;
+    const char *end = buf + len;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        const char *line_end = eol ? eol : end;
+        size_t n = (size_t)(line_end - p);
+        if (n > 0 && p[n - 1] == '\r')
+            n--;
+
+        if (header_is(p, n, "http/")) {
+            // "HTTP/1.1 200 OK" or "HTTP/2 200": a new response starts, so
+            // headers seen so far belonged to an earlier one.
+            const char *sp = memchr(p, ' ', n);
+            int status = -1;
+            if (sp) {
+                status = parse_small_uint(sp + 1, p + n);
+                // Exactly three digits, then a space or the end of the line.
+                // A valid status means sp + 4 is within the line.
+                bool out_of_range = status < 100 || status > 599;
+                if (out_of_range || (sp + 4 < p + n && sp[4] != ' '))
+                    status = -1;
+            }
+            res->http_status = status > 0 ? status : 0;
+            res->retry_after_sec = -1;
+        } else if (header_is(p, n, "retry-after:")) {
+            const char *v = p + strlen("retry-after:");
+            while (v < p + n && (*v == ' ' || *v == '\t'))
+                v++;
+            const char *vend = p + n;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t'))
+                vend--;
+            int secs = parse_small_uint(v, vend);
+            // Only a plain number of seconds; an HTTP date is ignored.
+            const char *q = v;
+            while (q < vend && *q >= '0' && *q <= '9')
+                q++;
+            res->retry_after_sec = (secs >= 0 && q == vend) ? secs : -1;
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+}
+
+ps_delivery_t ps_classify_delivery(const ps_http_result_t *res) {
+    if (res->curl_exit != 0)
+        return PS_DELIVERY_RETRY;
+    int st = res->http_status;
+    if (st >= 200 && st <= 299)
+        return PS_DELIVERY_OK;
+    if (st == 400 || st == 413 || st == 415 || st == 422)
+        return PS_DELIVERY_REJECTED;
+    return PS_DELIVERY_RETRY;
+}
+
+int ps_webhook_post_wait(const ps_config_t *cfg, char *body,
+                         ps_http_result_t *res) {
+    res->curl_exit = -1;
+    res->http_status = 0;
+    res->retry_after_sec = -1;
+
+    curl_config_t cc = webhook_curl_config(cfg);
+    _cleanup_close_ int memfd = build_secrets_memfd(&cc);
+    if (memfd < 0)
+        return -1;
+
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) < 0) {
+        sd_journal_print(LOG_WARNING, "pamsignal: pipe failed: %m");
+        return -1;
+    }
+    _cleanup_close_ int rd = fds[0];
+
+    // The write end belongs to the child only: close it here at once, so
+    // read() sees EOF when curl exits.
+    pid_t pid = spawn_curl(memfd, body, PS_CURL_FORWARD, fds[1]);
+    close(fds[1]);
+    if (pid < 0)
+        return -1;
+
+    // Keep the first PS_HTTP_HEADERS_MAX bytes and drain the rest, so curl
+    // never blocks on a full pipe.
+    static char hdr[PS_HTTP_HEADERS_MAX];
+    size_t used = 0;
+    for (;;) {
+        char chunk[4096];
+        ssize_t n = read(rd, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        size_t take = (size_t)n;
+        if (take > sizeof(hdr) - used)
+            take = sizeof(hdr) - used;
+        memcpy(hdr + used, chunk, take);
+        used += take;
+    }
+
+    res->curl_exit = wait_curl(pid);
+    ps_parse_http_headers(hdr, used, res);
+    return 0;
+}
+
+// Inserts frag right after the first occurrence of marker in buf. Returns 0,
+// or -1 when the marker is missing or the result would not fit.
+static int json_insert_after(char *buf, size_t cap, const char *marker,
+                             const char *frag) {
+    char *at = strstr(buf, marker);
+    if (!at)
+        return -1;
+    at += strlen(marker);
+    size_t len = strlen(buf);
+    size_t flen = strlen(frag);
+    if (len + flen + 1 > cap)
+        return -1;
+    // Shift the tail (with its NUL) right, then fill the opening.
+    memmove(at + flen, at, len - (size_t)(at - buf) + 1);
+    for (size_t i = 0; i < flen; i++)
+        at[i] = frag[i];
+    return 0;
+}
+
+// Whether s is exactly 32 lowercase hex digits (a stream ID).
+static int is_stream_id(const char *s) {
+    size_t n = 0;
+    for (; s[n]; n++) {
+        if (!((s[n] >= '0' && s[n] <= '9') || (s[n] >= 'a' && s[n] <= 'f')))
+            return 0;
+    }
+    return n == 32;
+}
+
+static void format_gap_json(const ps_config_t *cfg, const ps_fwd_entry_t *e,
+                            char *buf, size_t len) {
+    char timebuf[32], after[48] = "", until[48] = "";
+    char esc_host[512];
+    char labels_json[320];
+    char id_json[PS_EVENT_ID_MAX + 8];
+    char reason[64];
+    ps_format_timestamp(e->ev.timestamp_usec, timebuf, sizeof(timebuf));
+    json_escape(e->ev.hostname, esc_host, sizeof(esc_host));
+    json_escape(e->gap_reason ? e->gap_reason : "unknown", reason,
+                sizeof(reason));
+    format_labels_json(cfg, labels_json, sizeof(labels_json));
+    format_event_id_json(e->ev.event_id, id_json, sizeof(id_json));
+    if (e->gap_after_usec) {
+        char t[32];
+        ps_format_timestamp(e->gap_after_usec, t, sizeof(t));
+        snprintf(after, sizeof(after), ",\"after\":\"%s\"", t);
+    }
+    if (e->gap_until_usec) {
+        char t[32];
+        ps_format_timestamp(e->gap_until_usec, t, sizeof(t));
+        snprintf(until, sizeof(until), ",\"until\":\"%s\"", t);
+    }
+
+    snprintf(buf, len,
+             "{\"@timestamp\":\"%s\","
+             "\"event\":{%s\"action\":\"delivery_gap\","
+             "\"category\":[\"process\"],\"kind\":\"state\","
+             "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
+             "\"host\":{\"hostname\":\"%s\"},"
+             "\"pamsignal\":{\"event_type\":\"DELIVERY_GAP\","
+             "\"reason\":\"%s\"%s%s}%s}",
+             timebuf, id_json, esc_host, reason, after, until, labels_json);
+}
+
+int ps_format_forward_json(const ps_config_t *cfg, const ps_fwd_entry_t *e,
+                           char *buf, size_t len) {
+    if (!buf || len == 0)
+        return -1;
+    buf[0] = '\0';
+    // Every body must carry its event.id: receivers dedupe on it.
+    char id_json[PS_EVENT_ID_MAX + 8];
+    format_event_id_json(e->ev.event_id, id_json, sizeof(id_json));
+    if (id_json[0] == '\0')
+        return -1;
+
+    const ps_pam_event_t *ev = &e->ev;
+    switch (e->kind) {
+    case PS_FWD_EVENT:
+        format_event_json(cfg, ev, buf, len);
+        break;
+    case PS_FWD_BRUTE_IP:
+        format_brute_json(cfg, ev->event_id, ev->source_ip, e->attempts,
+                          e->window_sec, ev->username, ev->hostname,
+                          ev->timestamp_usec, ev->pid, buf, len);
+        break;
+    case PS_FWD_BRUTE_LOCAL:
+        format_local_brute_json(cfg, ev->event_id, ev->service, ev->username,
+                                ev->target_username, e->attempts, e->window_sec,
+                                ev->hostname, ev->timestamp_usec, ev->pid, buf,
+                                len);
+        break;
+    case PS_FWD_AFTER_FAILURES:
+        format_login_after_failures_json(cfg, ev->event_id, ev, e->failures,
+                                         e->window_sec, buf, len);
+        break;
+    case PS_FWD_HEARTBEAT: {
+        ps_heartbeat_t hb = {.event_id = ev->event_id,
+                             .stream = e->stream,
+                             .hostname = ev->hostname,
+                             .last_sequence = e->last_sequence,
+                             .interval_sec = e->heartbeat_sec,
+                             .timestamp_usec = ev->timestamp_usec,
+                             .version = e->version[0] ? e->version : NULL};
+        format_heartbeat_json(cfg, &hb, buf, len);
+        break;
+    }
+    case PS_FWD_GAP:
+        format_gap_json(cfg, e, buf, len);
+        break;
+    case PS_FWD_SKIP:
+    default:
+        return -1;
+    }
+
+    // snprintf truncation leaves an unterminated object: refuse it rather
+    // than post broken JSON.
+    size_t n = strlen(buf);
+    if (n == 0 || n + 1 >= len || buf[n - 1] != '}')
+        return -1;
+
+    char frag[96];
+    if (e->kind == PS_FWD_HEARTBEAT) {
+        if (e->have_backlog) {
+            snprintf(frag, sizeof(frag),
+                     "\"forwarder\":{\"backlog\":%" PRIu64
+                     ",\"oldest_age_sec\":%" PRIu64 "},",
+                     e->backlog, e->oldest_age_sec);
+            if (json_insert_after(buf, len, "\"pamsignal\":{", frag) < 0)
+                return -1;
+        }
+        return 0;
+    }
+    if (e->kind == PS_FWD_GAP)
+        return 0;
+
+    if (!is_stream_id(e->stream))
+        return -1;
+    snprintf(frag, sizeof(frag), "\"stream\":\"%s\",", e->stream);
+    if (json_insert_after(buf, len, "\"pamsignal\":{", frag) < 0)
+        return -1;
+    if (e->have_sequence) {
+        snprintf(frag, sizeof(frag), "\"sequence\":%" PRIu64 ",", e->sequence);
+        if (json_insert_after(buf, len, "\"event\":{", frag) < 0)
+            return -1;
+    }
+    return 0;
 }
 
 // --- Test alert (--test-alert) ---

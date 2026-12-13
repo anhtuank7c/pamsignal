@@ -503,3 +503,74 @@ const char *ps_event_severity_label(ps_event_type_t type) {
     }
     return "[INFO]  ";
 }
+
+// --- Journal cursors ---
+
+int ps_parse_hex_u64(const char *s, uint64_t *out) {
+    // Hex digits only: strtoull would also take leading space, a sign or a
+    // "0x" prefix.
+    if (!s || s[0] == '\0' || s[strspn(s, "0123456789abcdefABCDEF")] != '\0')
+        return -EINVAL;
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 16);
+    if (errno == ERANGE || end == s || *end != '\0')
+        return -EINVAL;
+
+    *out = (uint64_t)v;
+    return 0;
+}
+
+// Splits a journal cursor ("s=<seqnum id>;i=<seqnum>;b=<boot id>;
+// m=<monotonic>;t=<realtime>;x=<hash>", numbers in hex) into its parts.
+// Returns 0 when all five positional parts were present and well formed.
+int ps_cursor_parse(const char *cursor, ps_cursor_info_t *out) {
+    if (!cursor || !out)
+        return -EINVAL;
+
+    memset(out, 0, sizeof(*out));
+    unsigned seen = 0;
+
+    for (const char *p = cursor; *p != '\0';) {
+        const char *sep = strchr(p, ';');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        char val[40];
+
+        if (len >= 3 && p[1] == '=' && len - 2 < sizeof(val)) {
+            memcpy(val, p + 2, len - 2);
+            val[len - 2] = '\0';
+
+            switch (p[0]) {
+            case 's':
+                if (sd_id128_from_string(val, &out->seqnum_id) >= 0)
+                    seen |= 1U;
+                break;
+            case 'b':
+                if (sd_id128_from_string(val, &out->boot_id) >= 0)
+                    seen |= 2U;
+                break;
+            case 'i':
+                if (ps_parse_hex_u64(val, &out->seqnum) == 0)
+                    seen |= 4U;
+                break;
+            case 'm':
+                if (ps_parse_hex_u64(val, &out->monotonic) == 0)
+                    seen |= 8U;
+                break;
+            case 't':
+                if (ps_parse_hex_u64(val, &out->realtime) == 0)
+                    seen |= 16U;
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (!sep)
+            break;
+        p = sep + 1;
+    }
+
+    return seen == 31U ? 0 : -EINVAL;
+}

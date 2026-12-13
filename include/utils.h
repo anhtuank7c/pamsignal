@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <systemd/sd-id128.h>
+
 #include "pam_event.h"
 
 // Extract value portion from journal "FIELD=value" data
@@ -46,5 +48,25 @@ int ps_event_severity_num(ps_event_type_t type);
 // "[INFO]  ", "[NOTICE]", "[WARN]  ", "[ALERT] ". 8 chars including the
 // trailing space pad so columns align in monospace renderings.
 const char *ps_event_severity_label(ps_event_type_t type);
+
+// --- Journal cursors ---
+
+// The positional parts of a journal cursor.
+typedef struct {
+    sd_id128_t seqnum_id;
+    sd_id128_t boot_id;
+    uint64_t seqnum;
+    uint64_t monotonic;
+    uint64_t realtime;
+} ps_cursor_info_t;
+
+// Parses a string of 1 to 16 hex digits (nothing else) into *out.
+// Returns 0 or -EINVAL.
+int ps_parse_hex_u64(const char *s, uint64_t *out);
+
+// Splits a journal cursor ("s=<seqnum id>;i=<seqnum>;b=<boot id>;
+// m=<monotonic>;t=<realtime>;x=<hash>", numbers in hex) into its parts.
+// Returns 0 when all five positional parts were present and well formed.
+int ps_cursor_parse(const char *cursor, ps_cursor_info_t *out);
 
 #endif /* UTILS_H */

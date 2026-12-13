@@ -166,6 +166,19 @@ static int parse_message_style(const char *val, ps_message_style_t *out) {
     return -1;
 }
 
+// Parse webhook_delivery ("direct" or "journal", case-insensitive).
+static int parse_webhook_delivery(const char *val, ps_webhook_delivery_t *out) {
+    if (strcasecmp(val, "direct") == 0) {
+        *out = PS_WEBHOOK_DIRECT;
+        return 0;
+    }
+    if (strcasecmp(val, "journal") == 0) {
+        *out = PS_WEBHOOK_JOURNAL;
+        return 0;
+    }
+    return -1;
+}
+
 // --- Trusted sources (CIDR list) ---
 
 // Parse one "addr" or "addr/prefix" element. A bare address is a host route
@@ -295,7 +308,8 @@ typedef enum {
     CFG_INT,
     CFG_NOTIFY_MASK,
     CFG_CIDR_LIST,
-    CFG_MESSAGE_STYLE
+    CFG_MESSAGE_STYLE,
+    CFG_WEBHOOK_DELIVERY
 } cfg_type_t;
 
 typedef struct {
@@ -321,6 +335,8 @@ typedef struct {
     { #name, CFG_CIDR_LIST, 0, 0, 0, 0 }
 #define CFG_STYLE(name) \
     { #name, CFG_MESSAGE_STYLE, offsetof(ps_config_t, name), 0, 0, 0 }
+#define CFG_DELIVERY(name) \
+    { #name, CFG_WEBHOOK_DELIVERY, offsetof(ps_config_t, name), 0, 0, 0 }
 
 static const cfg_entry_t config_keys[] = {
     CFG_STR(telegram_bot_token),
@@ -348,6 +364,7 @@ static const cfg_entry_t config_keys[] = {
     CFG_NOTIFY(enable_notification_type),
     CFG_CIDRS(trusted_sources),
     CFG_STYLE(message_style),
+    CFG_DELIVERY(webhook_delivery),
 };
 
 static const size_t config_keys_count =
@@ -791,6 +808,17 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
                             lineno, key);
                     errors++;
                 }
+            } else if (config_keys[i].type == CFG_WEBHOOK_DELIVERY) {
+                ps_webhook_delivery_t *dst =
+                    (ps_webhook_delivery_t *)((char *)cfg +
+                                              config_keys[i].offset);
+                if (parse_webhook_delivery(val, dst) < 0) {
+                    cfg_log(LOG_ERR,
+                            "pamsignal: config:%d: %s must be 'direct' or "
+                            "'journal'",
+                            lineno, key);
+                    errors++;
+                }
             } else if (config_keys[i].type == CFG_CIDR_LIST) {
                 if (parse_trusted_sources(val, cfg) < 0) {
                     cfg_log(LOG_ERR,
@@ -834,7 +862,8 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
     cfg_log(LOG_INFO,
             "pamsignal: config loaded: telegram=%s slack=%s teams=%s "
             "whatsapp=%s discord=%s webhook=%s webhook_auth=%s "
-            "webhook_mtls=%s fail_threshold=%d fail_window_sec=%d "
+            "webhook_mtls=%s webhook_delivery=%s fail_threshold=%d "
+            "fail_window_sec=%d "
             "max_tracked_ips=%d alert_cooldown_sec=%d "
             "webhook_heartbeat_sec=%d webhook_heartbeat_post=%d "
             "success_after_fail_threshold=%d trusted_sources=%d "
@@ -847,11 +876,12 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             cfg->discord_webhook_url[0] ? "on" : "off",
             cfg->webhook_url[0] ? "on" : "off",
             cfg->webhook_auth_header[0] ? "on" : "off",
-            cfg->webhook_client_cert[0] ? "on" : "off", cfg->fail_threshold,
-            cfg->fail_window_sec, cfg->max_tracked_ips, cfg->alert_cooldown_sec,
-            cfg->webhook_heartbeat_sec, cfg->webhook_heartbeat_post,
-            cfg->success_after_fail_threshold, cfg->trusted_sources_count,
-            cfg->enable_notification_type,
+            cfg->webhook_client_cert[0] ? "on" : "off",
+            cfg->webhook_delivery == PS_WEBHOOK_JOURNAL ? "journal" : "direct",
+            cfg->fail_threshold, cfg->fail_window_sec, cfg->max_tracked_ips,
+            cfg->alert_cooldown_sec, cfg->webhook_heartbeat_sec,
+            cfg->webhook_heartbeat_post, cfg->success_after_fail_threshold,
+            cfg->trusted_sources_count, cfg->enable_notification_type,
             cfg->message_style == PS_MESSAGE_STYLE_PRETTY ? "pretty"
                                                           : "compact",
             cfg->provider[0] ? cfg->provider : "none",

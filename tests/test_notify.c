@@ -1895,8 +1895,36 @@ static void test_notify_event_unknown_type_never_dispatches(void **state) {
     assert_int_equal(used_cooldown_slots(), 0);
 }
 
+// --- keep_fd_at (fd handed to the curl child) ---
+
+static void test_keep_fd_at_clears_cloexec_in_place(void **state) {
+    (void)state;
+    // The memfd is created with MFD_CLOEXEC and may itself be fd 9: then
+    // dup2 is not used, and the flag must still be cleared.
+    int fd = memfd_create("ps-test", MFD_CLOEXEC);
+    assert_true(fd >= 0);
+    assert_true(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    assert_int_equal(keep_fd_at(fd, fd), 0);
+    assert_false(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    close(fd);
+}
+
+static void test_keep_fd_at_dups_to_target(void **state) {
+    (void)state;
+    int fd = memfd_create("ps-test", MFD_CLOEXEC);
+    assert_true(fd >= 0);
+    int target = fd + 7;
+    assert_int_equal(keep_fd_at(fd, target), 0);
+    assert_true(fcntl(target, F_GETFD) >= 0);
+    assert_false(fcntl(target, F_GETFD) & FD_CLOEXEC);
+    close(target);
+    close(fd);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_keep_fd_at_clears_cloexec_in_place),
+        cmocka_unit_test(test_keep_fd_at_dups_to_target),
         // json_escape
         cmocka_unit_test(test_json_escape_plain),
         cmocka_unit_test(test_json_escape_quotes),

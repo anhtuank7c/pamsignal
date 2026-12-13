@@ -31,6 +31,11 @@ pamsignal \- real-time PAM authentication monitor with multi-channel alerts
 .IR USEC ]
 .br
 .B pamsignal
+.B \-\-forward
+.RB [ \-c
+.IR PATH ]
+.br
+.B pamsignal
 .RB { \-V \ |\  \-\-version }
 .br
 .B pamsignal
@@ -205,6 +210,28 @@ These sub-options are only accepted together with
 .BR \-\-diagnose\-journal .
 The first four replay a journal layout rebuilt from a report.
 .TP
+.B \-\-forward
+Run the journal forwarder instead of the monitor. Requires
+.B webhook_delivery = journal
+and a
+.B webhook_url
+in the configuration file; the daemon then stops posting to the webhook
+itself. The forwarder reads the daemon's structured journal entries
+(only those journald attributes to
+.B pamsignal.service
+and the current uid), rebuilds the ECS JSON from their fields, posts one
+at a time and waits for the answer. A 2xx response advances; 400, 413,
+415 and 422 skip the entry with a warning; anything else is retried
+after 1 second, doubling up to 5 minutes, or after the receiver's
+.B Retry\-After
+in seconds. The cursor of the last delivered entry is saved in
+.IR $STATE_DIRECTORY/forward.cursor .
+When that entry is no longer in the journal, a
+.B delivery_gap
+event is sent. Runs in the foreground; started by
+.BR pamsignal\-forward.service ,
+which the packages ship disabled. Refuses to run as root.
+.TP
 .BR \-V ", " \-\-version
 Print the daemon's version (e.g. "pamsignal @VERSION@") to standard output
 and exit with status 0. Runs before any privilege check, so it works
@@ -236,6 +263,14 @@ tracking table is preserved across reloads, so existing per-source
 attempt counts and alert cooldowns survive the reload; if
 .B max_tracked_ips
 shrinks, entries beyond the new size are dropped.
+.IP
+For the forwarder
+.RB ( \-\-forward ),
+a valid configuration that no longer sets
+.B webhook_delivery = journal
+or has no
+.B webhook_url
+stops it with status 0.
 .TP
 .B SIGTERM
 Terminate gracefully. The journal watch loop returns, the PID file (if
@@ -291,6 +326,17 @@ The shipped systemd service unit (vendor unit path). Admin overrides
 belong in
 .B /etc/systemd/system/pamsignal.service.d/*.conf
 drop-ins, not on top of the vendored unit.
+.TP
+.B /usr/lib/systemd/system/pamsignal\-forward.service
+The journal forwarder unit
+.RB ( \-\-forward ),
+shipped disabled. Same sandbox as the main unit, plus
+.BR StateDirectory=pamsignal .
+.TP
+.B /var/lib/pamsignal/forward.cursor
+Journal cursor of the last entry the forwarder delivered. Mode 0600,
+written to a temporary file, synced and renamed. Deleting it makes the
+next start send the current boot's entries again.
 .SH OUTPUT
 All operational logging is emitted via
 .BR sd_journal_send (3)
@@ -335,6 +381,12 @@ configuration file failed to load. For
 the file is invalid or missing. For
 .BR \-\-test\-alert :
 a channel failed or none is configured. For
+.BR \-\-forward :
+the configuration does not set
+.B webhook_delivery = journal
+and a
+.BR webhook_url ,
+or the state directory or the journal could not be opened. For
 .BR \-\-diagnose\-journal :
 the journal could not be opened.
 .TP
