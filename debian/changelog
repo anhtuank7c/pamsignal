@@ -1,3 +1,14 @@
+pamsignal (0.8.3-1) unstable; urgency=medium
+
+  * Fix: 0.8.2 aborted at startup with libsystemd older than 252 (245 on
+    Ubuntu 20.04, 249 on Ubuntu 22.04), inside sd_journal_open_files_fd().
+    Each journal file is now opened through its /proc/self/fd path, which
+    reopens the same, already checked inode.
+  * The daemon stops with an error when /proc/self/fd is not available,
+    instead of starting and reading nothing.
+
+ -- Tuan Nguyen <anhtuank7c@hotmail.com>  Sun, 13 Dec 2026 00:30:00 +0000
+
 pamsignal (0.8.2-1) unstable; urgency=medium
 
   * Fix: on hosts that keep the boot ID across a restart (OpenVZ
