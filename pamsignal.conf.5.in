@@ -309,9 +309,17 @@ Seconds between heartbeat entries in the journal. A heartbeat
 is written right after startup and then once per interval, with the
 daemon version, the stream ID and the last event sequence number, so a
 journal consumer can tell a quiet host from one that stopped reporting.
-Heartbeats are not sent to chat channels or to the webhook. 0 disables
-them.
+Heartbeats are never sent to chat channels. 0 disables them.
 Range: 0\(en86400. Default: 300.
+.TP
+.B webhook_heartbeat_post
+1 also posts each heartbeat to
+.B webhook_url
+as ECS JSON
+.RB ( event.kind " state, " event.action " heartbeat),"
+with the stream ID, the last event sequence number and the interval.
+Off by default, so existing receivers see no new payloads.
+Range: 0\(en1. Default: 0.
 
 .SH RELOAD
 Send

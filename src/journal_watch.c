@@ -1835,7 +1835,8 @@ static void ps_emit_heartbeat(int interval_sec) {
     char ts[24];
     char interval[16];
     snprintf(last_seq, sizeof(last_seq), "%" PRIu64, stream_seq);
-    snprintf(ts, sizeof(ts), "%" PRIu64, ps_clock_usec(CLOCK_REALTIME));
+    uint64_t now_rt = ps_clock_usec(CLOCK_REALTIME);
+    snprintf(ts, sizeof(ts), "%" PRIu64, now_rt);
     snprintf(interval, sizeof(interval), "%d", interval_sec);
 
     sd_journal_send(
@@ -1847,6 +1848,14 @@ static void ps_emit_heartbeat(int interval_sec) {
         ps_stream_id(), "PAMSIGNAL_LAST_SEQUENCE=%s", last_seq,
         "PAMSIGNAL_HEARTBEAT_SEC=%s", interval, "EVENT_ID=%s", event_id,
         "PAMSIGNAL_TIMESTAMP_USEC=%s", ts, NULL);
+
+    ps_heartbeat_t hb = {.event_id = event_id,
+                         .stream = ps_stream_id(),
+                         .hostname = host,
+                         .last_sequence = stream_seq,
+                         .interval_sec = interval_sec,
+                         .timestamp_usec = now_rt};
+    ps_notify_heartbeat(&g_config, &hb);
 }
 
 // Writes a heartbeat when one is due. Called once per loop iteration, so a

@@ -353,6 +353,30 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 }
 ```
 
+**Heartbeat** (only with `webhook_heartbeat_post = 1`; not an authentication event):
+
+```json
+{
+  "@timestamp": "2026-03-29T14:35:00+0000",
+  "event": {
+    "id": "5f0c3e2a9b8d4c1e8f7a6b5c4d3e9a21-hb-000000000000001a",
+    "action": "heartbeat",
+    "category": ["process"],
+    "kind": "state",
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "pamsignal": {
+    "event_type": "HEARTBEAT",
+    "version": "0.8.3",
+    "stream": "5f0c3e2a9b8d4c1e8f7a6b5c4d3e9a21",
+    "last_sequence": 42,
+    "heartbeat_sec": 300
+  }
+}
+```
+
 Every payload gets the same `labels` object when `provider` or `service_name` is set.
 
 **HTTP details:**
@@ -426,33 +450,43 @@ The last column is the token to list in `enable_notification_type` to receive th
 
 `pamsignal --test-alert` sends one extra payload that is not a detection: `event.action` = `test_alert`, `event.category` = `["configuration"]`, `pamsignal.event_type` = `TEST_ALERT`, severity 3, with only `@timestamp`, `event.*`, `host.hostname` and any `labels` (see the example above). Receivers can ignore it or use it as a connectivity check.
 
+With `webhook_heartbeat_post = 1` the daemon also posts a heartbeat right after it starts and then every `webhook_heartbeat_sec` seconds (see [Configuration → Heartbeat](./configuration.md#heartbeat)). It is off by default, so existing receivers see no new payloads. A heartbeat has `event.kind` = `state` and `event.action` = `heartbeat`, and no `user`, `source`, `process`, `event.outcome` or `event.severity`. Store it apart from the event timeline. It answers two questions:
+- **Is the host still reporting?** No heartbeat for more than two intervals means the daemon, the host or the network path is down; heartbeats without events mean a quiet host.
+- **Did events go missing?** `pamsignal.last_sequence` is the last journal `EVENT_SEQUENCE` of this daemon start (`pamsignal.stream`). The webhook payloads do not carry the sequence yet (the journal forwarder will add it), so for now compare it with the journal, not with what the receiver stored.
+
+A heartbeat is never sent to chat channels, and `enable_notification_type` and `alert_cooldown_sec` do not apply to it.
+
 ### Field reference (ECS webhook JSON)
 
 | Path | Type | Present in | Description |
 |---|---|---|---|
 | `@timestamp` | string | All | ISO 8601 with timezone offset |
 | `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force) or `-laf` (login after failures). Matches the `EVENT_ID` journal field |
-| `event.action` | string | All | One of the values in the table above, or `test_alert` |
-| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"` |
-| `event.kind` | string | All | `"event"` for observations and the test alert, `"alert"` for brute-force and login-after-failures |
-| `event.outcome` | string | All | `"success"`, `"failure"`, or `"unknown"` (brute-force) |
-| `event.severity` | integer | All | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
+| `event.action` | string | All | One of the values in the table above, `test_alert`, or `heartbeat` |
+| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat only `"process"` |
+| `event.kind` | string | All | `"event"` for observations and the test alert, `"alert"` for brute-force and login-after-failures, `"state"` for the heartbeat |
+| `event.outcome` | string | All except heartbeat | `"success"`, `"failure"`, or `"unknown"` (brute-force) |
+| `event.severity` | integer | All except heartbeat | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | All | Always `"pamsignal"` |
 | `event.dataset` | string | All | Always `"pamsignal.events"` |
 | `host.hostname` | string | All | Server hostname |
-| `user.name` | string | All except test alert | Username from the PAM message; for local brute-force, the actor |
+| `user.name` | string | All except test alert and heartbeat | Username from the PAM message; for local brute-force, the actor |
 | `user.target.name` | string | Local brute-force | The account the actor tried to become |
 | `service.name` | string | Login, session, local brute-force, login-after-failures | PAM service: `sshd`, `sudo`, `su`, `login`, `other` |
 | `source.ip` | string | Login + remote brute-force + login-after-failures | Remote IP (validated via `inet_pton`); empty string when the log line had none (e.g. a local `login` failure) |
 | `source.port` | integer | Login + Login-after-failures | Remote port (0 when unknown) |
-| `process.pid` | integer | All except test alert | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
+| `process.pid` | integer | All except test alert and heartbeat | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
 | `process.user.id` | string | Login/Session | UID of the PAM-handled process |
-| `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, ...). Still sent in every payload |
+| `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, ...). Still sent in every payload |
 | `pamsignal.actor` | string | Session opened (when known) | Account that logged in to the session `sudo`/`su` ran from, usually who ran it (see the chat text format above for the `su` caveat). `user.name` stays the session's user. Absent when it equals `user.name` (an SSH login), for a console login (`LOGIN`), or when pam_unix logs no name |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive`, or `unknown` |
 | `pamsignal.attempts` | integer | Brute-force | Number of failed attempts that breached the threshold |
 | `pamsignal.failures` | integer | Login-after-failures | Length of the run of failed attempts that preceded the successful login |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Configured time window |
+| `pamsignal.version` | string | Heartbeat | Daemon version |
+| `pamsignal.stream` | string | Heartbeat | Random ID of this daemon start; a new value means the daemon restarted |
+| `pamsignal.last_sequence` | integer | Heartbeat | Last journal `EVENT_SEQUENCE` handed out in this stream, 0 before the first event |
+| `pamsignal.heartbeat_sec` | integer | Heartbeat | Interval in force, so the receiver knows when to expect the next heartbeat |
 | `labels.provider` | string | All, when set | The `provider` config value |
 | `labels.service_name` | string | All, when set | The `service_name` config value |
 

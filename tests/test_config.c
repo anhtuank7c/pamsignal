@@ -51,6 +51,7 @@ static void test_config_defaults(void **state) {
     assert_int_equal(cfg.alert_cooldown_sec, PS_DEFAULT_ALERT_COOLDOWN_SEC);
     assert_int_equal(cfg.webhook_heartbeat_sec,
                      PS_DEFAULT_WEBHOOK_HEARTBEAT_SEC);
+    assert_int_equal(cfg.webhook_heartbeat_post, 0);
 
     // All string fields should be empty
     assert_int_equal(cfg.telegram_bot_token[0], '\0');
@@ -243,6 +244,15 @@ static void test_config_heartbeat_range(void **state) {
     cleanup_tmp();
 
     write_tmp_config("webhook_heartbeat_sec = -1\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_post = 1\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.webhook_heartbeat_post, 1);
+    cleanup_tmp();
+
+    write_tmp_config("webhook_heartbeat_post = 2\n");
     assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
     cleanup_tmp();
 }

@@ -1337,6 +1337,8 @@ static void test_flush_copy_needs_two_dirs(void **state) {
     w.runtime_boot = k.boot;
     w.runtime_mono = 900;
     assert_int_equal(ps_flush_copy(&w, PS_DIR_PERSISTENT, &k), 0);
+}
+
 // A heartbeat is due at once, then every interval; 0 turns them off.
 static void test_heartbeat_due(void **state) {
     (void)state;

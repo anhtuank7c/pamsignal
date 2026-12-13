@@ -125,3 +125,7 @@
 # daemon version, stream ID and last event sequence number, so a journal
 # consumer can tell a quiet host from one that stopped reporting.
 # webhook_heartbeat_sec = 300
+# 1 = also post each heartbeat to webhook_url (event.kind "state",
+# event.action "heartbeat"). Off by default so existing receivers see no new
+# payloads. Never sent to chat channels.
+# webhook_heartbeat_post = 0

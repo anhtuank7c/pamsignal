@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -801,6 +802,34 @@ static void format_login_after_failures_json(const ps_config_t *cfg,
              ps_service_str(event->service), event->source_ip, event->port,
              (int)event->pid, ps_auth_method_str(event->auth_method), failures,
              window, labels_json);
+}
+
+// ECS JSON for a heartbeat. event.kind "state" marks it as a report on the
+// daemon itself, not an authentication event.
+static void format_heartbeat_json(const ps_config_t *cfg,
+                                  const ps_heartbeat_t *hb, char *buf,
+                                  size_t len) {
+    char timebuf[32];
+    char esc_host[512], esc_stream[80];
+    char labels_json[320];
+    char id_json[PS_EVENT_ID_MAX + 8];
+    ps_format_timestamp(hb->timestamp_usec, timebuf, sizeof(timebuf));
+    json_escape(hb->hostname ? hb->hostname : "", esc_host, sizeof(esc_host));
+    json_escape(hb->stream ? hb->stream : "", esc_stream, sizeof(esc_stream));
+    format_labels_json(cfg, labels_json, sizeof(labels_json));
+    format_event_id_json(hb->event_id, id_json, sizeof(id_json));
+
+    snprintf(buf, len,
+             "{\"@timestamp\":\"%s\","
+             "\"event\":{%s\"action\":\"heartbeat\","
+             "\"category\":[\"process\"],\"kind\":\"state\","
+             "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
+             "\"host\":{\"hostname\":\"%s\"},"
+             "\"pamsignal\":{\"event_type\":\"HEARTBEAT\","
+             "\"version\":\"%s\",\"stream\":\"%s\","
+             "\"last_sequence\":%" PRIu64 ",\"heartbeat_sec\":%d}%s}",
+             timebuf, id_json, esc_host, PAMSIGNAL_VERSION, esc_stream,
+             hb->last_sequence, hb->interval_sec, labels_json);
 }
 
 static void format_test_text(const ps_config_t *cfg, const char *host,
@@ -1814,6 +1843,15 @@ void ps_notify_login_after_failures(const ps_config_t *cfg,
         curl_config_t cc = webhook_curl_config(cfg);
         post_alert(&cc, json);
     }
+}
+
+void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb) {
+    if (!cfg || !hb || !cfg->webhook_heartbeat_post || !cfg->webhook_url[0])
+        return;
+    char json[2048];
+    format_heartbeat_json(cfg, hb, json, sizeof(json));
+    curl_config_t cc = webhook_curl_config(cfg);
+    post_alert(&cc, json);
 }
 
 // --- Test alert (--test-alert) ---

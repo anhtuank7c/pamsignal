@@ -41,6 +41,20 @@ void ps_notify_login_after_failures(const ps_config_t *cfg,
                                     const ps_pam_event_t *event, int failures,
                                     int window_sec);
 
+// A heartbeat, as written to the journal (see journal_watch.c).
+typedef struct {
+    const char *event_id;
+    const char *stream;
+    const char *hostname;
+    uint64_t last_sequence;
+    int interval_sec;
+    uint64_t timestamp_usec;
+} ps_heartbeat_t;
+
+// Post a heartbeat to the custom webhook when webhook_heartbeat_post is set
+// and webhook_url is configured. Heartbeats never go to chat channels.
+void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb);
+
 // Send a test message to every configured channel and wait for each curl to
 // finish, printing one result line per channel to stdout. Unlike the alert
 // paths above this is synchronous and treats an HTTP error status as a

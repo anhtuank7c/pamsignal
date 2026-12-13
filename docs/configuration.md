@@ -73,8 +73,9 @@ webhook_client_cert = /etc/pamsignal/webhook-client.crt
 webhook_client_key  = /etc/pamsignal/webhook-client.key
 webhook_ca_bundle   = /etc/pamsignal/webhook-ca.pem
 
-# Heartbeat entries in the journal (0 = off)
+# Heartbeat entries in the journal (0 = off), optionally posted to the webhook
 webhook_heartbeat_sec = 300
+webhook_heartbeat_post = 0
 ```
 
 ## Brute-force detection
@@ -266,8 +267,9 @@ See [Alerts → Custom webhook (ECS JSON)](./alerts.md#custom-webhook-ecs-json) 
 | Key | Default | Range | Description |
 |-----|---------|-------|-------------|
 | `webhook_heartbeat_sec` | `300` | 0 - 86400 | Seconds between heartbeat entries in the journal (0 = off) |
+| `webhook_heartbeat_post` | `0` | 0 - 1 | `1` also posts each heartbeat to `webhook_url` |
 
-The daemon writes a `heartbeat` entry to the journal right after it starts and then every `webhook_heartbeat_sec` seconds. It carries the daemon version, the stream ID and the last event sequence number, so a consumer of the journal can tell a quiet host (heartbeats arrive, no events) from a host or pipeline that stopped reporting (nothing arrives), and can spot events lost at the end of a stream. The fields are listed in the [architecture doc](architecture.md#structured-journal-fields). Heartbeats are not sent to chat channels or posted to the webhook; the journal forwarder planned in [ADR-0001](adr/0001-reliable-webhook-delivery.md) will deliver them. A change takes effect at the next reload and counts from the last heartbeat written.
+The daemon writes a `heartbeat` entry to the journal right after it starts and then every `webhook_heartbeat_sec` seconds. It carries the daemon version, the stream ID and the last event sequence number, so a consumer of the journal can tell a quiet host (heartbeats arrive, no events) from a host or pipeline that stopped reporting (nothing arrives), and can spot events lost at the end of a stream. The fields are listed in the [architecture doc](architecture.md#structured-journal-fields). Heartbeats never go to chat channels. With `webhook_heartbeat_post = 1` and `webhook_url` set, each one is also posted to the webhook (payload in [Alerts → Custom webhook](./alerts.md#custom-webhook-ecs-json)); it is off by default so existing receivers get no new payloads. The journal forwarder planned in [ADR-0001](adr/0001-reliable-webhook-delivery.md) will deliver heartbeats from the journal instead. A change takes effect at the next reload and counts from the last heartbeat written.
 
 ## CLI flags
 

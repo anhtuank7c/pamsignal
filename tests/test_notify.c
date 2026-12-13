@@ -291,6 +291,41 @@ static void test_format_event_json_event_id(void **state) {
                     "0000000000001f3b\",\"action\":\"login_failure\""));
 }
 
+// Heartbeat JSON: event.kind state, the stream and last sequence, labels,
+// and the ID first in the event object.
+static void test_format_heartbeat_json(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    snprintf(cfg.provider, sizeof(cfg.provider), "%s", "aws");
+    ps_heartbeat_t hb = {
+        .event_id = "0123456789abcdef0123456789abcdef-hb-0000000000000002",
+        .stream = "0123456789abcdef0123456789abcdef",
+        .hostname = "web-\"01",
+        .last_sequence = 42,
+        .interval_sec = 300,
+        .timestamp_usec = 1774794181000000ULL};
+
+    char buf[2048];
+    format_heartbeat_json(&cfg, &hb, buf, sizeof(buf));
+    assert_non_null(
+        strstr(buf, "\"event\":{\"id\":\"0123456789abcdef0123456789abcdef-hb-"
+                    "0000000000000002\",\"action\":\"heartbeat\","
+                    "\"category\":[\"process\"],\"kind\":\"state\""));
+    assert_non_null(strstr(buf, "\"host\":{\"hostname\":\"web-\\\"01\"}"));
+    assert_non_null(strstr(buf,
+                           "\"stream\":\"0123456789abcdef0123456789abcdef\","
+                           "\"last_sequence\":42,\"heartbeat_sec\":300}"));
+    assert_non_null(strstr(buf, "\"version\":\"" PAMSIGNAL_VERSION "\""));
+    assert_non_null(strstr(buf, "\"labels\":{\"provider\":\"aws\"}}"));
+    assert_int_equal(buf[strlen(buf) - 1], '}');
+
+    // An invalid ID is left out rather than sent changed.
+    hb.event_id = "bad id";
+    format_heartbeat_json(&cfg, &hb, buf, sizeof(buf));
+    assert_non_null(strstr(buf, "\"event\":{\"action\":\"heartbeat\""));
+}
+
 static void test_format_event_json_session_event_id(void **state) {
     (void)state;
     ps_config_t cfg;
@@ -1875,6 +1910,7 @@ int main(void) {
         cmocka_unit_test(test_format_event_json_event_id),
         cmocka_unit_test(test_format_event_json_session_event_id),
         cmocka_unit_test(test_format_detection_json_event_id),
+        cmocka_unit_test(test_format_heartbeat_json),
         cmocka_unit_test(test_format_event_id_json_rejects_unexpected),
         cmocka_unit_test(test_format_event_json_login_success),
         cmocka_unit_test(test_format_event_json_session_open),

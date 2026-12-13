@@ -92,6 +92,8 @@ typedef struct {
 
     // Seconds between heartbeat journal entries (0 = none).
     int webhook_heartbeat_sec; // 0..86400
+    // 1: also post each heartbeat to webhook_url. Default 0.
+    int webhook_heartbeat_post; // 0..1
 
     // Chat-dispatch filter (bitmask of PS_NOTIFY_*). Default PS_NOTIFY_ALL.
     unsigned int enable_notification_type;

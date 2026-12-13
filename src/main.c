@@ -257,8 +257,11 @@ static int run_check_config(void) {
         printf(" none (events are only written to the journal)");
     printf("\n  trusted sources: %d\n", g_config.trusted_sources_count);
     if (g_config.webhook_heartbeat_sec > 0)
-        printf("  heartbeat: every %d s (journal)\n",
-               g_config.webhook_heartbeat_sec);
+        printf("  heartbeat: every %d s (journal%s)\n",
+               g_config.webhook_heartbeat_sec,
+               g_config.webhook_heartbeat_post && g_config.webhook_url[0]
+                   ? " and webhook"
+                   : "");
     else
         printf("  heartbeat: off\n");
     printf("  message style: %s\n",
