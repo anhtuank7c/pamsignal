@@ -1042,7 +1042,11 @@ static void ps_daemon_entry(sd_journal *j, void *ctx) {
 // removed is drained one last time and closed. inotify on the journal
 // directories wakes the loop on appends and new files; a rescan every
 // PS_RESCAN_USEC covers lost events and a directory that appears later
-// (persistent storage enabled after startup).
+// (persistent storage enabled after startup). journald creates a file
+// before it writes the header, so a scan woken by the new name can find it
+// empty and fail to open it; the appends that follow are not scan events,
+// so for PS_RESCAN_USEC after such a failure the scan is retried every
+// PS_RETRY_USEC instead of waiting for the next periodic one.
 //
 // The same entry can sit in two files: journald copies the runtime journal
 // (/run) into the persistent one (/var) when it flushes, keeping the
@@ -1068,6 +1072,7 @@ static void ps_daemon_entry(sd_journal *j, void *ctx) {
 #define PS_SYSTEM_JOURNAL   "system.journal"
 #define PS_PATH_MAX         512
 #define PS_RESCAN_USEC      (10ULL * 1000000ULL)
+#define PS_RETRY_USEC       (200ULL * 1000ULL)
 #define PS_WARN_USEC        (60ULL * 1000000ULL)
 #define PS_RECENT_MAX       256
 #define PS_INOTIFY_MASK                                                \
@@ -1114,6 +1119,9 @@ struct ps_journal_watch {
     int need_scan;
     int quiet; // --diagnose-journal: never log to the journal
     uint64_t last_scan_usec;
+    int open_failed; // files the current scan could not open
+    // Until then, retry a failed open every PS_RETRY_USEC; 0 when none.
+    uint64_t retry_until_usec;
     uint64_t last_warn_usec;
     uint64_t last_limit_warn_usec;
     int refused; // files the last scan left unread for lack of a slot
@@ -1416,6 +1424,7 @@ static void ps_watch_add_file(ps_journal_watch_t *w, int dirfd, int dirindex,
     if (r < 0) {
         // Retried at the next rescan; a file journald is still creating
         // has no valid header yet.
+        w->open_failed++;
         ps_watch_warn(w, "cannot open journal file", path, -r);
         return;
     }
@@ -1470,6 +1479,9 @@ static void ps_watch_open_new(ps_journal_watch_t *w, int d, int startup) {
 // for its successor. startup: position new sources at their end.
 static void ps_watch_scan(ps_journal_watch_t *w, int startup, ps_entry_fn_t fn,
                           void *ctx) {
+    int woken = w->need_scan;
+
+    w->open_failed = 0;
     for (int i = 0; i < w->source_count; i++)
         w->sources[i].seen = 0;
 
@@ -1503,8 +1515,16 @@ static void ps_watch_scan(ps_journal_watch_t *w, int startup, ps_entry_fn_t fn,
                          "them (su, sudo by those users) are missed",
                          w->refused, PS_USER_SOURCES_MAX);
 
+    uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
+    // Only a scan woken by a change in the directory starts a retry
+    // window: a file that stays unreadable is then retried by the periodic
+    // scan alone, as before.
+    if (w->open_failed == 0)
+        w->retry_until_usec = 0;
+    else if (woken)
+        w->retry_until_usec = now + PS_RESCAN_USEC;
     w->need_scan = 0;
-    w->last_scan_usec = ps_clock_usec(CLOCK_MONOTONIC);
+    w->last_scan_usec = now;
 }
 
 // Consumes pending inotify events and notes whether the set of files may
@@ -1549,6 +1569,8 @@ static void ps_watch_wait(ps_journal_watch_t *w, int timeout_ms) {
 // One round of the read loop: wait, pick up file changes, drain.
 static void ps_watch_step(ps_journal_watch_t *w, int timeout_ms,
                           ps_entry_fn_t fn, void *ctx) {
+    if (w->retry_until_usec != 0 && timeout_ms > (int)(PS_RETRY_USEC / 1000ULL))
+        timeout_ms = (int)(PS_RETRY_USEC / 1000ULL);
     ps_watch_wait(w, timeout_ms);
 
     // Drain before rescanning, so a file that was just archived is read to
@@ -1556,7 +1578,11 @@ static void ps_watch_step(ps_journal_watch_t *w, int timeout_ms,
     ps_watch_drain_all(w, fn, ctx);
 
     uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
-    if (w->need_scan || now - w->last_scan_usec >= PS_RESCAN_USEC) {
+    int retry = w->retry_until_usec != 0 && now < w->retry_until_usec &&
+                now - w->last_scan_usec >= PS_RETRY_USEC;
+    if (w->retry_until_usec != 0 && now >= w->retry_until_usec)
+        w->retry_until_usec = 0;
+    if (w->need_scan || retry || now - w->last_scan_usec >= PS_RESCAN_USEC) {
         ps_watch_scan(w, 0, fn, ctx);
         ps_watch_drain_all(w, fn, ctx); // files that just appeared
     }

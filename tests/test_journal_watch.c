@@ -1425,6 +1425,69 @@ static void test_watch_scan_skips_non_journals(void **state) {
     ps_watch_free(w);
 }
 
+// A file that appears before journald has written its header cannot be
+// opened yet. When the scan was woken by the directory changing, it is
+// retried every PS_RETRY_USEC for a while instead of at the next periodic
+// scan; a file that stays unreadable falls back to the periodic scan.
+static void test_watch_retries_file_without_header(void **state) {
+    (void)state;
+    char dir[] = "/tmp/pamsignal-retry-XXXXXX";
+    assert_non_null(mkdtemp(dir));
+
+    ps_journal_watch_t *w = NULL;
+    int calls = 0;
+    assert_int_equal(ps_watch_new(&w, dir, NULL, 1), 0);
+    ps_watch_scan(w, 1, count_entry, &calls);
+    assert_true(w->retry_until_usec == 0);
+
+    // journald has created the file, not written it yet.
+    char path[256];
+    snprintf(path, sizeof(path), "%s/system.journal", dir);
+    FILE *f = fopen(path, "w");
+    assert_non_null(f);
+    fclose(f);
+
+    w->need_scan = 1;
+    ps_watch_scan(w, 0, count_entry, &calls);
+    assert_int_equal(w->source_count, 0);
+    assert_int_equal(w->open_failed, 1);
+    assert_true(w->retry_until_usec > w->last_scan_usec);
+
+    // No directory event follows, yet the next step scans again.
+    uint64_t last = w->last_scan_usec;
+    struct timespec pause = {.tv_nsec = (long)(PS_RETRY_USEC * 1000ULL)};
+    nanosleep(&pause, NULL);
+    ps_watch_step(w, 0, count_entry, &calls);
+    assert_true(w->last_scan_usec > last);
+    assert_true(w->retry_until_usec != 0);
+
+    // Once the window is over, only the periodic scan retries.
+    w->retry_until_usec = ps_clock_usec(CLOCK_MONOTONIC) - 1;
+    last = w->last_scan_usec;
+    ps_watch_step(w, 0, count_entry, &calls);
+    assert_true(w->last_scan_usec == last);
+    assert_true(w->retry_until_usec == 0);
+
+    // A periodic scan that fails again does not open a new window.
+    ps_watch_scan(w, 0, count_entry, &calls);
+    assert_int_equal(w->open_failed, 1);
+    assert_true(w->retry_until_usec == 0);
+
+    // A scan that opens everything closes the window.
+    w->need_scan = 1;
+    ps_watch_scan(w, 0, count_entry, &calls);
+    assert_true(w->retry_until_usec != 0);
+    unlink(path);
+    w->need_scan = 1;
+    ps_watch_scan(w, 0, count_entry, &calls);
+    assert_int_equal(w->open_failed, 0);
+    assert_true(w->retry_until_usec == 0);
+
+    assert_int_equal(calls, 0);
+    ps_watch_free(w);
+    rmdir(dir);
+}
+
 static void test_diag_time_formats_utc(void **state) {
     (void)state;
     char buf[32];
@@ -1583,6 +1646,7 @@ int main(void) {
         cmocka_unit_test(test_heartbeat_due),
         cmocka_unit_test(test_heartbeat_id),
         cmocka_unit_test(test_watch_scan_skips_non_journals),
+        cmocka_unit_test(test_watch_retries_file_without_header),
         cmocka_unit_test(test_diag_time_formats_utc),
         cmocka_unit_test_teardown(test_diagnose_reports_errors, teardown_gate),
         cmocka_unit_test_teardown(test_diagnose_empty_directory_is_clean,
