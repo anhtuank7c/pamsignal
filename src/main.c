@@ -64,6 +64,14 @@ static void print_help(void) {
         "                         and retry until each one is delivered\n"
         "                         (webhook_delivery = journal). Run by\n"
         "                         pamsignal-forward.service.\n"
+        "      --diagnose-forward Rehearse a forwarder start without sending\n"
+        "                         anything: print where it would resume from\n"
+        "                         the saved cursor, whether it would report a\n"
+        "                         delivery gap, and how many entries it would\n"
+        "                         send, then exit (0 = no gap, 3 = gap).\n"
+        "                         --journal-dir PATH, --state-dir PATH and\n"
+        "                         --boot-id ID replay a captured journal and\n"
+        "                         cursor.\n"
         "  -V, --version          Print version and exit.\n"
         "  -h, --help             Print this help message and exit.\n"
         "\n"
@@ -86,7 +94,8 @@ typedef enum {
     PS_MODE_CHECK_CONFIG,
     PS_MODE_TEST_ALERT,
     PS_MODE_DIAGNOSE_JOURNAL,
-    PS_MODE_FORWARD
+    PS_MODE_FORWARD,
+    PS_MODE_DIAGNOSE_FORWARD
 } ps_run_mode_t;
 
 // Returns the argument of option argv[*i], advancing *i past it. Exits
@@ -117,12 +126,18 @@ static uint64_t usec_arg(const char *val) {
 
 static void parse_args(int argc, char *argv[], int *foreground,
                        const char **config_path, ps_run_mode_t *mode,
-                       ps_diagnose_opts_t *diag) {
+                       ps_diagnose_opts_t *diag,
+                       ps_forward_diag_opts_t *fdiag) {
     *foreground = 0;
     *config_path = PS_DEFAULT_CONFIG_PATH;
     *mode = PS_MODE_DAEMON;
     memset(diag, 0, sizeof(*diag));
-    const char *diag_only = NULL;
+    memset(fdiag, 0, sizeof(*fdiag));
+    // Options of the two rehearsals: journal_only for --diagnose-journal,
+    // forward_only for --diagnose-forward, shared for either.
+    const char *journal_only = NULL;
+    const char *forward_only = NULL;
+    const char *shared = NULL;
 
     for (int i = 1; i < argc; i++) {
         // --version / --help exit immediately, before any privilege or
@@ -151,22 +166,29 @@ static void parse_args(int argc, char *argv[], int *foreground,
             *mode = PS_MODE_DIAGNOSE_JOURNAL;
         } else if (strcmp(argv[i], "--forward") == 0) {
             *mode = PS_MODE_FORWARD;
+        } else if (strcmp(argv[i], "--diagnose-forward") == 0) {
+            *mode = PS_MODE_DIAGNOSE_FORWARD;
         } else if (strcmp(argv[i], "--journal-dir") == 0) {
-            diag_only = argv[i];
+            shared = argv[i];
             diag->journal_dir = option_arg(argc, argv, &i, "a PATH");
+            fdiag->journal_dir = diag->journal_dir;
         } else if (strcmp(argv[i], "--runtime-journal-dir") == 0) {
-            diag_only = argv[i];
+            journal_only = argv[i];
             diag->runtime_journal_dir = option_arg(argc, argv, &i, "a PATH");
         } else if (strcmp(argv[i], "--boot-id") == 0) {
-            diag_only = argv[i];
+            shared = argv[i];
             diag->boot_id = option_arg(argc, argv, &i, "an ID");
+            fdiag->boot_id = diag->boot_id;
+        } else if (strcmp(argv[i], "--state-dir") == 0) {
+            forward_only = argv[i];
+            fdiag->state_dir = option_arg(argc, argv, &i, "a PATH");
         } else if (strcmp(argv[i], "--start-monotonic") == 0) {
-            diag_only = argv[i];
+            journal_only = argv[i];
             diag->start_mono_usec =
                 usec_arg(option_arg(argc, argv, &i, "a USEC"));
             diag->have_start_mono = 1;
         } else if (strcmp(argv[i], "--follow") == 0) {
-            diag_only = argv[i];
+            journal_only = argv[i];
             uint64_t sec = usec_arg(option_arg(argc, argv, &i, "a SECONDS"));
             if (sec == 0 || sec > 3600) {
                 fprintf(stderr,
@@ -175,7 +197,7 @@ static void parse_args(int argc, char *argv[], int *foreground,
             }
             diag->follow_sec = (unsigned)sec;
         } else if (strcmp(argv[i], "--start-realtime") == 0) {
-            diag_only = argv[i];
+            journal_only = argv[i];
             diag->start_rt_usec =
                 usec_arg(option_arg(argc, argv, &i, "a USEC"));
             diag->have_start_rt = 1;
@@ -194,11 +216,24 @@ static void parse_args(int argc, char *argv[], int *foreground,
         }
     }
 
-    if (diag_only && *mode != PS_MODE_DIAGNOSE_JOURNAL) {
+    const char *wrong = NULL;
+    const char *applies = NULL;
+    if (journal_only && *mode != PS_MODE_DIAGNOSE_JOURNAL) {
+        wrong = journal_only;
+        applies = "--diagnose-journal";
+    } else if (forward_only && *mode != PS_MODE_DIAGNOSE_FORWARD) {
+        wrong = forward_only;
+        applies = "--diagnose-forward";
+    } else if (shared && *mode != PS_MODE_DIAGNOSE_JOURNAL &&
+               *mode != PS_MODE_DIAGNOSE_FORWARD) {
+        wrong = shared;
+        applies = "--diagnose-journal and --diagnose-forward";
+    }
+    if (wrong) {
         fprintf(stderr,
-                "pamsignal: option '%s' only applies to --diagnose-journal\n"
+                "pamsignal: option '%s' only applies to %s\n"
                 "Try 'pamsignal --help' for more information.\n",
-                diag_only);
+                wrong, applies);
         exit(2);
     }
 }
@@ -340,6 +375,25 @@ static int run_test_alert(void) {
     return 0;
 }
 
+// The flag that selects mode, for messages.
+static const char *mode_flag(ps_run_mode_t mode) {
+    switch (mode) {
+    case PS_MODE_CHECK_CONFIG:
+        return "--check-config";
+    case PS_MODE_TEST_ALERT:
+        return "--test-alert";
+    case PS_MODE_DIAGNOSE_JOURNAL:
+        return "--diagnose-journal";
+    case PS_MODE_DIAGNOSE_FORWARD:
+        return "--diagnose-forward";
+    case PS_MODE_FORWARD:
+        return "--forward";
+    case PS_MODE_DAEMON:
+    default:
+        return "";
+    }
+}
+
 // --forward: the journal forwarder, run in the foreground by
 // pamsignal-forward.service.
 static int run_forward(void) {
@@ -367,7 +421,8 @@ int main(int argc, char *argv[]) {
     const char *config_path;
     ps_run_mode_t mode;
     ps_diagnose_opts_t diag;
-    parse_args(argc, argv, &foreground, &config_path, &mode, &diag);
+    ps_forward_diag_opts_t fdiag;
+    parse_args(argc, argv, &foreground, &config_path, &mode, &diag, &fdiag);
 
     if (geteuid() == 0 && mode != PS_MODE_DAEMON && mode != PS_MODE_FORWARD) {
         // Same non-root invariant as the daemon: the ownership checks on the
@@ -379,10 +434,7 @@ int main(int argc, char *argv[]) {
                 "the service user so the\n"
                 "result matches what the daemon will see:\n"
                 "  sudo -u pamsignal pamsignal %s\n",
-                mode == PS_MODE_CHECK_CONFIG
-                    ? "--check-config"
-                    : (mode == PS_MODE_TEST_ALERT ? "--test-alert"
-                                                  : "--diagnose-journal"));
+                mode_flag(mode));
         return 1;
     }
 
@@ -400,8 +452,10 @@ int main(int argc, char *argv[]) {
     // The config and alert checks never read the journal, so they do not
     // need the systemd-journal group; neither does a diagnosis of a journal
     // directory given on the command line.
-    int needs_journal = mode == PS_MODE_DAEMON || mode == PS_MODE_FORWARD ||
-                        (mode == PS_MODE_DIAGNOSE_JOURNAL && !diag.journal_dir);
+    int needs_journal =
+        mode == PS_MODE_DAEMON || mode == PS_MODE_FORWARD ||
+        (mode == PS_MODE_DIAGNOSE_JOURNAL && !diag.journal_dir) ||
+        (mode == PS_MODE_DIAGNOSE_FORWARD && !fdiag.journal_dir);
     if (needs_journal && !has_journal_access()) {
         const char *user = getenv("USER");
         fprintf(stderr,
@@ -415,9 +469,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // The diagnosis reads only the journal: no config, no alert channels.
+    // The diagnoses read only the journal (and the forwarder's cursor): no
+    // config, no alert channels.
     if (mode == PS_MODE_DIAGNOSE_JOURNAL)
         return ps_journal_diagnose(&diag, stdout);
+    if (mode == PS_MODE_DIAGNOSE_FORWARD)
+        return ps_forward_diagnose(&fdiag, stdout);
 
     // Resolve config path to absolute before daemonize calls chdir("/").
     // Failure modes:

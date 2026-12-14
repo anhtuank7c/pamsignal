@@ -117,7 +117,7 @@ meson test -C build-asan --print-errorlogs
 
 | Workflow | Runs on | What it does |
 |----------|---------|--------------|
-| `.github/workflows/ci.yml` | Push to `main`, pull requests to `main` | `sanitizers`: build and run all test suites with ASAN + UBSAN. `who-did-what`: `shellcheck` plus the `examples/who-did-what/tests/e2e.sh` end-to-end test on a full VM with auditd |
+| `.github/workflows/ci.yml` | Push to `main`, pull requests to `main` | `sanitizers`: build and run all test suites with ASAN + UBSAN. `who-did-what`: `shellcheck` plus the `examples/who-did-what/tests/e2e.sh` end-to-end test on a full VM with auditd. `forwarder`: the forwarder cases of the [journal layout lab](#journal-layout-lab), then `tests/forward_e2e.sh` on a full VM (see [End-to-end testing](#end-to-end-testing)) |
 | `.github/workflows/grafana-integration.yml` | Changes under `examples/grafana/` or to `docs/grafana-integration.md` | Starts the Grafana, Loki and Alloy compose stack and runs its verify script |
 | `.github/workflows/release-packages.yml` | Published release, or manual run | Checks that `meson.build`, `debian/changelog` and `pamsignal.spec` agree on the version; builds and signs the `.deb` (Ubuntu 24.04 and Focal) and `.rpm` (Fedora, EL9); tests them (see [Supported distributions](distros.md)); publishes the apt/dnf repo |
 | `.github/workflows/claude.yml` | Issue or PR comments that mention `@claude` | On-demand Claude Code assistant; there is no automatic review on every PR |
@@ -223,11 +223,19 @@ sudo kill $(pgrep pamsignal)
 | `--config PATH` | `-c PATH` | Use alternative config file path |
 | `--check-config` | `-t` | Validate the config file, print enabled channels, exit (0 = valid). Refuses to run as root |
 | `--test-alert` | `-T` | Send a test message to every configured channel and exit (0 = all delivered). Refuses to run as root |
+| `--forward` | | Run the journal forwarder (`webhook_delivery = journal`), as `pamsignal-forward.service` does |
+| `--diagnose-forward` | | Rehearse a forwarder start: print where it would resume from the saved cursor, whether it would report a delivery gap, and how many entries it would send (0 = no gap, 3 = gap). `--journal-dir PATH`, `--state-dir PATH` (the directory holding `forward.cursor`) and `--boot-id ID` replay a captured journal and cursor. Refuses to run as root |
 | `--diagnose-journal` | | Rehearse startup against the journal and print which files would be read and what the first read returns, metadata only (0 = nothing old, 3 = old entries would be read). `--follow SECONDS` keeps reading and counts new entries. `--journal-dir PATH`, `--boot-id ID`, `--start-monotonic USEC` and `--start-realtime USEC` replay a captured layout; `--runtime-journal-dir PATH` adds a runtime directory next to it, to replay a flush from `/run` to `/var`. Refuses to run as root |
 | `--version` | `-V` | Print version and exit |
 | `--help` | `-h` | Print usage and exit |
 
 Two scripts automate the manual checks: `test_e2e.sh` runs the freshly built binary as the `pamsignal` user and generates events; `tests/scenario.sh` builds and installs the `.deb` on a Debian/Ubuntu host, then runs sshd and sudo brute-force scenarios against a mock webhook (it changes the host and asks before it starts).
+
+`tests/forward_e2e.sh` tests reliable webhook delivery (`webhook_delivery = journal`) end to end. It installs the build into `/usr/local`, starts `pamsignal.service` and `pamsignal-forward.service` against a local HTTPS receiver, and drives real sshd logins. It checks that every event arrives once and without sequence holes while the receiver answers 503, goes down during a forwarder restart, or rejects a payload with 400; that `--diagnose-forward` agrees with the forwarder; that vacuumed and unreadable cursors produce a `delivery_gap` event; and that a reload to `direct` stops the forwarder. It changes the host, so run it only on a throwaway VM or container with systemd, as root, after `meson setup build --prefix=/usr/local --sysconfdir=/etc --localstatedir=/var`:
+
+```bash
+sudo bash tests/forward_e2e.sh build
+```
 
 ## Journal layout lab
 
@@ -247,3 +255,9 @@ tests/journal_lab/run.sh --strict   # also fail on layouts marked "known"
 `run.sh` ships two control layouts and the layouts of issue #52: restarts that keep the boot ID while the monotonic clock starts again from zero, including one rebuilt from the reporter's OpenVZ host. On those layouts one libsystemd handle over the whole journal compares entries by sequence number inside one file chain and by monotonic time across chains, the two disagree, and the old reader replayed old logins or stopped reading new entries depending on file names. Every layout must start `CLEAN`. Each is then checked live: the script writes new entries the way journald does while the reader runs (appends, a new user journal, a copy of entries in a second file, a rotation) and every auth entry must be read exactly once.
 
 Run the lab on the systemd version named in the report. A Debian 12 container (systemd 252) is enough, since nothing in it needs a running journald.
+
+`tests/journal_lab/forward.sh` does the same for the forwarder. `gen_pamsignal.py` writes the daemon's own structured entries (with entries from another uid next to them, which must be ignored), the script writes a cursor file, and `pamsignal --diagnose-forward --journal-dir DIR --state-dir DIR --boot-id ID` reports where the forwarder would resume. The cases: a first start with an earlier boot in the journal, a cursor at the end of a boot and in the middle of one, a cursor whose entry was vacuumed (a `delivery_gap`), the same entries copied under new cursors by a flush (no gap, nothing sent twice) and an unreadable cursor. Nothing depends on timing, so CI runs it on every pull request.
+
+```bash
+tests/journal_lab/forward.sh        # needs python3, systemd-journal-remote and journalctl; not as root
+```

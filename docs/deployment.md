@@ -177,6 +177,14 @@ journalctl -u pamsignal-forward -f
 
 The forwarder logs a warning for every failed attempt (`webhook delivery failed (HTTP 503), retrying event ... in 8 s`), one notice when the receiver is reachable again, and a warning for every payload the receiver refused. Its position in the journal is the cursor file `/var/lib/pamsignal/forward.cursor` (mode `0600`, owned by `pamsignal`). Deleting the file makes the next start send the current boot's events again; receivers that dedupe on `event.id` drop the copies.
 
+To see what the next start would do, without sending anything, run the rehearsal as the service user:
+
+```bash
+sudo -u pamsignal pamsignal --diagnose-forward
+```
+
+It prints the saved cursor, where the forwarder would resume (`after_cursor`; `walk_from_oldest` when that entry is no longer in the journal; `current_boot` without a usable cursor), the `delivery_gap` it would send first, if any, and how many entries are waiting (`would_send`). It exits `0`, or `3` when a gap would be reported. It only reads the journal and the cursor file.
+
 ### Persistent journal
 
 In this mode the journal is the queue, so it must survive a reboot: journald has to store it in `/var/log/journal`, not only in `/run/log/journal`. `--check-config` warns when `/var/log/journal/<machine-id>` does not exist.

@@ -177,6 +177,14 @@ journalctl -u pamsignal-forward -f
 
 Forwarder ghi một cảnh báo cho mỗi lần gửi thất bại (`webhook delivery failed (HTTP 503), retrying event ... in 8 s`), một thông báo khi receiver truy cập được trở lại, và một cảnh báo cho mỗi payload bị receiver từ chối. Vị trí của nó trong journal là file cursor `/var/lib/pamsignal/forward.cursor` (mode `0600`, thuộc `pamsignal`). Xóa file này thì lần khởi động sau sẽ gửi lại các sự kiện của boot hiện tại; receiver chống trùng theo `event.id` sẽ bỏ các bản sao.
 
+Muốn biết lần khởi động sau sẽ làm gì mà không gửi gì cả, hãy chạy bản diễn tập dưới user dịch vụ:
+
+```bash
+sudo -u pamsignal pamsignal --diagnose-forward
+```
+
+Lệnh in ra cursor đã lưu, vị trí forwarder sẽ tiếp tục (`after_cursor`; `walk_from_oldest` khi entry đó không còn trong journal; `current_boot` khi không có cursor dùng được), sự kiện `delivery_gap` sẽ gửi trước tiên nếu có, và số entry đang chờ (`would_send`). Lệnh thoát với mã `0`, hoặc `3` khi sẽ báo một khoảng trống. Nó chỉ đọc journal và file cursor.
+
 ### Journal lưu bền vững
 
 Ở chế độ này journal chính là hàng đợi, nên nó phải còn sau khi reboot: journald phải lưu nó trong `/var/log/journal`, không chỉ trong `/run/log/journal`. `--check-config` cảnh báo khi `/var/log/journal/<machine-id>` không tồn tại.

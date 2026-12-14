@@ -36,6 +36,15 @@ pamsignal \- real-time PAM authentication monitor with multi-channel alerts
 .IR PATH ]
 .br
 .B pamsignal
+.B \-\-diagnose\-forward
+.RB [ \-\-journal\-dir
+.IR PATH ]
+.RB [ \-\-state\-dir
+.IR PATH ]
+.RB [ \-\-boot\-id
+.IR ID ]
+.br
+.B pamsignal
 .RB { \-V \ |\  \-\-version }
 .br
 .B pamsignal
@@ -232,6 +241,48 @@ event is sent. Runs in the foreground; started by
 .BR pamsignal\-forward.service ,
 which the packages ship disabled. Refuses to run as root.
 .TP
+.B \-\-diagnose\-forward
+Rehearse a forwarder start and exit. Nothing is sent and the cursor file is
+not changed. The report on standard output shows the saved cursor, where
+the forwarder would resume
+.RB ( after_cursor ;
+.B walk_from_oldest
+when that entry is no longer in the journal;
+.B current_boot
+without a usable cursor), the
+.B delivery_gap
+event it would send first, if any, and how many entries it would send.
+The last line is the verdict:
+.B CLEAN
+or
+.BR GAP .
+Exit status is 0 for
+.B CLEAN
+and 3 for
+.BR GAP .
+It refuses to run as root; run it as the service user. No configuration
+file is read.
+.RS
+.TP
+.BI \-\-journal\-dir " PATH"
+Read the journal files in
+.I PATH
+instead of the local journal.
+.TP
+.BI \-\-state\-dir " PATH"
+Read the cursor file from
+.I PATH
+instead of
+.I $STATE_DIRECTORY
+or
+.IR /var/lib/pamsignal .
+.TP
+.BI \-\-boot\-id " ID"
+Use
+.I ID
+as the current boot ID instead of the detected one.
+.RE
+.TP
 .BR \-V ", " \-\-version
 Print the daemon's version (e.g. "pamsignal @VERSION@") to standard output
 and exit with status 0. Runs before any privilege check, so it works
@@ -388,11 +439,15 @@ and a
 .BR webhook_url ,
 or the state directory or the journal could not be opened. For
 .BR \-\-diagnose\-journal :
-the journal could not be opened.
+the journal could not be opened. For
+.BR \-\-diagnose\-forward :
+the state directory or the journal could not be opened.
 .TP
 .B 2
 Unrecognized option, an option without its argument, or a
 .B \-\-diagnose\-journal
+or
+.B \-\-diagnose\-forward
 sub-option used without it.
 .TP
 .B 3
@@ -401,6 +456,12 @@ the first read returned entries recorded before startup (verdict
 .B WALK
 or
 .BR REPLAY ).
+For
+.BR \-\-diagnose\-forward :
+a
+.B delivery_gap
+event would be sent (verdict
+.BR GAP ).
 .TP
 .B non\-zero (other)
 An internal subsystem failed to initialize: signal handlers, daemonize,

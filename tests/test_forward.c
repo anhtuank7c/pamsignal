@@ -880,6 +880,92 @@ static void test_json_refuses_without_id_or_room(void **state) {
     assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), -1);
 }
 
+// --- Rehearsal (--diagnose-forward) ---
+//
+// Journals with entries are replayed by tests/journal_lab/forward.sh; these
+// cover the paths that need none. tmpdir is both the state directory and an
+// empty journal directory.
+
+#define BOOT_ID "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+// Runs the rehearsal and returns its exit status; *report gets the output
+// (free it).
+static int diagnose(const char *state_dir, const char *boot, char **report) {
+    size_t len = 0;
+    FILE *out = open_memstream(report, &len);
+    assert_non_null(out);
+    ps_forward_diag_opts_t opts = {
+        .journal_dir = tmpdir, .state_dir = state_dir, .boot_id = boot};
+    int rc = ps_forward_diagnose(&opts, out);
+    fclose(out);
+    return rc;
+}
+
+static void test_diagnose_bad_boot_id(void **state) {
+    (void)state;
+    char *report = NULL;
+    assert_int_equal(diagnose(tmpdir, "not-a-boot-id", &report), 1);
+    free(report);
+}
+
+static void test_diagnose_missing_state_dir(void **state) {
+    (void)state;
+    char *report = NULL;
+    assert_int_equal(diagnose("/nonexistent/pamsignal", BOOT_ID, &report), 1);
+    free(report);
+}
+
+static void test_diagnose_state_dir_too_long(void **state) {
+    (void)state;
+    char longdir[1024];
+    memset(longdir, 'a', sizeof(longdir) - 1);
+    longdir[0] = '/';
+    longdir[sizeof(longdir) - 1] = '\0';
+    char *report = NULL;
+    assert_int_equal(diagnose(longdir, BOOT_ID, &report), 1);
+    free(report);
+}
+
+static void test_diagnose_first_start_empty_journal(void **state) {
+    (void)state;
+    char *report = NULL;
+    assert_int_equal(diagnose(tmpdir, BOOT_ID, &report), 0);
+    assert_non_null(strstr(report, "\ncursor: none\n"));
+    assert_non_null(strstr(report, "\nstart: current_boot\n"));
+    assert_non_null(strstr(report, "\ngap: none\n"));
+    assert_non_null(strstr(report, "\nwould_send: 0 "));
+    assert_null(strstr(report, "send.first"));
+    assert_non_null(strstr(report, "\nverdict: CLEAN\n"));
+    free(report);
+}
+
+static void test_diagnose_unreadable_cursor(void **state) {
+    (void)state;
+    write_file(PS_FORWARD_CURSOR_FILE, "not a cursor\n");
+    char *report = NULL;
+    assert_int_equal(diagnose(tmpdir, BOOT_ID, &report), 3);
+    assert_non_null(strstr(report, "\ncursor: unreadable\n"));
+    assert_non_null(strstr(report, "\ngap: cursor_unreadable "));
+    assert_non_null(strstr(report, "\nverdict: GAP"));
+    free(report);
+}
+
+static void test_diagnose_cursor_not_in_journal(void **state) {
+    (void)state;
+    // A well-formed cursor, but the (empty) journal holds no entry: nothing
+    // is known to be lost, so there is no gap.
+    write_file(PS_FORWARD_CURSOR_FILE,
+               "s=0123456789abcdef0123456789abcdef;i=5;b=" BOOT_ID
+               ";m=1;t=f4240;x=1\n");
+    char *report = NULL;
+    assert_int_equal(diagnose(tmpdir, BOOT_ID, &report), 0);
+    assert_non_null(strstr(report, "\ncursor: ok\n"));
+    assert_non_null(strstr(report, "\ncursor.saved: s=0123"));
+    assert_non_null(strstr(report, "\nstart: walk_from_oldest\n"));
+    assert_non_null(strstr(report, "\ngap: none\n"));
+    free(report);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_headers_simple_200),
@@ -896,6 +982,18 @@ int main(void) {
         cmocka_unit_test(test_backoff_jitter_bounded),
         cmocka_unit_test(test_backoff_retry_after),
         cmocka_unit_test(test_already_sent),
+        cmocka_unit_test_setup_teardown(test_diagnose_bad_boot_id, setup_dir,
+                                        teardown_dir),
+        cmocka_unit_test_setup_teardown(test_diagnose_missing_state_dir,
+                                        setup_dir, teardown_dir),
+        cmocka_unit_test_setup_teardown(test_diagnose_state_dir_too_long,
+                                        setup_dir, teardown_dir),
+        cmocka_unit_test_setup_teardown(test_diagnose_first_start_empty_journal,
+                                        setup_dir, teardown_dir),
+        cmocka_unit_test_setup_teardown(test_diagnose_unreadable_cursor,
+                                        setup_dir, teardown_dir),
+        cmocka_unit_test_setup_teardown(test_diagnose_cursor_not_in_journal,
+                                        setup_dir, teardown_dir),
         cmocka_unit_test_setup_teardown(test_cursor_missing, setup_dir,
                                         teardown_dir),
         cmocka_unit_test_setup_teardown(test_cursor_round_trip, setup_dir,

@@ -84,3 +84,38 @@ jobs:
 
       - name: End-to-end test
         run: sudo bash examples/who-did-what/tests/e2e.sh
+
+  forwarder:
+    name: forwarder e2e (systemd + HTTPS receiver)
+    # The forwarder runs as a systemd unit and reads real sshd events from
+    # the journal: that needs systemd as PID 1, which the hosted runner (a
+    # full VM) has and a container does not. The test installs pamsignal
+    # into /usr/local and creates users, which is fine on a throwaway runner.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config gcc libsystemd-dev \
+            systemd-journal-remote openssh-server sshpass openssl python3
+
+      - name: shellcheck
+        run: shellcheck tests/forward_e2e.sh tests/journal_lab/forward.sh
+
+      - name: Build
+        run: |
+          meson setup build --prefix=/usr/local --sysconfdir=/etc \
+            --localstatedir=/var
+          meson compile -C build
+
+      - name: Journal lab, forwarder cases
+        # Generated journals replayed through --diagnose-forward: resume
+        # from a cursor, vacuumed and unreadable cursors, flush copies.
+        run: sh tests/journal_lab/forward.sh build/pamsignal
+
+      - name: End-to-end test
+        run: sudo bash tests/forward_e2e.sh build

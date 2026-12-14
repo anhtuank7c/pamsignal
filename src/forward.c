@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -384,7 +385,38 @@ typedef struct {
     unsigned seen_next;
     uint64_t delivered;
     uint64_t rejected;
+    // Boot ID given on the command line (--diagnose-forward --boot-id).
+    int have_boot;
+    sd_id128_t boot;
+    // Set by --diagnose-forward: report on stdout, write nothing to the
+    // journal.
+    int quiet;
 } ps_forwarder_t;
+
+// Where position_journal() left the journal.
+typedef enum {
+    PS_FWD_START_BOOT,   // no usable cursor: from the start of this boot
+    PS_FWD_START_TAIL,   // no cursor and no boot ID: new entries only
+    PS_FWD_START_CURSOR, // right after the saved cursor
+    PS_FWD_START_WALK,   // cursor entry gone: walked from the oldest entry
+} ps_fwd_start_t;
+
+// What position_journal() found in the cursor file.
+typedef enum {
+    PS_FWD_CURSOR_NONE,
+    PS_FWD_CURSOR_UNREADABLE,
+    PS_FWD_CURSOR_OK,
+} ps_fwd_cursor_state_t;
+
+__attribute__((format(printf, 3, 4))) static void
+fwd_log(const ps_forwarder_t *f, int priority, const char *fmt, ...) {
+    if (f->quiet)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    sd_journal_printv(priority, fmt, ap);
+    va_end(ap);
+}
 
 static uint64_t now_usec(clockid_t clk) {
     struct timespec ts = {0};
@@ -634,7 +666,11 @@ static void make_gap(ps_fwd_entry_t *gap, const char *reason,
 // The current boot ID. The unit's ProcSubset=pid hides
 // /proc/sys/kernel/random/boot_id, so the unit also passes it in
 // PAMSIGNAL_BOOT_ID (the %b specifier), as for the daemon.
-static int current_boot(sd_id128_t *out) {
+static int current_boot(const ps_forwarder_t *f, sd_id128_t *out) {
+    if (f->have_boot) {
+        *out = f->boot;
+        return 0;
+    }
     if (sd_id128_get_boot(out) >= 0)
         return 0;
     const char *env = getenv("PAMSIGNAL_BOOT_ID");
@@ -645,10 +681,13 @@ static int current_boot(sd_id128_t *out) {
 
 // Places the journal so the next sd_journal_next() returns the first entry
 // not yet delivered. *pending is set when the journal already sits on that
-// entry. Fills *gap (kind PS_FWD_GAP) when entries may have been lost.
-static void position_journal(ps_forwarder_t *f, int *pending,
-                             ps_fwd_entry_t *gap) {
+// entry. Fills *gap (kind PS_FWD_GAP) when entries may have been lost, and
+// *cursor_state with what the cursor file held. Returns where it started.
+static ps_fwd_start_t position_journal(ps_forwarder_t *f, int *pending,
+                                       ps_fwd_entry_t *gap,
+                                       ps_fwd_cursor_state_t *cursor_state) {
     *pending = 0;
+    *cursor_state = PS_FWD_CURSOR_NONE;
     gap->kind = PS_FWD_SKIP;
     sd_journal *j = f->j;
 
@@ -660,33 +699,52 @@ static void position_journal(ps_forwarder_t *f, int *pending,
 
     if (r < 0) {
         if (r != -ENOENT) {
-            sd_journal_print(LOG_WARNING,
-                             "pamsignal-forward: the saved cursor cannot be "
-                             "read (%s); starting at the current boot",
-                             strerror(-r));
+            *cursor_state = PS_FWD_CURSOR_UNREADABLE;
+            fwd_log(f, LOG_WARNING,
+                    "pamsignal-forward: the saved cursor cannot be read "
+                    "(%s); starting at the current boot",
+                    strerror(-r));
             make_gap(gap, "cursor_unreadable", NULL, 0);
         } else {
-            sd_journal_print(LOG_INFO, "pamsignal-forward: no saved cursor; "
-                                       "starting at the current boot");
+            fwd_log(f, LOG_INFO,
+                    "pamsignal-forward: no saved cursor; "
+                    "starting at the current boot");
         }
         sd_id128_t boot;
-        if (current_boot(&boot) < 0 ||
+        if (current_boot(f, &boot) < 0 ||
             sd_journal_seek_monotonic_usec(j, boot, 0) < 0) {
             // Cannot tell where this boot starts: only new entries. Sit on
             // the last entry so the next call moves past it.
-            sd_journal_print(LOG_WARNING, "pamsignal-forward: boot ID "
-                                          "unknown; sending new entries only");
+            fwd_log(f, LOG_WARNING,
+                    "pamsignal-forward: boot ID unknown; "
+                    "sending new entries only");
             sd_journal_seek_tail(j);
             sd_journal_previous(j);
+            return PS_FWD_START_TAIL;
         }
-        return;
+        // After this seek libsystemd still returns the entries of earlier
+        // boots kept in other journal files (the journal lab shows it), so
+        // step over them to the first entry of this boot. With no entry of
+        // this boot yet, the journal is left at its end and the next entry
+        // written is the first one sent.
+        while (sd_journal_next(j) > 0) {
+            sd_id128_t entry_boot;
+            uint64_t mono = 0;
+            if (sd_journal_get_monotonic_usec(j, &mono, &entry_boot) >= 0 &&
+                sd_id128_equal(entry_boot, boot)) {
+                *pending = 1;
+                break;
+            }
+        }
+        return PS_FWD_START_BOOT;
     }
 
+    *cursor_state = PS_FWD_CURSOR_OK;
     memcpy(f->cursor, saved_str, strlen(saved_str) + 1);
     if (sd_journal_seek_cursor(j, saved_str) >= 0 && sd_journal_next(j) > 0 &&
         sd_journal_test_cursor(j, saved_str) > 0) {
         // On the last delivered entry: the next call moves past it.
-        return;
+        return PS_FWD_START_CURSOR;
     }
 
     // The entry is gone: vacuumed, or copied by a flush under a new cursor.
@@ -703,44 +761,71 @@ static void position_journal(ps_forwarder_t *f, int *pending,
             first = 0;
             if (rt > saved.realtime) {
                 // Even the oldest entry is newer than the last one sent.
-                sd_journal_print(LOG_WARNING,
-                                 "pamsignal-forward: the journal no longer "
-                                 "holds the last delivered entry; events in "
-                                 "between may be lost");
+                fwd_log(f, LOG_WARNING,
+                        "pamsignal-forward: the journal no longer holds the "
+                        "last delivered entry; events in between may be "
+                        "lost");
                 make_gap(gap, "cursor_vacuumed", &saved, rt);
             }
         }
         if (!ps_forward_already_sent(&saved, boot, mono, rt)) {
             *pending = 1;
-            return;
+            return PS_FWD_START_WALK;
         }
     }
     // Everything still in the journal was delivered; wait for new entries.
+    return PS_FWD_START_WALK;
 }
 
-static int open_state_dir(void) {
-    char path[512];
+// The state directory: dir when given, else $STATE_DIRECTORY (set by
+// systemd from StateDirectory=), else the compiled-in default. path
+// receives the name used.
+static int open_state_dir(const char *dir, char *path, size_t size) {
     const char *env = getenv("STATE_DIRECTORY");
-    if (env && env[0] == '/') {
+    if (dir) {
+        // Refuse rather than truncate to another directory's name.
+        if (strlen(dir) >= size) {
+            snprintf(path, size, "%s", "(path too long)");
+            return -ENAMETOOLONG;
+        }
+        memcpy(path, dir, strlen(dir) + 1);
+    } else if (env && env[0] == '/') {
         // systemd passes a colon-separated list; ours names one directory.
         size_t n = strcspn(env, ":");
-        if (n >= sizeof(path))
+        if (n >= size)
             return -ENAMETOOLONG;
         memcpy(path, env, n);
         path[n] = '\0';
     } else {
-        snprintf(path, sizeof(path), "%s", PS_DEFAULT_STATE_DIR);
+        snprintf(path, size, "%s", PS_DEFAULT_STATE_DIR);
     }
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        int err = errno;
-        sd_journal_print(LOG_ERR,
-                         "pamsignal-forward: cannot open state directory "
-                         "%s: %s",
-                         path, strerror(err));
-        return -err;
+    return fd < 0 ? -errno : fd;
+}
+
+// Opens the journal (the system journal, or the files in dir) and keeps
+// only entries journald attributes to the daemon's unit and to this uid.
+// Both are set by journald from the sender's credentials; SYSLOG_IDENTIFIER
+// is not, any local user can write "pamsignal". Returns 0 or a negative
+// errno.
+static int open_forward_journal(ps_forwarder_t *f, const char *dir) {
+    int r =
+        dir ? sd_journal_open_directory(&f->j, dir, 0)
+            : sd_journal_open(&f->j, SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM);
+    if (r < 0) {
+        f->j = NULL;
+        return r;
     }
-    return fd;
+    char uid_match[32];
+    snprintf(uid_match, sizeof(uid_match), "_UID=%u", (unsigned)getuid());
+    if ((r = sd_journal_add_match(f->j, "_SYSTEMD_UNIT=pamsignal.service", 0)) <
+            0 ||
+        (r = sd_journal_add_match(f->j, uid_match, 0)) < 0) {
+        sd_journal_close(f->j);
+        f->j = NULL;
+        return r;
+    }
+    return 0;
 }
 
 int ps_forward_run(void) {
@@ -765,11 +850,17 @@ int ps_forward_run(void) {
 
     static ps_forwarder_t f;
     memset(&f, 0, sizeof(f));
-    f.state_fd = open_state_dir();
-    if (f.state_fd < 0)
+    char state_path[512];
+    f.state_fd = open_state_dir(NULL, state_path, sizeof(state_path));
+    if (f.state_fd < 0) {
+        sd_journal_print(LOG_ERR,
+                         "pamsignal-forward: cannot open state directory "
+                         "%s: %s",
+                         state_path, strerror(-f.state_fd));
         return 1;
+    }
 
-    int r = sd_journal_open(&f.j, SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM);
+    int r = open_forward_journal(&f, NULL);
     if (r < 0) {
         sd_journal_print(LOG_ERR,
                          "pamsignal-forward: cannot open the "
@@ -779,23 +870,10 @@ int ps_forward_run(void) {
         return 1;
     }
 
-    // Only entries journald attributes to the daemon's unit and uid. Both
-    // are set by journald from the sender's credentials; SYSLOG_IDENTIFIER
-    // is not, any local user can write "pamsignal".
-    char uid_match[32];
-    snprintf(uid_match, sizeof(uid_match), "_UID=%u", (unsigned)getuid());
-    if (sd_journal_add_match(f.j, "_SYSTEMD_UNIT=pamsignal.service", 0) < 0 ||
-        sd_journal_add_match(f.j, uid_match, 0) < 0) {
-        sd_journal_print(LOG_ERR, "pamsignal-forward: cannot set the journal "
-                                  "match");
-        sd_journal_close(f.j);
-        close(f.state_fd);
-        return 1;
-    }
-
     int pending = 0;
     ps_fwd_entry_t gap;
-    position_journal(&f, &pending, &gap);
+    ps_fwd_cursor_state_t cursor_state;
+    (void)position_journal(&f, &pending, &gap, &cursor_state);
 
     sd_notify(0, "READY=1");
     sd_journal_print(LOG_INFO, "pamsignal-forward: started, posting journal "
@@ -854,4 +932,125 @@ int ps_forward_run(void) {
     sd_journal_close(f.j);
     close(f.state_fd);
     return 0;
+}
+
+// --- Rehearsal (--diagnose-forward) ---
+
+static const char *kind_name(ps_fwd_kind_t kind) {
+    switch (kind) {
+    case PS_FWD_EVENT:
+        return "event";
+    case PS_FWD_BRUTE_IP:
+    case PS_FWD_BRUTE_LOCAL:
+        return "brute_force_detected";
+    case PS_FWD_AFTER_FAILURES:
+        return "login_after_failures";
+    case PS_FWD_HEARTBEAT:
+        return "heartbeat";
+    case PS_FWD_GAP:
+        return "delivery_gap";
+    case PS_FWD_SKIP:
+    default:
+        return "skip";
+    }
+}
+
+static const char *start_name(ps_fwd_start_t start) {
+    switch (start) {
+    case PS_FWD_START_BOOT:
+        return "current_boot";
+    case PS_FWD_START_TAIL:
+        return "new_entries_only";
+    case PS_FWD_START_CURSOR:
+        return "after_cursor";
+    case PS_FWD_START_WALK:
+    default:
+        return "walk_from_oldest";
+    }
+}
+
+int ps_forward_diagnose(const ps_forward_diag_opts_t *opts, FILE *out) {
+    static ps_forwarder_t f;
+    memset(&f, 0, sizeof(f));
+    f.quiet = 1;
+    if (opts->boot_id) {
+        if (sd_id128_from_string(opts->boot_id, &f.boot) < 0) {
+            fprintf(stderr, "pamsignal: --boot-id needs 32 hex digits\n");
+            return 1;
+        }
+        f.have_boot = 1;
+    }
+
+    char state_path[512];
+    f.state_fd =
+        open_state_dir(opts->state_dir, state_path, sizeof(state_path));
+    if (f.state_fd < 0) {
+        fprintf(stderr, "pamsignal: cannot open state directory %s: %s\n",
+                state_path, strerror(-f.state_fd));
+        return 1;
+    }
+    int r = open_forward_journal(&f, opts->journal_dir);
+    if (r < 0) {
+        fprintf(stderr, "pamsignal: cannot open the journal: %s\n",
+                strerror(-r));
+        close(f.state_fd);
+        return 1;
+    }
+
+    int pending = 0;
+    ps_fwd_entry_t gap;
+    ps_fwd_cursor_state_t cursor_state;
+    ps_fwd_start_t start = position_journal(&f, &pending, &gap, &cursor_state);
+
+    fprintf(out, "pamsignal --diagnose-forward (read-only: nothing is sent "
+                 "and the cursor is not changed)\n");
+    fprintf(out, "journal: %s\n",
+            opts->journal_dir ? opts->journal_dir : "system");
+    fprintf(out, "state_dir: %s\n", state_path);
+    fprintf(out, "cursor: %s\n",
+            cursor_state == PS_FWD_CURSOR_OK
+                ? "ok"
+                : (cursor_state == PS_FWD_CURSOR_UNREADABLE ? "unreadable"
+                                                            : "none"));
+    if (cursor_state == PS_FWD_CURSOR_OK)
+        fprintf(out, "cursor.saved: %s\n", f.cursor);
+    fprintf(out, "start: %s\n", start_name(start));
+    if (gap.kind == PS_FWD_GAP)
+        fprintf(out, "gap: %s after=%" PRIu64 " until=%" PRIu64 " id=%s\n",
+                gap.gap_reason, gap.gap_after_usec, gap.gap_until_usec,
+                gap.ev.event_id);
+    else
+        fprintf(out, "gap: none\n");
+
+    uint64_t total = 0, heartbeats = 0;
+    char first[PS_EVENT_ID_MAX + 32] = "";
+    char last[PS_EVENT_ID_MAX + 32] = "";
+    while (pending || sd_journal_next(f.j) > 0) {
+        pending = 0;
+        ps_fwd_entry_t e;
+        if (ps_forward_parse_entry(journal_get, f.j, &e) == PS_FWD_SKIP ||
+            seen_before(&f, e.ev.event_id))
+            continue;
+        remember(&f, e.ev.event_id);
+        total++;
+        if (e.kind == PS_FWD_HEARTBEAT)
+            heartbeats++;
+        snprintf(last, sizeof(last), "%s %s", e.ev.event_id, kind_name(e.kind));
+        if (!first[0])
+            memcpy(first, last, sizeof(first));
+    }
+    fprintf(out, "would_send: %" PRIu64 " (heartbeats: %" PRIu64 ")\n", total,
+            heartbeats);
+    if (first[0]) {
+        fprintf(out, "send.first: %s\n", first);
+        fprintf(out, "send.last: %s\n", last);
+    }
+    fprintf(out, "verdict: %s\n",
+            gap.kind == PS_FWD_GAP
+                ? "GAP (a delivery_gap event would be sent first)"
+                : "CLEAN");
+
+    sd_journal_close(f.j);
+    close(f.state_fd);
+    return gap.kind == PS_FWD_GAP ? 3 : 0;
 }
