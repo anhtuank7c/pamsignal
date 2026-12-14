@@ -201,7 +201,7 @@ Run `sudo -u pamsignal pamsignal --test-alert` to see the chosen style in your c
 
 ## Alert channels
 
-Only configure the channels you use. PAMSignal sends alerts to all channels that have credentials set. Alerts are fire-and-forget: a failed delivery is not retried and never stops monitoring. The one exception is the custom webhook with `webhook_delivery = journal`, which is retried until delivered (see [Webhook delivery](#webhook-delivery)). Use `--test-alert` to confirm a channel works.
+Only configure the channels you use. PAMSignal sends alerts to all channels that have credentials set. Alerts are fire-and-forget: curl retries a transient failure (a timeout, a refused connection, HTTP 408, 429, 500, 502, 503 or 504) up to 3 times within 60 seconds, then the alert is dropped, and a failed delivery never stops monitoring. The one exception is the custom webhook with `webhook_delivery = journal`, which is retried until delivered (see [Webhook delivery](#webhook-delivery)). Use `--test-alert` to confirm a channel works.
 
 Values are checked at load time. `slack_webhook_url`, `teams_webhook_url`, `discord_webhook_url` and `webhook_url` must start with `https://` and contain no whitespace, quotes or shell metacharacters. `telegram_bot_token` must look like `123456:ABC...` (digits, a colon, then at least 20 letters, digits, `_` or `-`) and needs a `telegram_chat_id` (a number, negative for groups, or `@channelname`). When `whatsapp_access_token` is set, `whatsapp_phone_number_id` and `whatsapp_recipient` must be digits only. A value longer than its key allows (511 characters for the URL keys) is an error, never silently cut off, and so is a line longer than 1022 characters.
 

@@ -265,10 +265,73 @@ static int sync_result = PS_SYNC_NOT_RUN;
 
 // How a curl child is run.
 typedef enum {
-    PS_CURL_ASYNC,   // alert: fire-and-forget, output discarded by curl -s
+    PS_CURL_ASYNC,   // alert: fire-and-forget, retried, lifetime capped
     PS_CURL_TEST,    // --test-alert: HTTP errors fail, body to /dev/null
     PS_CURL_FORWARD, // forwarder: body to /dev/null, headers to stdout
 } ps_curl_mode_t;
+
+// Fire-and-forget alerts retry what curl calls transient (a timeout, a
+// refused connection, HTTP 408, 429, 500, 502, 503, 504), never a 4xx such
+// as a wrong token. curl stops starting new attempts after
+// PS_CURL_RETRY_MAX_SEC. curl 7.88 also skips a Retry-After beyond that,
+// but curl 7.68 (Ubuntu 20.04) sleeps for it, even an hour, so the child
+// also gets an alarm: no alert child outlives PS_CURL_LIFETIME_SEC,
+// and a down receiver cannot fill the RLIMIT_NPROC cap with sleeping
+// children. The alarm survives execv and SIGALRM kills curl.
+#define PS_CURL_TIMEOUT_SEC   10
+#define PS_CURL_RETRIES       3
+#define PS_CURL_RETRY_MAX_SEC 60
+#define PS_CURL_LIFETIME_SEC  (PS_CURL_RETRY_MAX_SEC + 2 * PS_CURL_TIMEOUT_SEC)
+#define PS_STR_(x)            #x
+#define PS_STR(x)             PS_STR_(x)
+#define PS_CURL_ARGV_MAX      32
+
+// Fills argv (PS_CURL_ARGV_MAX entries) for one curl run and returns the
+// number of arguments, NULL-terminated. fdpath names the secrets config;
+// body is the JSON payload.
+static int ps_curl_argv(char **argv, ps_curl_mode_t mode, char *fdpath,
+                        char *body) {
+    int argc = 0;
+    argv[argc++] = "curl";
+    argv[argc++] = "-s";
+    argv[argc++] = "-S";
+    if (mode == PS_CURL_TEST) {
+        // --test-alert: make an HTTP error status (bad token, revoked
+        // webhook) a non-zero exit, and keep the response body off the
+        // operator's terminal.
+        argv[argc++] = "-f";
+        argv[argc++] = "-o";
+        argv[argc++] = "/dev/null";
+    } else if (mode == PS_CURL_FORWARD) {
+        // Forwarder: drop the body, write the response headers (status
+        // line, Retry-After) to stdout for ps_parse_http_headers. It
+        // retries on its own, with the journal as the queue.
+        argv[argc++] = "-o";
+        argv[argc++] = "/dev/null";
+        argv[argc++] = "-D";
+        argv[argc++] = "-";
+    } else {
+        argv[argc++] = "--retry";
+        argv[argc++] = PS_STR(PS_CURL_RETRIES);
+        argv[argc++] = "--retry-connrefused";
+        argv[argc++] = "--retry-max-time";
+        argv[argc++] = PS_STR(PS_CURL_RETRY_MAX_SEC);
+    }
+    argv[argc++] = "--max-time";
+    argv[argc++] = PS_STR(PS_CURL_TIMEOUT_SEC);
+    argv[argc++] = "--proto";
+    argv[argc++] = "=https";
+    argv[argc++] = "--proto-redir";
+    argv[argc++] = "=https";
+    argv[argc++] = "-H";
+    argv[argc++] = "Content-Type: application/json";
+    argv[argc++] = "-K";
+    argv[argc++] = fdpath;
+    argv[argc++] = "-d";
+    argv[argc++] = body;
+    argv[argc] = NULL;
+    return argc;
+}
 
 // Makes fd available as target across execv. dup2 clears FD_CLOEXEC on the
 // copy, but does nothing when fd already is target: the memfd is created
@@ -333,6 +396,9 @@ static pid_t spawn_curl(int memfd, char *body, ps_curl_mode_t mode,
     signal(SIGTERM, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
     signal(SIGINT, SIG_DFL);
+    signal(SIGALRM, SIG_DFL);
+    if (mode == PS_CURL_ASYNC)
+        alarm(PS_CURL_LIFETIME_SEC);
 
     // Sanitize the environment so a tampered PATH or LD_PRELOAD cannot
     // redirect the curl invocation.
@@ -342,39 +408,8 @@ static pid_t spawn_curl(int memfd, char *body, ps_curl_mode_t mode,
     char fdpath[32];
     snprintf(fdpath, sizeof(fdpath), "/dev/fd/%d", target_fd);
 
-    char *argv[24];
-    int argc = 0;
-    argv[argc++] = "curl";
-    argv[argc++] = "-s";
-    argv[argc++] = "-S";
-    if (mode == PS_CURL_TEST) {
-        // --test-alert: make an HTTP error status (bad token, revoked
-        // webhook) a non-zero exit, and keep the response body off the
-        // operator's terminal.
-        argv[argc++] = "-f";
-        argv[argc++] = "-o";
-        argv[argc++] = "/dev/null";
-    } else if (mode == PS_CURL_FORWARD) {
-        // Forwarder: drop the body, write the response headers (status
-        // line, Retry-After) to stdout for ps_parse_http_headers.
-        argv[argc++] = "-o";
-        argv[argc++] = "/dev/null";
-        argv[argc++] = "-D";
-        argv[argc++] = "-";
-    }
-    argv[argc++] = "--max-time";
-    argv[argc++] = "10";
-    argv[argc++] = "--proto";
-    argv[argc++] = "=https";
-    argv[argc++] = "--proto-redir";
-    argv[argc++] = "=https";
-    argv[argc++] = "-H";
-    argv[argc++] = "Content-Type: application/json";
-    argv[argc++] = "-K";
-    argv[argc++] = fdpath;
-    argv[argc++] = "-d";
-    argv[argc++] = body;
-    argv[argc] = NULL;
+    char *argv[PS_CURL_ARGV_MAX];
+    (void)ps_curl_argv(argv, mode, fdpath, body);
 
     // Absolute path: avoid PATH search even though we just sanitized PATH.
     execv("/usr/bin/curl", argv);

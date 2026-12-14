@@ -387,6 +387,7 @@ Mọi payload đều có cùng object `labels` khi `provider` hoặc `service_na
 | Content-Type | `application/json` |
 | Scheme | Chỉ HTTPS: `webhook_url` phải bắt đầu bằng `https://`, và curl chạy với `--proto =https --proto-redir =https` |
 | Timeout | 10 giây (`--max-time 10`) |
+| Thử lại | `webhook_delivery = direct`: tối đa 3 lần (`--retry 3 --retry-connrefused --retry-max-time 60`) sau timeout, kết nối bị từ chối hoặc HTTP 408, 429, 500, 502, 503, 504, không bao giờ sau status khác như 401. Sau 60 giây không bắt đầu lần thử mới, và tiến trình con curl bị dừng sau 80 giây. Các kênh chat được thử lại theo cùng cách. Khi câu trả lời 2xx bị mất trên đường về, receiver nhận payload hai lần: hãy lọc trùng theo `event.id` |
 | Response | `webhook_delivery = direct`: không được kiểm tra. Việc gửi là fire-and-forget nên status non-2xx không được ghi log. `pamsignal --test-alert` thì có kiểm tra (curl `-f`) và báo từng kênh là `ok` hoặc `FAILED`. `webhook_delivery = journal`: forwarder đọc status và gửi lại; xem [Gửi tin cậy](#gửi-tin-cậy-chế-độ-journal) |
 
 **Xác thực (tùy chọn):**

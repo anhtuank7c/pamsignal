@@ -161,7 +161,7 @@ Lệnh này gửi SIGHUP: không có downtime, không cần restart. Daemon nạ
 
 ## Gửi webhook tin cậy
 
-Mặc định daemon POST lên `webhook_url` theo kiểu fire-and-forget, nên một sự kiện sẽ mất khi receiver không truy cập được. Với `webhook_delivery = journal`, một unit thứ hai, `pamsignal-forward.service`, đọc lại các sự kiện của daemon từ journal và gửi lại từng sự kiện cho đến khi receiver nhận ([Configuration → Cách gửi webhook](configuration.md#cách-gửi-webhook)). Các gói cài unit này ở trạng thái tắt. Để bật:
+Mặc định daemon POST lên `webhook_url` theo kiểu fire-and-forget: curl chỉ thử lại trong tối đa 60 giây, nên một sự kiện sẽ mất khi receiver không truy cập được lâu hơn thế. Với `webhook_delivery = journal`, một unit thứ hai, `pamsignal-forward.service`, đọc lại các sự kiện của daemon từ journal và gửi lại từng sự kiện cho đến khi receiver nhận ([Configuration → Cách gửi webhook](configuration.md#cách-gửi-webhook)). Các gói cài unit này ở trạng thái tắt. Để bật:
 
 ```bash
 # 1. Trong /etc/pamsignal/pamsignal.conf, cạnh webhook_url:
