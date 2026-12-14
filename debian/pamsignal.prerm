@@ -1,6 +1,13 @@
 #!/bin/sh
 set -e
 
+# The forwarder ships with --no-start, so debhelper adds no stop for it.
+# Stop it on remove, or it keeps running after its binary and unit file
+# are gone. Upgrades leave it running; postinst restarts it.
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop pamsignal-forward.service >/dev/null 2>&1 || true
+fi
+
 #DEBHELPER#
 
 exit 0

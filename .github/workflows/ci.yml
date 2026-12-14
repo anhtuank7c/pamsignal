@@ -150,3 +150,33 @@ jobs:
 
       - name: End-to-end test
         run: sudo bash tests/forward_e2e.sh build
+
+  maintainer-scripts:
+    name: Debian maintainer scripts
+    # The .deb is first built by the release pipeline, so a broken
+    # maintainer script would otherwise surface only after a release is
+    # published. debhelper substitutes its token wherever it appears,
+    # comments included: v0.9.0 shipped a postinst broken that way.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: debhelper token on its own line
+        run: |
+          fail=0
+          for f in debian/*.preinst debian/*.postinst debian/*.prerm debian/*.postrm; do
+            [ -f "$f" ] || continue
+            if grep -n 'DEBHELPER' "$f" | grep -v ':#DEBHELPER#$'; then
+              echo "::error file=$f::the debhelper token may appear only alone on its line"
+              fail=1
+            fi
+            if [ "$(grep -c '^#DEBHELPER#$' "$f")" -ne 1 ]; then
+              echo "::error file=$f::expected the debhelper token exactly once"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+      - name: shellcheck
+        run: shellcheck -s sh debian/pamsignal.postinst debian/pamsignal.prerm debian/pamsignal.postrm
