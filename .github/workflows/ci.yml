@@ -85,6 +85,42 @@ jobs:
       - name: End-to-end test
         run: sudo bash examples/who-did-what/tests/e2e.sh
 
+  journal-lab:
+    name: journal lab (generated layouts)
+    # Journal files built from generated entries with systemd-journal-remote
+    # and replayed through --diagnose-journal and --diagnose-forward. Runs as
+    # the runner user: pamsignal refuses to run as root.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config gcc libsystemd-dev \
+            systemd-journal-remote python3
+
+      - name: shellcheck
+        run: shellcheck tests/journal_lab/run.sh tests/journal_lab/forward.sh
+
+      - name: Build
+        run: |
+          meson setup build
+          meson compile -C build
+
+      - name: Daemon layouts
+        # Each layout must start CLEAN, then is read live while the script
+        # appends, adds a user journal, copies entries into a second file
+        # and rotates system.journal: every auth entry must be read once.
+        run: sh tests/journal_lab/run.sh build/pamsignal
+
+      - name: Forwarder cases
+        # Resume from a cursor, vacuumed and unreadable cursors, flush
+        # copies, a first start with an earlier boot in the journal.
+        run: sh tests/journal_lab/forward.sh build/pamsignal
+
   forwarder:
     name: forwarder e2e (systemd + HTTPS receiver)
     # The forwarder runs as a systemd unit and reads real sshd events from
@@ -101,21 +137,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build pkg-config gcc libsystemd-dev \
-            systemd-journal-remote openssh-server sshpass openssl python3
+            openssh-server sshpass openssl python3
 
       - name: shellcheck
-        run: shellcheck tests/forward_e2e.sh tests/journal_lab/forward.sh
+        run: shellcheck tests/forward_e2e.sh
 
       - name: Build
         run: |
           meson setup build --prefix=/usr/local --sysconfdir=/etc \
             --localstatedir=/var
           meson compile -C build
-
-      - name: Journal lab, forwarder cases
-        # Generated journals replayed through --diagnose-forward: resume
-        # from a cursor, vacuumed and unreadable cursors, flush copies.
-        run: sh tests/journal_lab/forward.sh build/pamsignal
 
       - name: End-to-end test
         run: sudo bash tests/forward_e2e.sh build
