@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 # Load .env before importing the app so WEBHOOK_SECRET is available at import.
 load_dotenv()
 
-from app import app  # noqa: E402
+from app import DEFAULT_DB_PATH, app  # noqa: E402
 
 
 def build_ssl_context() -> ssl.SSLContext | None:
@@ -70,6 +70,11 @@ def main() -> None:
 
     if not webhook_secret:
         print("WARNING: Running without Bearer authentication. Set WEBHOOK_SECRET in .env")
+
+    db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
+    print(f"Storing events in {os.path.abspath(db_path)}")
+    if os.environ.get("API_TOKEN"):
+        print(f"Timeline API enabled on {scheme}://localhost:{port}/api/")
 
     run_simple("0.0.0.0", port, app, ssl_context=ssl_context, use_reloader=False)
 

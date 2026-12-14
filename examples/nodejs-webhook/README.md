@@ -2,25 +2,28 @@
 
 > **English** · [Tiếng Việt](../../docs/vi/examples/nodejs-webhook.md)
 
-This is a ready-to-use example of a Custom Webhook receiver built with **TypeScript**, Node.js, and Express. It receives structured ECS JSON alerts from PAMSignal and processes them.
+This is a ready-to-use example of a Custom Webhook receiver built with **TypeScript**, Node.js, and Express. It receives structured ECS JSON alerts from PAMSignal, stores them in SQLite, and serves them through a read-only JSON API. It follows the same contract as the [Python example](../python-webhook/README.md): the same webhook endpoint, env vars and mTLS behavior, the same database schema (either receiver can read a file the other wrote) and the same `/api/` routes and JSON, so a client written for one works with either backend.
 
 This example incorporates Express best practices, including:
 - **TypeScript** for strict type safety and modern syntax
 - **Security Headers** using `helmet`
 - **Request Logging** using `morgan`
 - **Authentication** using a secret Bearer token
+- A **SQLite event store** (Node.js's built-in `node:sqlite`, no extra dependency) that links each login to its `sudo` and `su` sessions and its logout, served by a read-only API (see [Event store and read-only API](#event-store-and-read-only-api))
 
 ## Getting Started
 
 ### 1. Install Dependencies
 
-Ensure you have Node.js 20 or later and [pnpm](https://pnpm.io/installation), then run:
+Ensure you have Node.js 22.13 or later (the event store uses the built-in `node:sqlite` module) and [pnpm](https://pnpm.io/installation), then run:
 
 ```bash
 pnpm install
 ```
 
 Use pnpm rather than npm: the lockfile is `pnpm-lock.yaml`, and the security overrides for vulnerable transitive dependencies live in `pnpm-workspace.yaml`, which npm ignores.
+
+Some Node.js versions still mark `node:sqlite` as experimental and print `ExperimentalWarning: SQLite is an experimental feature and might change at any time` once at startup. The warning is harmless.
 
 ### 2. Configure Environment
 
@@ -30,7 +33,14 @@ Copy the example environment file and set a strong secret token:
 cp .env.example .env
 ```
 
-Edit `.env` and set `WEBHOOK_SECRET` to a random string.
+Edit `.env` and set `WEBHOOK_SECRET` to a random string (e.g. `openssl rand -hex 32`).
+
+Two optional settings control the event store and the API:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DB_PATH` | `./pamsignal-events.db` | SQLite file that receives every event. Created on the first event, owner-only (`0600`). A symlink is refused |
+| `API_TOKEN` | unset | Enables the [read-only API](#read-only-api). Use a different value from `WEBHOOK_SECRET` |
 
 ### 3. Build & Run the Server
 
@@ -45,7 +55,14 @@ pnpm start
 pnpm run dev
 ```
 
-The server will start listening on `http://localhost:3000/webhook/pamsignal`.
+The server will start listening on `http://localhost:3000/webhook/pamsignal` and prints where it stores events:
+
+```text
+PAMSignal Webhook Receiver listening on http://localhost:3000/webhook/pamsignal
+Storing events in /opt/pamsignal-nodejs-webhook/pamsignal-events.db
+```
+
+With `API_TOKEN` set it also prints `Timeline API enabled on http://localhost:3000/api/`.
 
 ## Integrating with PAMSignal
 
@@ -159,6 +176,80 @@ Any other action is logged as `[UNKNOWN_EVENT]`. Two payload shapes matter if yo
 
 Full payload examples and the field reference are in [docs/alerts.md](../../docs/alerts.md#custom-webhook-ecs-json).
 
+## Event store and read-only API
+
+A chat channel shows alerts one by one, mixed across servers and people, so it is hard to see that alice logged in, became root two minutes later, switched to `deploy`, and logged out an hour after. This receiver keeps every alert in SQLite and links the ones that belong together, so you can ask about one person or look at the whole fleet.
+
+Every accepted payload is stored before its console line is logged. If the write fails, the receiver answers `500` with `{"error": "Internal Server Error: event not stored"}`, so `pamsignal --test-alert` reports the channel as `FAILED` instead of silently losing events.
+
+The store is a port of the Python example's `store.py`: the same tables, columns, indexes and `PRAGMA user_version = 1`, WAL mode, and the same linking rules. You can point both receivers, or the Python `timeline.py` CLI, at the same file.
+
+### How events are linked
+
+| What | How |
+|---|---|
+| Who is responsible | `pamsignal.actor` when PAMSignal sends one (the account whose login ran `sudo` or `su`), otherwise `user.name`. A `sudo` to root by alice belongs to alice |
+| Session start and end | `session_opened` and `session_closed` with the same host, PAM service, `process.pid` and user. The close event takes the responsible person from its session, because PAMSignal sends the actor only on the open event |
+| Where a login came from | The `login_success` with the same host, service, pid and user, within 2 minutes of the session start: gives the session its source IP, port and auth method |
+| `sudo`/`su` inside a login | The actor's newest ssh or console session on the same host that was open at that moment. With two simultaneous logins of the same account, it picks the newer one |
+
+Each alert is sent by its own curl process, so a short `sudo` can deliver its close before its open. Every link is made by whichever event arrives second, so the order does not matter. Times come from the payload's `@timestamp` and are stored in UTC (`2026-12-11T02:00:01Z`); the arrival time is used only when `@timestamp` is missing or invalid.
+
+### Read-only API
+
+Set `API_TOKEN` to serve the stored data as JSON. This is version 1 of the API, identical to the Python example's. Every route needs `Authorization: Bearer <API_TOKEN>`. Most routes take `host`, `since` and `until`; times can be `now`, `today`, `yesterday`, an age (`90m`, `12h`, `7d`, `2w`) or a date (`2026-11-24`, `2026-11-24 09:00`, `2026-11-24T09:00+07:00`), and a date without an offset is the receiver's local time. Responses use UTC timestamps.
+
+| Route | Returns |
+|---|---|
+| `GET /api/health` | `api_version` (1), `backend` (`node`), the number of stored events, and the newest event and arrival times |
+| `GET /api/hosts` | Every server that has sent an event, with its first and last event, last arrival and open session count |
+| `GET /api/users` | One entry per person: counts of logins, `sudo`, `su`, failures and alerts, first and last event, hosts. Default window 7 days; `all=1` adds names seen only in failed logins |
+| `GET /api/timeline?user=alice` | `sessions` (with `parent_id` for nesting) and `events` (oldest first, `limit` up to 5000, default 1000). `user` matches the person responsible, the account used and the account someone tried to become |
+| `GET /api/events` | Events across the fleet, newest first. Filters: `user`, `action` and `service` (each comma separated, up to 20 values), `kind`, `ip`. `limit` up to 1000 (default 200); pass the returned `next_cursor` as `cursor` for the next page |
+| `GET /api/events/<id>` | One event with its original payload, parsed, under `raw` |
+| `GET /api/sessions` | Sessions, most recent start first (`user`, `service` as a comma-separated list of up to 20, `limit` up to 1000). `open=1` lists every session without a close, whatever the window |
+| `GET /api/stats` | Totals, a time series (`bucket=hour` or `day`) and the top failing source IPs. Default window 24 hours |
+| `GET /api/sources` | Source IPs with their logins, failures and alerts, the account names tried from each, and hosts |
+
+```bash
+curl -s -H "Authorization: Bearer $API_TOKEN" \
+     "http://localhost:3000/api/timeline?user=alice&since=2026-12-01"
+```
+
+Errors are JSON: `400` with `{"error": "Bad Request: <reason>"}` for an invalid argument, `401` for a missing or wrong token, `404` for an unknown route or event, and `405` for any method other than `GET`. Give each query parameter once as plain text: a repeated parameter (`user=a&user=b`) or a bracket form (`user[]=a`) is rejected with `400` and never reaches a query.
+
+The API has its own token on purpose: `WEBHOOK_SECRET` is stored in `pamsignal.conf` on every monitored server, and a copy taken from one of them must not read what happened on all the others. Each token opens only its own routes. Without `API_TOKEN` every `/api/` path answers 404.
+
+### What the store cannot show
+
+- **The commands run with `sudo`.** PAMSignal reads PAM messages, which say that alice opened a `sudo` session as root, not what she ran. sudo's own log line (`COMMAND=`) and auditd have that; [`who-did-what`](../who-did-what/README.md) shows both, on the server itself.
+- **Failed `sudo`/`su` passwords one by one.** PAMSignal does not send them as alerts, only the brute-force alert once they pass `fail_threshold`.
+- **Events filtered out by `enable_notification_type`.** That setting also gates the webhook. Leave it at the default (`all`), or keep at least `session_open`, `session_close` and `login_success`, or the sessions have holes.
+- **Anything sent while the receiver was down.** Delivery is fire-and-forget, so PAMSignal does not retry. A session whose open was missed is shown with its start unknown. The server's journal (`journalctl -t pamsignal`) still has every event.
+
+### Retention
+
+The database grows with every alert. This example has no CLI of its own, so delete old events with SQL, keeping sessions that are still open (the same rule as the Python CLI's `prune`):
+
+```bash
+sqlite3 /var/lib/pamsignal-webhook/events.db <<'SQL'
+.timeout 5000
+BEGIN IMMEDIATE;
+DELETE FROM events WHERE ts < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-90 days');
+DELETE FROM sessions WHERE closed_at IS NOT NULL
+  AND closed_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-90 days');
+COMMIT;
+SQL
+```
+
+Because the file format is shared, the Python example's CLI works too, run from `examples/python-webhook/`:
+
+```bash
+uv run python src/timeline.py --db /var/lib/pamsignal-webhook/events.db prune --older-than 90d
+```
+
+Run either one from a daily cron job or systemd timer, as root or the service user, since the state directory is readable only by its owner. Keep the window at least as long as an investigation might need to look back. See the [Python example](../python-webhook/README.md#per-user-timeline) for the rest of what `timeline.py` can show from the same file.
+
 ## Deploying as a Systemd Daemon
 
 For production, you should run this webhook receiver as a background service so it automatically starts on boot and restarts if it crashes. 
@@ -193,6 +284,13 @@ For production, you should run this webhook receiver as a background service so 
    
    # Load the environment variables from the .env file
    EnvironmentFile=/opt/pamsignal-nodejs-webhook/.env
+
+   # Event store. ProtectSystem=strict makes the code directory read-only,
+   # so the database lives in /var/lib/pamsignal-webhook instead.
+   StateDirectory=pamsignal-webhook
+   StateDirectoryMode=0700
+   Environment=DB_PATH=/var/lib/pamsignal-webhook/events.db
+   UMask=0077
 
    # Security Hardening
    NoNewPrivileges=yes
@@ -252,7 +350,7 @@ The receiver logs `[BRUTE_FORCE] 12 failed attempts detected from IP 203.0.113.5
 
 ## Unit Tests
 
-This project includes a Jest test suite that verifies authentication (Bearer token), payload validation, a real HTTP round trip, and the mTLS handshake path.
+This project includes a Jest test suite that verifies authentication (Bearer token), payload validation, a real HTTP round trip, the mTLS handshake path, the event store (session linking, out-of-order delivery, pid reuse, hostile values) and the read-only API. Each test gets its own temporary database through `DB_PATH`.
 
 To run the tests:
 

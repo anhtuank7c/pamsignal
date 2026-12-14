@@ -2,12 +2,13 @@
 
 > **English** · [Tiếng Việt](../../docs/vi/examples/python-webhook.md)
 
-This is a ready-to-use example of a Custom Webhook receiver built with **Python** and **Flask**. It receives structured ECS JSON alerts from PAMSignal and processes them. It is the Python counterpart to the `examples/nodejs-webhook/` example and exposes the same endpoint contract, env vars, and mTLS behavior.
+This is a ready-to-use example of a Custom Webhook receiver built with **Python** and **Flask**. It receives structured ECS JSON alerts from PAMSignal, stores them in SQLite, and turns them into a per-user timeline. Its webhook endpoint, env vars, mTLS behavior, database schema and `/api/` routes match the [Node.js example](../nodejs-webhook/README.md), so a client written for one works with either. The `timeline.py` CLI is only in this one.
 
 This example incorporates:
 - **Flask** for the HTTP layer
 - **Authentication** using a secret Bearer token (no secrets leaked via URLs)
 - Optional **HTTPS / mutual TLS** when paired with `pamsignal.conf`'s `webhook_client_cert` / `webhook_client_key`
+- A **SQLite event store** (Python's built-in `sqlite3`, no extra dependency) that links each login to its `sudo` and `su` sessions and its logout, so you can follow one person across all your servers (see [Per-user timeline](#per-user-timeline))
 - **[uv](https://docs.astral.sh/uv/)** for dependency and virtualenv management
 
 ## Getting Started
@@ -43,13 +44,25 @@ cp .env.example .env
 
 Edit `.env` and set `WEBHOOK_SECRET` to a random string (e.g. `openssl rand -hex 32`).
 
+Two optional settings control the timeline:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DB_PATH` | `./pamsignal-events.db` | SQLite file that receives every event. Created on the first event, owner-only (`0600`). A symlink is refused |
+| `API_TOKEN` | unset | Enables the read-only [timeline API](#read-only-api). Use a different value from `WEBHOOK_SECRET` |
+
 ### 4. Run the Server
 
 ```bash
 uv run python src/server.py
 ```
 
-The server will start listening on `http://localhost:3000/webhook/pamsignal`.
+The server will start listening on `http://localhost:3000/webhook/pamsignal` and prints where it stores events:
+
+```text
+PAMSignal Webhook Receiver listening on http://localhost:3000/webhook/pamsignal
+Storing events in /opt/pamsignal-python-webhook/pamsignal-events.db
+```
 
 ## Integrating with PAMSignal
 
@@ -163,6 +176,108 @@ Any other action is logged as `[UNKNOWN_EVENT]`. Two payload shapes matter if yo
 
 Full payload examples and the field reference are in [docs/alerts.md](../../docs/alerts.md#custom-webhook-ecs-json).
 
+## Per-user timeline
+
+A chat channel shows alerts one by one, mixed across servers and people, so it is hard to see that alice logged in, became root two minutes later, switched to `deploy`, and logged out an hour after. This receiver keeps every alert in SQLite and links the ones that belong together, so you can ask about one person.
+
+### How events are linked
+
+| What | How |
+|---|---|
+| Who is responsible | `pamsignal.actor` when PAMSignal sends one (the account whose login ran `sudo` or `su`), otherwise `user.name`. A `sudo` to root by alice belongs to alice |
+| Session start and end | `session_opened` and `session_closed` with the same host, PAM service, `process.pid` and user. The close event takes the responsible person from its session, because PAMSignal sends the actor only on the open event |
+| Where a login came from | The `login_success` with the same host, service, pid and user, within 2 minutes of the session start: gives the session its source IP, port and auth method |
+| `sudo`/`su` inside a login | The actor's newest ssh or console session on the same host that was open at that moment. With two simultaneous logins of the same account, it picks the newer one |
+
+Each alert is sent by its own curl process, so a short `sudo` can deliver its close before its open. Every link is made by whichever event arrives second, so the order does not matter. Times come from the payload's `@timestamp`; the arrival time is used only when that is missing.
+
+### Investigating with `timeline.py`
+
+`src/timeline.py` reads the same SQLite file (`DB_PATH`, or `--db`) and does not change it, except for `prune`. Times are in the local time zone of the machine you run it on; add `--utc` for UTC.
+
+```bash
+uv run python src/timeline.py users                              # who used which server, last 7 days
+uv run python src/timeline.py sessions --user alice              # her logins with sudo/su nested
+uv run python src/timeline.py events --user alice --since today  # every event, oldest first
+uv run python src/timeline.py sessions --user root               # every way into root, by whom
+uv run python src/timeline.py hosts                              # which servers report in
+```
+
+Every query command takes `--host`, `--since` and `--until`. Times can be `today`, `yesterday`, an age (`90m`, `12h`, `7d`, `2w`) or a date (`2026-11-24`, `"2026-11-24 09:00"`, `2026-11-24T09:00+07:00`); a date without an offset is local time. The default window is the last 7 days.
+
+`--user` matches the account in three roles: the person responsible, the account used, and the account someone tried to become. So `--user alice` shows what alice did, and `--user root` shows every `sudo` and `su` to root with the name of who ran it.
+
+Sample output:
+
+```text
+$ uv run python src/timeline.py users
+USER             LAST SEEN            LOGINS  SUDO   SU FAILED ALERTS  HOSTS
+alice            2026-12-11 10:12:00       1     1    1      0      0  web-01
+bob              2026-12-11 09:08:40       1     1    0      0      0  web-01
+
+$ uv run python src/timeline.py sessions --user alice
+Sessions for alice, 2026-12-04 10:15:00 .. now (UTC+0700)
+
+web-01
+  2026-12-11 09:00:00 -> 10:12:00   1h12m  ssh login as alice from 203.0.113.7:51234 (publickey)
+  2026-12-11 09:01:00 -> 09:03:10   2m10s    + sudo: alice -> root
+  2026-12-11 09:05:00 -> 09:06:40   1m40s    + su: alice -> bob
+
+$ uv run python src/timeline.py events --user alice
+Events for alice, 2026-12-04 10:15:00 .. now (UTC+0700)
+  2026-12-11 09:00:00  web-01  logged in as alice over ssh from 203.0.113.7:51234 (publickey)
+  2026-12-11 09:00:00  web-01  ssh session as alice opened
+  2026-12-11 09:01:00  web-01  sudo alice -> root started
+  2026-12-11 09:03:10  web-01  sudo alice -> root ended after 2m10s
+  2026-12-11 09:05:00  web-01  su alice -> bob started
+  2026-12-11 09:06:40  web-01  su alice -> bob ended after 1m40s
+  2026-12-11 10:12:00  web-01  ssh session as alice closed after 1h12m
+```
+
+`users` lists only accounts that got in (a successful login or a session). Names seen only in failed logins, such as the `admin` and `oracle` an internet scanner tries, are hidden; `users --all` shows them. In `events`, a line starting with `!` is an alert (`brute_force_detected`, `login_after_failures`).
+
+### Read-only API
+
+Set `API_TOKEN` to serve the stored data as JSON. This is version 1 of the API, identical to the Node.js example's. Every route needs `Authorization: Bearer <API_TOKEN>`. Most routes take `host`, `since` and `until`; times can be `now`, `today`, `yesterday`, an age (`90m`, `12h`, `7d`, `2w`) or a date (`2026-11-24`, `2026-11-24 09:00`, `2026-11-24T09:00+07:00`), and a date without an offset is the receiver's local time. Responses use UTC timestamps.
+
+| Route | Returns |
+|---|---|
+| `GET /api/health` | `api_version` (1), `backend` (`python`), the number of stored events, and the newest event and arrival times |
+| `GET /api/hosts` | Every server that has sent an event, with its first and last event, last arrival and open session count |
+| `GET /api/users` | One entry per person: counts of logins, `sudo`, `su`, failures and alerts, first and last event, hosts. Default window 7 days; `all=1` adds names seen only in failed logins |
+| `GET /api/timeline?user=alice` | `sessions` (with `parent_id` for nesting) and `events` (oldest first, `limit` up to 5000, default 1000). `user` matches the person responsible, the account used and the account someone tried to become |
+| `GET /api/events` | Events across the fleet, newest first. Filters: `user`, `action` and `service` (each comma separated, up to 20 values), `kind`, `ip`. `limit` up to 1000 (default 200); pass the returned `next_cursor` as `cursor` for the next page |
+| `GET /api/events/<id>` | One event with its original payload, parsed, under `raw` |
+| `GET /api/sessions` | Sessions, most recent start first (`user`, `service` as a comma-separated list of up to 20, `limit` up to 1000). `open=1` lists every session without a close, whatever the window |
+| `GET /api/stats` | Totals, a time series (`bucket=hour` or `day`) and the top failing source IPs. Default window 24 hours |
+| `GET /api/sources` | Source IPs with their logins, failures and alerts, the account names tried from each, and hosts |
+
+```bash
+curl -s -H "Authorization: Bearer $API_TOKEN" \
+     "http://localhost:3000/api/timeline?user=alice&since=2026-12-01"
+```
+
+Errors are JSON: `400` with `{"error": "Bad Request: <reason>"}` for an invalid argument, `401` for a missing or wrong token, and `404` for an unknown route or event. Give each query parameter once.
+
+The API has its own token on purpose: `WEBHOOK_SECRET` is stored in `pamsignal.conf` on every monitored server, and a copy taken from one of them must not read what happened on all the others. Each token opens only its own routes. Without `API_TOKEN` every `/api/` path answers 404.
+
+### What the timeline cannot show
+
+- **The commands run with `sudo`.** PAMSignal reads PAM messages, which say that alice opened a `sudo` session as root, not what she ran. sudo's own log line (`COMMAND=`) and auditd have that; [`who-did-what`](../who-did-what/README.md) shows both, on the server itself.
+- **Failed `sudo`/`su` passwords one by one.** PAMSignal does not send them as alerts, only the brute-force alert once they pass `fail_threshold`.
+- **Events filtered out by `enable_notification_type`.** That setting also gates the webhook. Leave it at the default (`all`), or keep at least `session_open`, `session_close` and `login_success`, or the sessions have holes.
+- **Anything sent while the receiver was down.** Delivery is fire-and-forget, so PAMSignal does not retry. A session whose open was missed is shown with its start unknown. The server's journal (`journalctl -t pamsignal`) still has every event.
+
+### Retention
+
+The database grows with every alert. Delete old events with `prune`; sessions that are still open are kept:
+
+```bash
+uv run python src/timeline.py prune --older-than 90d
+```
+
+Run it from a daily cron job or systemd timer. Keep the window at least as long as an investigation might need to look back.
+
 ## Deploying as a Systemd Daemon
 
 For production, you should run this webhook receiver as a background service so it automatically starts on boot and restarts if it crashes. Werkzeug's built-in server is fine for low-volume webhooks, but for higher load you may want to put a real WSGI server (gunicorn, uWSGI) in front; adjust `ExecStart` accordingly.
@@ -198,6 +313,13 @@ For production, you should run this webhook receiver as a background service so 
    # Load the environment variables from the .env file
    EnvironmentFile=/opt/pamsignal-python-webhook/.env
 
+   # Event store. ProtectSystem=strict makes the code directory read-only,
+   # so the database lives in /var/lib/pamsignal-webhook instead.
+   StateDirectory=pamsignal-webhook
+   StateDirectoryMode=0700
+   Environment=DB_PATH=/var/lib/pamsignal-webhook/events.db
+   UMask=0077
+
    # Security Hardening
    NoNewPrivileges=yes
    ProtectSystem=strict
@@ -218,6 +340,12 @@ For production, you should run this webhook receiver as a background service so 
 5. View the logs in real-time:
    ```bash
    journalctl -u pamsignal-webhook -f
+   ```
+
+6. Query the timeline. The state directory is readable only by the service user, so run the CLI as root (or as that user) and point it at the database:
+   ```bash
+   cd /opt/pamsignal-python-webhook
+   sudo .venv/bin/python src/timeline.py --db /var/lib/pamsignal-webhook/events.db users
    ```
 
 ## Testing it manually
@@ -256,7 +384,7 @@ See [`../bruno-collection/README.md`](../bruno-collection/README.md) for cert-sy
 
 ## Unit Tests
 
-This project includes a `pytest` test suite that verifies authentication (Bearer token), payload validation, and the mTLS handshake path.
+This project includes a `pytest` test suite that verifies authentication (Bearer token), payload validation, the mTLS handshake path, the event store (session linking, out-of-order delivery, pid reuse, hostile values), the timeline API and the `timeline.py` CLI.
 
 To run the tests:
 

@@ -191,7 +191,7 @@ Sent as the `content` field via [Discord webhook](https://support.discord.com/hc
 
 Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS so it can be ingested into Elastic Stack, Wazuh, or any pipeline that speaks ECS without field remapping.
 
-> **Want to build your own receiver?** See the ready-to-deploy **[Node.js](../examples/nodejs-webhook/README.md)** and **[Python](../examples/python-webhook/README.md)** receivers. They show how to authenticate, parse the ECS JSON payload, and route PAMSignal events.
+> **Want to build your own receiver?** See the ready-to-deploy **[Node.js](../examples/nodejs-webhook/README.md)** and **[Python](../examples/python-webhook/README.md)** receivers. They show how to authenticate, parse the ECS JSON payload, and route PAMSignal events. Both also store every event in SQLite and serve it through the same read-only API, so a dashboard or script can build a per-user timeline of logins, `sudo` and `su` across all your servers.
 
 **Login event:**
 

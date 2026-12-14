@@ -191,7 +191,7 @@ Gửi trong trường `content` qua [Discord webhook](https://support.discord.co
 
 Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuân theo ECS nên có thể đưa vào Elastic Stack, Wazuh, hoặc bất kỳ pipeline nào hỗ trợ ECS mà không cần remapping trường.
 
-> **Muốn xây dựng receiver của riêng bạn?** Xem các receiver sẵn sàng triển khai bằng **[Node.js](examples/nodejs-webhook.md)** và **[Python](examples/python-webhook.md)**. Chúng minh họa cách xác thực, phân tích cú pháp ECS JSON payload, và định tuyến các sự kiện PAMSignal.
+> **Muốn xây dựng receiver của riêng bạn?** Xem các receiver sẵn sàng triển khai bằng **[Node.js](examples/nodejs-webhook.md)** và **[Python](examples/python-webhook.md)**. Chúng minh họa cách xác thực, phân tích cú pháp ECS JSON payload, và định tuyến các sự kiện PAMSignal. Cả hai còn lưu mọi sự kiện vào SQLite và cung cấp lại qua cùng một API chỉ đọc, nên một dashboard hay script có thể dựng timeline theo từng user gồm login, `sudo` và `su` trên tất cả server của bạn.
 
 **Sự kiện đăng nhập:**
 
