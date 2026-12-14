@@ -192,7 +192,7 @@ sudo systemctl reload sshd
 journalctl -t pamsignal -f
 ```
 
-- Đăng nhập bằng key của bạn hiện ra dưới dạng `LOGIN_SUCCESS user=alice ... auth=publickey`, với tên của bạn, không phải `root`.
+- Đăng nhập bằng key của bạn hiện ra dưới dạng `LOGIN_SUCCESS user=alice ... auth=publickey key=SHA256:...`, với tên của bạn, không phải `root`, kèm fingerprint của key bạn đã dùng (`ssh-keygen -lf ~/.ssh/id_ed25519.pub` in ra fingerprint của bạn).
 - Khi bạn chạy `sudo`, bạn thấy `SESSION_OPEN user=root actor=alice service=sudo`: biết ai đã lên root, chứ không chỉ biết là có người lên root.
 - Một con bot thử password giờ thất bại *ngay lập tức*: bạn sẽ thấy `LOGIN_FAILED ... auth=password`, không còn cửa nào để thành công.
 - Khi một IP chạm `fail_threshold` trong khoảng `fail_window_sec`, bạn nhận được một dòng `BRUTE_FORCE_DETECTED` (và một chat alert nếu đã cấu hình). Nếu sau đó một lần đăng nhập từ IP đó thành công, bạn nhận được một dòng `LOGIN_AFTER_FAILURES` và một alert mức critical.

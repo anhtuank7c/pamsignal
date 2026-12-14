@@ -174,6 +174,50 @@ static void test_format_event_json_login_success(void **state) {
     assert_non_null(strstr(buf, "\"auth_method\":\"publickey\""));
 }
 
+#define TEST_FP "SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk"
+
+static ps_pam_event_t make_login_with_key(void) {
+    ps_pam_event_t e = make_login_success();
+    snprintf(e.ssh_key_type, sizeof(e.ssh_key_type), "ED25519");
+    snprintf(e.ssh_key_fingerprint, sizeof(e.ssh_key_fingerprint), "%s",
+             TEST_FP);
+    return e;
+}
+
+// The key goes in pamsignal.ssh_key, only when the login named one.
+static void test_format_event_json_ssh_key(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_login_with_key();
+
+    char buf[2048];
+    format_event_json(&cfg, &e, buf, sizeof(buf));
+    assert_non_null(strstr(buf, "\"auth_method\":\"publickey\","
+                                "\"ssh_key\":{\"type\":\"ED25519\","
+                                "\"fingerprint\":\"" TEST_FP "\"}}"));
+
+    e = make_login_success();
+    format_event_json(&cfg, &e, buf, sizeof(buf));
+    assert_null(strstr(buf, "ssh_key"));
+}
+
+static void test_format_event_text_ssh_key(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_login_with_key();
+
+    char buf[1024];
+    format_event_text(&cfg, &e, buf, sizeof(buf));
+    assert_non_null(
+        strstr(buf, "auth=publickey key=" TEST_FP " key_type=ED25519 pid="));
+
+    e = make_login_success();
+    format_event_text(&cfg, &e, buf, sizeof(buf));
+    assert_null(strstr(buf, "key="));
+}
+
 static void test_format_event_json_session_open(void **state) {
     (void)state;
     ps_config_t cfg;
@@ -618,9 +662,15 @@ static void test_format_json_labels_worst_case_not_truncated(void **state) {
     ps_pam_event_t e = make_login_success();
     snprintf(e.event_id, sizeof(e.event_id), "%s", id);
     snprintf(e.hostname, sizeof(e.hostname), "%s", host);
+    // and the longest key the parser keeps
+    memset(e.ssh_key_type, 'A', sizeof(e.ssh_key_type) - 1);
+    e.ssh_key_type[sizeof(e.ssh_key_type) - 1] = '\0';
+    memset(e.ssh_key_fingerprint, 'f', sizeof(e.ssh_key_fingerprint) - 1);
+    e.ssh_key_fingerprint[sizeof(e.ssh_key_fingerprint) - 1] = '\0';
     char buf[2048];
 
     format_event_json(&cfg, &e, buf, sizeof(buf));
+    assert_non_null(strstr(buf, e.ssh_key_fingerprint));
     assert_non_null(strstr(buf, "\\\"\"}}"));
     assert_non_null(strstr(buf, id));
     assert_int_equal(buf[strlen(buf) - 1], '}');
@@ -671,6 +721,21 @@ static void test_pretty_event_rows(void **state) {
     assert_string_equal(m.rows[6].value, "aws");
     assert_string_equal(m.rows[7].label, "Service name");
     assert_int_equal(m.row_count, 8);
+}
+
+static void test_pretty_event_ssh_key_row(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_with_labels(&cfg, "aws", "web-api");
+    ps_pam_event_t e = make_login_with_key();
+
+    ps_pretty_msg_t m;
+    build_pretty_event(&cfg, &e, &m);
+    assert_string_equal(m.rows[3].label, "Auth");
+    assert_string_equal(m.rows[4].label, "Key");
+    assert_string_equal(m.rows[4].value, "ED25519 " TEST_FP);
+    assert_string_equal(m.rows[5].label, "PID");
+    assert_int_equal(m.row_count, 9);
 }
 
 static void test_pretty_sudo_session_rows(void **state) {
@@ -2026,6 +2091,8 @@ int main(void) {
         cmocka_unit_test(test_format_heartbeat_json),
         cmocka_unit_test(test_format_event_id_json_rejects_unexpected),
         cmocka_unit_test(test_format_event_json_login_success),
+        cmocka_unit_test(test_format_event_json_ssh_key),
+        cmocka_unit_test(test_format_event_text_ssh_key),
         cmocka_unit_test(test_format_event_json_session_open),
         cmocka_unit_test(test_format_event_json_session_actor),
         cmocka_unit_test(test_format_event_json_with_provider),
@@ -2052,6 +2119,7 @@ int main(void) {
         cmocka_unit_test(test_notify_local_brute_no_channels),
         cmocka_unit_test(test_format_json_labels_worst_case_not_truncated),
         cmocka_unit_test(test_pretty_event_rows),
+        cmocka_unit_test(test_pretty_event_ssh_key_row),
         cmocka_unit_test(test_pretty_sudo_session_rows),
         cmocka_unit_test(test_pretty_su_session_rows),
         cmocka_unit_test(test_pretty_session_titles_per_service),

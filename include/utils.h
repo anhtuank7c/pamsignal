@@ -15,6 +15,11 @@ const char *ps_field_value(const char *data, size_t length);
 // Returns 0 on successful match, -1 if message is unrecognized
 int ps_parse_message(const char *message, ps_pam_event_t *event);
 
+// 1 when type and fp have the shape ps_parse_message keeps for an SSH key
+// (letters, digits and dashes; "HASH:" then base64 or hex) and fit the
+// event's fields, 0 otherwise.
+int ps_ssh_key_valid(const char *type, const char *fp);
+
 // Format microsecond timestamp to "YYYY-MM-DD HH:MM:SS"
 void ps_format_timestamp(uint64_t usec, char *buf, size_t buflen);
 

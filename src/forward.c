@@ -211,6 +211,17 @@ ps_fwd_kind_t ps_forward_parse_entry(ps_field_get_t get, void *ctx,
     if (event_type_from_action(action, &type) == 0) {
         ev->type = type;
         text_field(get, ctx, "PAMSIGNAL_ACTOR", ev->actor, sizeof(ev->actor));
+        // The key is sent only as a pair with the shape the daemon's parser
+        // keeps: a fingerprint without its type, the reverse, or any other
+        // value is dropped.
+        text_field(get, ctx, "PAMSIGNAL_SSH_KEY_TYPE", ev->ssh_key_type,
+                   sizeof(ev->ssh_key_type));
+        text_field(get, ctx, "PAMSIGNAL_SSH_KEY_FINGERPRINT",
+                   ev->ssh_key_fingerprint, sizeof(ev->ssh_key_fingerprint));
+        if (!ps_ssh_key_valid(ev->ssh_key_type, ev->ssh_key_fingerprint)) {
+            ev->ssh_key_type[0] = '\0';
+            ev->ssh_key_fingerprint[0] = '\0';
+        }
         if (parse_int_field(get, ctx, "PROCESS_USER_ID", 0, INT32_MAX, &v) == 0)
             ev->uid = (uid_t)v;
         out->kind = PS_FWD_EVENT;

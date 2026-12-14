@@ -250,6 +250,148 @@ static void test_parse_accepted_publickey(void **state) {
     assert_int_equal(event.port, 22);
 }
 
+// The fingerprint below is a real SHA256 one: 43 base64 characters.
+#define FP_ED25519 "SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk"
+
+static void test_parse_publickey_fingerprint(void **state) {
+    (void)state;
+    ps_pam_event_t event;
+    int ret = ps_parse_message("Accepted publickey for deploy from 10.0.0.5 "
+                               "port 22 ssh2: ED25519 " FP_ED25519,
+                               &event);
+    assert_int_equal(ret, PS_OK);
+    assert_string_equal(event.username, "deploy");
+    assert_string_equal(event.source_ip, "10.0.0.5");
+    assert_int_equal(event.port, 22);
+    assert_string_equal(event.ssh_key_type, "ED25519");
+    assert_string_equal(event.ssh_key_fingerprint, FP_ED25519);
+}
+
+// OpenSSH logs a certificate as "TYPE-CERT FP ID <key id> (serial N) CA
+// TYPE FP"; the key ID comes from whoever signed the certificate and is not
+// read. A FIDO key type has a dash; method info follows a comma.
+static void test_parse_publickey_fingerprint_variants(void **state) {
+    (void)state;
+    ps_pam_event_t event;
+
+    ps_parse_message("Accepted publickey for alice from 2001:db8::1 port 8022 "
+                     "ssh2: ED25519-CERT " FP_ED25519
+                     " ID alice@corp (serial 7) CA ED25519 "
+                     "SHA256:CAcaCAcaCAcaCAcaCAcaCAcaCAcaCAcaCAcaCAcaCAc",
+                     &event);
+    assert_string_equal(event.source_ip, "2001:db8::1");
+    assert_string_equal(event.ssh_key_type, "ED25519-CERT");
+    assert_string_equal(event.ssh_key_fingerprint, FP_ED25519);
+
+    ps_parse_message("Accepted publickey for bob from 10.0.0.6 port 2 ssh2: "
+                     "ECDSA-SK " FP_ED25519 ", some method info",
+                     &event);
+    assert_string_equal(event.ssh_key_type, "ECDSA-SK");
+    assert_string_equal(event.ssh_key_fingerprint, FP_ED25519);
+
+    ps_parse_message("Accepted publickey for carol from 10.0.0.7 port 3 ssh2: "
+                     "RSA MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48",
+                     &event);
+    assert_string_equal(event.ssh_key_type, "RSA");
+    assert_string_equal(event.ssh_key_fingerprint,
+                        "MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48");
+}
+
+// Every line that does not have the exact shape leaves both fields empty,
+// while the login itself is still parsed.
+static void test_parse_publickey_fingerprint_rejected(void **state) {
+    (void)state;
+    static const char *const lines[] = {
+        // no key info (older sshd, or LogLevel)
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2",
+        // no hash prefix
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2: ED25519 abc",
+        // characters outside the digest alphabet
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2: ED25519 "
+        "SHA256:ab\"cd",
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2: ED25519 "
+        "SHA256:ab\x01x",
+        // empty type, empty digest
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2:  SHA256:abc",
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2: RSA SHA256:",
+        // no port digits, or "ssh2:" not right after them
+        "Accepted publickey for u from 10.0.0.5 port x ssh2: RSA SHA256:abc",
+        "Accepted publickey for u from 10.0.0.5 port 22 x ssh2: RSA "
+        "SHA256:abc",
+        // type longer than its buffer
+        "Accepted publickey for u from 10.0.0.5 port 22 ssh2: "
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA SHA256:abc",
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        ps_pam_event_t event;
+        assert_int_equal(ps_parse_message(lines[i], &event), PS_OK);
+        assert_int_equal(event.type, PS_EVENT_LOGIN_SUCCESS);
+        assert_string_equal(event.username, "u");
+        assert_string_equal(event.ssh_key_type, "");
+        assert_string_equal(event.ssh_key_fingerprint, "");
+    }
+
+    // A digest longer than the buffer is dropped, not shortened.
+    char line[512];
+    char digest[300];
+    memset(digest, 'a', sizeof(digest) - 1);
+    digest[sizeof(digest) - 1] = '\0';
+    snprintf(line, sizeof(line),
+             "Accepted publickey for u from 10.0.0.5 port 22 ssh2: RSA "
+             "SHA256:%s",
+             digest);
+    ps_pam_event_t event;
+    ps_parse_message(line, &event);
+    assert_string_equal(event.ssh_key_fingerprint, "");
+
+    // The longest digest that fits is kept whole.
+    digest[PS_SSH_KEY_FP_MAX - 8] = '\0';
+    assert_int_equal(strlen(digest), PS_SSH_KEY_FP_MAX - 8);
+    snprintf(line, sizeof(line),
+             "Accepted publickey for u from 10.0.0.5 port 22 ssh2: RSA "
+             "SHA256:%s",
+             digest);
+    ps_parse_message(line, &event);
+    assert_int_equal(strlen(event.ssh_key_fingerprint), PS_SSH_KEY_FP_MAX - 1);
+
+    // Password and keyboard-interactive logins never carry a key.
+    ps_parse_message("Accepted password for u from 10.0.0.5 port 22 ssh2: "
+                     "RSA " FP_ED25519,
+                     &event);
+    assert_string_equal(event.ssh_key_fingerprint, "");
+}
+
+static void test_ssh_key_valid(void **state) {
+    (void)state;
+    assert_true(ps_ssh_key_valid("ED25519", FP_ED25519));
+    assert_true(ps_ssh_key_valid("RSA-CERT", "MD5:16:27:ac"));
+    assert_false(ps_ssh_key_valid("", FP_ED25519));
+    assert_false(ps_ssh_key_valid("ED25519", ""));
+    assert_false(ps_ssh_key_valid("ED 25519", FP_ED25519));
+    assert_false(ps_ssh_key_valid("ED25519", "SHA256"));
+    assert_false(ps_ssh_key_valid("ED25519", "SHA256:"));
+    assert_false(ps_ssh_key_valid("ED25519", ":abc"));
+    assert_false(ps_ssh_key_valid("ED25519", "SHA256:ab\"c"));
+    assert_false(ps_ssh_key_valid("ED25519", "SHA256:ab c"));
+    assert_false(ps_ssh_key_valid("ED25519", "SHA256:ab\nc"));
+    assert_false(ps_ssh_key_valid(NULL, FP_ED25519));
+
+    char type[PS_SSH_KEY_TYPE_MAX + 1];
+    memset(type, 'A', sizeof(type) - 1);
+    type[sizeof(type) - 1] = '\0';
+    assert_false(ps_ssh_key_valid(type, FP_ED25519));
+    type[sizeof(type) - 2] = '\0';
+    assert_true(ps_ssh_key_valid(type, FP_ED25519));
+
+    char fp[PS_SSH_KEY_FP_MAX + 1];
+    memset(fp, 'a', sizeof(fp) - 1);
+    fp[sizeof(fp) - 1] = '\0';
+    memcpy(fp, "SHA256:", 7);
+    assert_false(ps_ssh_key_valid("RSA", fp));
+    fp[sizeof(fp) - 2] = '\0';
+    assert_true(ps_ssh_key_valid("RSA", fp));
+}
+
 static void test_parse_accepted_password_ipv6(void **state) {
     (void)state;
     ps_pam_event_t event;
@@ -815,6 +957,10 @@ int main(void) {
         // ps_parse_message: login success
         cmocka_unit_test(test_parse_accepted_password),
         cmocka_unit_test(test_parse_accepted_publickey),
+        cmocka_unit_test(test_parse_publickey_fingerprint),
+        cmocka_unit_test(test_parse_publickey_fingerprint_variants),
+        cmocka_unit_test(test_parse_publickey_fingerprint_rejected),
+        cmocka_unit_test(test_ssh_key_valid),
         cmocka_unit_test(test_parse_accepted_password_ipv6),
         cmocka_unit_test(test_parse_accepted_publickey_ipv6_full),
 

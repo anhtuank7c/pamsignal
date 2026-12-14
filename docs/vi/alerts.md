@@ -38,11 +38,14 @@ Dấu ngoặc severity có độ rộng cố định (8 ký tự) để các c�
 [INFO]   auth.session_opened user=root actor=alice host=web-01 service=sudo pid=12345 ts=2026-03-29T14:23:01+0000 provider=aws service_name=web-api
 [INFO]   auth.session_closed user=root host=web-01 service=sshd pid=12346 ts=2026-03-29T14:25:10+0000 provider=aws service_name=web-api
 [NOTICE] auth.login_success user=admin src=192.168.1.100:52341 host=web-01 service=sshd auth=password pid=12345 ts=2026-03-29T14:23:01+0000
+[NOTICE] auth.login_success user=deploy src=198.51.100.7:50122 host=web-01 service=sshd auth=publickey key=SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk key_type=ED25519 pid=12349 ts=2026-03-29T14:23:05+0000
 [WARN]   auth.login_failure user=root src=203.0.113.50:39182 host=web-01 service=sshd auth=password pid=12347 ts=2026-03-29T14:23:01+0000
 [ALERT]  auth.brute_force_detected src=203.0.113.50 attempts=12 window=300s user=root host=web-01 pid=12347 ts=2026-03-29T14:23:01+0000
 [ALERT]  auth.brute_force_detected actor=alice target=root attempts=5 window=300s service=sudo host=web-01 pid=12348 ts=2026-03-29T14:23:01+0000
 [CRIT]   auth.login_after_failures user=root src=203.0.113.50:40112 failures=7 window=300s host=web-01 service=sshd auth=password pid=12360 ts=2026-03-29T14:24:10+0000
 ```
+
+Với đăng nhập bằng public key, `key=` là fingerprint của key mà sshd đã chấp nhận và `key_type=` là loại key (`ED25519`, `RSA`, `ECDSA-SK`, `ED25519-CERT` với certificate, ...). Khi nhiều người dùng chung một tài khoản (`deploy`, `ubuntu`), mỗi người đăng nhập bằng key riêng của mình, nên fingerprint cho biết đó là ai: `ssh-keygen -lf key.pub` in ra fingerprint của một public key để đối chiếu. Với certificate, đây là fingerprint của chính key trong certificate. Hai trường này bị bỏ qua khi dòng log của sshd không nêu key.
 
 Dòng brute-force có `actor=` / `target=` được phát ra khi một user nội bộ (`alice`) liên tục thất bại khi xác thực qua `sudo`/`su` trên host. Không có `src=` vì thao tác không có remote endpoint; ECS `user.name` mang tên actor và `user.target.name` là mục tiêu leo thang quyền. Cảnh báo `auth.login_failure` theo từng sự kiện **không** được phát cho sudo/su. Chỉ có cảnh báo brute-force tổng hợp mới được gửi, để một lần gõ sai mật khẩu không làm phiền operator. Tuy nhiên, bản ghi journal từ `pamsignal` vẫn được ghi cho mỗi lần thất bại riêng lẻ.
 
@@ -76,7 +79,7 @@ Discord
 
 | Tiêu đề | Sự kiện | Các dòng |
 |---|---|---|
-| ✅ Login success / ❌ Login failed | `login_success`, `login_failure` | Host, User, Source (chỉ với đăng nhập từ xa), Auth, PID, Time |
+| ✅ Login success / ❌ Login failed | `login_success`, `login_failure` | Host, User, Source (chỉ với đăng nhập từ xa), Auth, Key (đăng nhập bằng public key), PID, Time |
 | 🔓 Session opened / 🔒 Session closed | `session_opened`, `session_closed` (sshd và các service khác) | Host, User, Actor (nếu có), Service, PID, Time |
 | 🔓 Console login / 🔒 Console logout | `session_opened`, `session_closed` (`login`) | Host, User, Service, PID, Time |
 | 🔑 Sudo to root (hoặc Sudo used) / 🔒 Sudo ended | `session_opened`, `session_closed` (`sudo`) | Host, By (nếu có), Run as, PID, Time |
@@ -227,6 +230,16 @@ Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuâ
 *(Lưu ý: Object `labels` chỉ được đưa vào nếu bạn đã định nghĩa `provider` hoặc `service_name` trong `pamsignal.conf`)*
 
 `event.id` định danh sự kiện. Nếu cùng một sự kiện bị gửi hai lần, ví dụ khi một lần restart đọc lại entry journal cũ, cả hai bản đều có cùng `event.id`, nên receiver lưu trường này với ràng buộc unique có thể bỏ qua bản lặp. ID là duy nhất trong journal của một host; receiver nhận từ nhiều host nên đặt ràng buộc là `(host.hostname, event.id)`, vì các máy chủ clone từ một image đã có sẵn file journal sẽ tiếp tục cùng một chuỗi sequence của journal. ID được tạo từ vị trí của sự kiện trong journal và không chứa thông tin gì về bản thân sự kiện ([kiến trúc](architecture.md#các-trường-journal-có-cấu-trúc)).
+
+Với đăng nhập bằng public key (`pamsignal.auth_method` là `publickey`), `pamsignal.ssh_key` cho biết key mà sshd đã chấp nhận, nhờ đó có thể phân biệt các lần đăng nhập vào một tài khoản dùng chung như `deploy` theo từng key:
+
+```json
+"pamsignal": {
+  "event_type": "LOGIN_SUCCESS",
+  "auth_method": "publickey",
+  "ssh_key": {"type": "ED25519", "fingerprint": "SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk"}
+}
+```
 
 **Sự kiện session** (không có `source.*` vì đây không phải sự kiện mạng). `pamsignal.actor` chỉ có mặt ở `session_opened` khi biết được actor (xem [Định dạng văn bản chat](#định-dạng-văn-bản-chat)):
 
@@ -524,6 +537,8 @@ Khi journal không còn giữ entry mà forwarder đã dừng lại (journald đ
 | `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Vẫn được gửi trong mọi payload |
 | `pamsignal.actor` | string | Session opened (nếu có) | Tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó, thường là người đã chạy lệnh (xem lưu ý về `su` ở phần định dạng văn bản chat phía trên). `user.name` vẫn là user của session. Không có mặt khi trùng với `user.name` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), hoặc khi pam_unix không ghi tên |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive` hoặc `unknown` |
+| `pamsignal.ssh_key.type` | string | Login bằng public key, khi sshd có ghi key | Loại key theo cách sshd gọi: `ED25519`, `RSA`, `ECDSA`, `ECDSA-SK`, `ED25519-SK`, hoặc các loại đó kèm `-CERT` với certificate |
+| `pamsignal.ssh_key.fingerprint` | string | Như `pamsignal.ssh_key.type` | `SHA256:` và 43 ký tự base64 (`MD5:` và hex khi đặt `FingerprintHash md5`), giống kết quả của `ssh-keygen -lf` |
 | `pamsignal.attempts` | integer | Brute-force | Số lần thất bại đã vượt ngưỡng |
 | `pamsignal.failures` | integer | Login-after-failures | Độ dài chuỗi lần thất bại xảy ra ngay trước lần đăng nhập thành công |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Cửa sổ thời gian đã cấu hình |

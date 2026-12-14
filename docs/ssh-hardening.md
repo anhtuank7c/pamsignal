@@ -192,7 +192,7 @@ This is the satisfying part. Tail PAMSignal and watch your changes take effect i
 journalctl -t pamsignal -f
 ```
 
-- Your key login shows up as `LOGIN_SUCCESS user=alice ... auth=publickey`, with your name, not `root`.
+- Your key login shows up as `LOGIN_SUCCESS user=alice ... auth=publickey key=SHA256:...`, with your name, not `root`, and the fingerprint of the key you used (`ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints yours).
 - When you run `sudo`, you see `SESSION_OPEN user=root actor=alice service=sudo`: who became root, not just that someone did.
 - A bot trying a password now fails *instantly*: you'll see `LOGIN_FAILED ... auth=password` with no chance of success.
 - Once a single IP reaches your `fail_threshold` inside `fail_window_sec`, you get a `BRUTE_FORCE_DETECTED` line (and a chat alert if configured). If a login from that IP then succeeds, you get a `LOGIN_AFTER_FAILURES` line and a critical alert.
