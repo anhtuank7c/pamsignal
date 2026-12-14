@@ -203,6 +203,8 @@ sudo systemd-tmpfiles --create --prefix /var/log/journal
 sudo journalctl --flush
 ```
 
+Daemon và forwarder đang chạy tự nhận thư mục mới; không cần khởi động lại cái nào.
+
 Hàng đợi chịu được một lần gián đoạn dài bao lâu tùy vào thời gian lưu giữ của journald (`SystemMaxUse=`, `MaxRetentionSec=`, xem [Giới hạn dung lượng journal](#giới-hạn-dung-lượng-journal)). Khi entry mà forwarder dừng lại đã bị rotate mất, nó tiếp tục từ entry cũ nhất còn lại và gửi trước một sự kiện `delivery_gap` ([Alerts → Gửi tin cậy](alerts.md#gửi-tin-cậy-chế-độ-journal)).
 
 ## Dừng

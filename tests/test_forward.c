@@ -335,6 +335,48 @@ static void test_cursor_save_rejects_empty_and_long(void **state) {
     assert_int_equal(ps_forward_cursor_save(dirfd_, big), -EINVAL);
 }
 
+// --- ps_forward_dir_appeared ---
+
+static void test_dir_appeared(void **state) {
+    (void)state;
+    char dir[128];
+    snprintf(dir, sizeof(dir), "%s/journal", tmpdir);
+    int present = 0;
+
+    // Missing: nothing appeared.
+    assert_int_equal(ps_forward_dir_appeared(dir, &present), 0);
+    assert_int_equal(present, 0);
+
+    // Created: reported once.
+    assert_int_equal(mkdir(dir, 0755), 0);
+    assert_int_equal(ps_forward_dir_appeared(dir, &present), 1);
+    assert_int_equal(present, 1);
+    assert_int_equal(ps_forward_dir_appeared(dir, &present), 0);
+    assert_int_equal(present, 1);
+
+    // Present from the first check (the forwarder's start): never reported.
+    int at_start = 0;
+    (void)ps_forward_dir_appeared(dir, &at_start);
+    assert_int_equal(ps_forward_dir_appeared(dir, &at_start), 0);
+
+    // Removed, then created again: reported again.
+    assert_int_equal(rmdir(dir), 0);
+    assert_int_equal(ps_forward_dir_appeared(dir, &present), 0);
+    assert_int_equal(present, 0);
+    assert_int_equal(mkdir(dir, 0755), 0);
+    assert_int_equal(ps_forward_dir_appeared(dir, &present), 1);
+    assert_int_equal(rmdir(dir), 0);
+
+    // A regular file of that name is not a journal directory.
+    present = 0;
+    int fd = open(dir, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert_true(fd >= 0);
+    close(fd);
+    assert_int_equal(ps_forward_dir_appeared(dir, &present), 0);
+    assert_int_equal(present, 0);
+    assert_int_equal(unlink(dir), 0);
+}
+
 // --- ps_forward_parse_entry ---
 
 static void test_parse_login_failure(void **state) {
@@ -1004,6 +1046,8 @@ int main(void) {
                                         teardown_dir),
         cmocka_unit_test_setup_teardown(test_cursor_save_rejects_empty_and_long,
                                         setup_dir, teardown_dir),
+        cmocka_unit_test_setup_teardown(test_dir_appeared, setup_dir,
+                                        teardown_dir),
         cmocka_unit_test(test_parse_login_failure),
         cmocka_unit_test(test_parse_session_with_actor),
         cmocka_unit_test(test_parse_brute_ip),
