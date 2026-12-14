@@ -191,7 +191,7 @@ Sent as the `content` field via [Discord webhook](https://support.discord.com/hc
 
 Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS so it can be ingested into Elastic Stack, Wazuh, or any pipeline that speaks ECS without field remapping.
 
-> **Want to build your own receiver?** See the ready-to-deploy **[Node.js](../examples/nodejs-webhook/README.md)** and **[Python](../examples/python-webhook/README.md)** receivers. They show how to authenticate, parse the ECS JSON payload, and route PAMSignal events.
+> **Want to build your own receiver?** See the ready-to-deploy **[Node.js](../examples/nodejs-webhook/README.md)** and **[Python](../examples/python-webhook/README.md)** receivers. They show how to authenticate, parse the ECS JSON payload, and route PAMSignal events. Both also store every event in SQLite and serve it through the same read-only API, so a dashboard or script can build a per-user timeline of logins, `sudo` and `su` across all your servers.
 
 **Login event:**
 
@@ -471,6 +471,8 @@ What a receiver should do:
 2. **Track sequences per `(host.hostname, pamsignal.stream)`.** Sequence 41 followed by 44 in one stream means two events are missing. A heartbeat's `pamsignal.last_sequence` above the highest sequence received means events are missing at the end of the stream.
 3. **Watch heartbeats.** No heartbeat for more than two `pamsignal.heartbeat_sec` intervals: the daemon, the forwarder, the host or the network path is down.
 4. **Answer with the status that says what happened.** `2xx` means stored. `400`, `413`, `415` or `422` means "this payload is wrong, never send it again": the forwarder logs a warning and moves on. Any other status, `401`, `403`, `404`, `429` and `5xx` included, makes the forwarder retry the same payload (1 s, doubling to 5 minutes, or after `Retry-After` seconds), and the entries behind it wait.
+
+The [Python](../examples/python-webhook/README.md#duplicates-and-missing-events) and [Node.js](../examples/nodejs-webhook/README.md#duplicates-and-missing-events) example receivers do all four, and list each stream's missing numbers through their read-only API.
 
 When the journal no longer holds the entry the forwarder stopped at (journald rotated or vacuumed it during a long outage, or a volatile journal was lost on reboot), the forwarder resumes at the oldest entry still available and first sends a `delivery_gap` event:
 

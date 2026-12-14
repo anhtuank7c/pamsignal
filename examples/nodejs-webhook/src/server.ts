@@ -1,12 +1,14 @@
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import * as path from 'node:path';
 
 import * as dotenv from 'dotenv';
 // Load environment variables before anything else
 dotenv.config();
 
 import app from './app';
+import { dbPath } from './util';
 
 const PORT = Number(process.env.PORT) || 3000;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
@@ -54,6 +56,11 @@ server.listen(PORT, () => {
 
   if (!WEBHOOK_SECRET) {
     console.log('WARNING: Running without Bearer authentication. Set WEBHOOK_SECRET in .env');
+  }
+
+  console.log(`Storing events in ${path.resolve(dbPath())}`);
+  if (process.env.API_TOKEN) {
+    console.log(`Timeline API enabled on ${scheme}://localhost:${PORT}/api/`);
   }
 });
 

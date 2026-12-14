@@ -1,8 +1,12 @@
-import { timingSafeEqual } from 'node:crypto';
-
 import express, { Request, Response, NextFunction } from 'express';
 import helmet from 'helmet';
 import morgan from 'morgan';
+
+import api from './api';
+import * as store from './store';
+import { bearerMatches, dbPath, safe, safeEqual } from './util';
+
+export { safe, safeEqual };
 
 const app = express();
 
@@ -17,36 +21,6 @@ app.use(helmet());
 // unauthenticated attacker from forcing unbounded JSON allocation; PAMSignal
 // payloads are well under 4 KB in practice.
 app.use(express.json({ limit: '64kb' }));
-
-/**
- * Constant-time string comparison. `a === b` short-circuits at the first
- * differing byte, leaking the secret byte-by-byte via response-time
- * differences. timingSafeEqual requires equal-length buffers.
- */
-export function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  if (ab.length !== bb.length) {
-    // Still do a fixed-length compare so total time stays input-independent.
-    timingSafeEqual(ab, ab);
-    return false;
-  }
-  return timingSafeEqual(ab, bb);
-}
-
-/**
- * Strip control characters from user-controlled values before logging.
- * PAMSignal payloads are JSON, so an attacker can put newlines, ANSI escape
- * sequences, or fake log lines in any string field. Replace anything below
- * 0x20 (and DEL) with '?' and cap length so a malicious peer cannot inject
- * log entries or terminal escapes into the receiver's stdout.
- */
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
-export function safe(value: unknown): string {
-  if (value === undefined || value === null) return String(value);
-  return String(value).replace(CONTROL_CHARS, '?').slice(0, 200);
-}
 
 /**
  * Authentication Middleware
@@ -65,9 +39,7 @@ const authenticate = (req: Request, res: Response, next: NextFunction): void => 
     return next();
   }
 
-  const authHeader = req.headers.authorization ?? '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length) : '';
-  if (safeEqual(token, WEBHOOK_SECRET)) {
+  if (bearerMatches(req, WEBHOOK_SECRET)) {
     return next();
   }
 
@@ -101,8 +73,49 @@ app.post('/webhook/pamsignal', authenticate, (req: Request, res: Response): void
     return;
   }
 
+  // Store the event before logging it. A failed write answers 500 so
+  // `pamsignal --test-alert` (which checks the status) reports the channel
+  // as FAILED instead of silently losing the timeline. Normal alerts are
+  // fire-and-forget either way.
+  //
+  // Delivery is at least once: a copy of a stored event (same host and
+  // event.id) is acknowledged with 200 like the first one, so the sender
+  // moves on, and is not stored or printed again.
+  let stored: store.StoreResult;
+  try {
+    const db = store.connect(dbPath());
+    try {
+      stored = store.storeEvent(db, payload);
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    if (process.env.NODE_ENV !== 'test') {
+      console.error(
+        `[STORE FAILED] could not write event to ${safe(dbPath())}: ${safe((err as Error)?.message)}`,
+      );
+    }
+    res.status(500).json({ error: 'Internal Server Error: event not stored' });
+    return;
+  }
+
   const { event, user, source, host, process: proc, pamsignal } = payload;
   const eventAction = event.action;
+
+  if (stored.duplicate) {
+    if (process.env.NODE_ENV !== 'test') {
+      console.log(`[DUPLICATE] Event ${safe(event?.id)} from ${safe(host?.hostname)} was already stored`);
+    }
+    res.status(200).json({ status: 'success', message: 'Duplicate ignored' });
+    return;
+  }
+  if (stored.missing > 0 && process.env.NODE_ENV !== 'test') {
+    const first = stored.first_missing as number;
+    console.log(
+      `[GAP] ${stored.missing} event(s) missing from ${safe(host?.hostname)}, stream ` +
+        `${safe(pamsignal?.stream)}: sequence ${first} to ${first + stored.missing - 1}`,
+    );
+  }
 
   // Handle the different PAMSignal events
   if (process.env.NODE_ENV !== 'test') {
@@ -135,6 +148,17 @@ app.post('/webhook/pamsignal', authenticate, (req: Request, res: Response): void
         console.log(`[SESSION_CLOSE] Session closed for user '${safe(user?.name)}' on ${safe(host?.hostname)}`);
         break;
 
+      case 'heartbeat':
+        console.log(`[HEARTBEAT] ${safe(host?.hostname)} is up, last sequence ${safe(pamsignal?.last_sequence)}`);
+        break;
+
+      case 'delivery_gap':
+        console.log(
+          `[DELIVERY_GAP] ${safe(host?.hostname)}: events between ${safe(pamsignal?.after)} and ` +
+            `${safe(pamsignal?.until)} may be lost (${safe(pamsignal?.reason)})`,
+        );
+        break;
+
       default:
         console.log(`[UNKNOWN_EVENT] Received unknown event action: ${safe(eventAction)}`);
         break;
@@ -144,5 +168,8 @@ app.post('/webhook/pamsignal', authenticate, (req: Request, res: Response): void
   // Respond quickly to avoid tying up the sender
   res.status(200).json({ status: 'success', message: 'Event received' });
 });
+
+// Read-only timeline API (enabled by API_TOKEN), see api.ts.
+app.use('/api', api);
 
 export default app;

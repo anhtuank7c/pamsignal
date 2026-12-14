@@ -112,7 +112,7 @@ Every key, with ranges and examples: [Configuration](./docs/configuration.md).
 
 ## Works with your stack
 
-- **Custom webhook**: alerts as ECS JSON for any SIEM or script, with optional bearer token and mTLS. Example receivers in [Node.js](./examples/nodejs-webhook/README.md) and [Python](./examples/python-webhook/README.md).
+- **Custom webhook**: alerts as ECS JSON for any SIEM or script, with optional bearer token and mTLS. Example receivers in [Node.js](./examples/nodejs-webhook/README.md) and [Python](./examples/python-webhook/README.md) store every event in SQLite and serve it through the same read-only API.
 - **Fail2ban**: ban brute-forcing IPs at the firewall using PAMSignal's detection: [guide](./examples/fail2ban/README.md).
 - **Grafana**: one dashboard for the whole fleet through Loki and Alloy: [Grafana from zero](./docs/grafana-getting-started.md).
 - **who-did-what**: a read-only report of who logged in, who became root and what they ran: [script](./examples/who-did-what/README.md).

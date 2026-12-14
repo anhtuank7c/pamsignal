@@ -2,6 +2,11 @@ node_modules
 dist
 .env
 
+# Event store written by the receiver (DB_PATH)
+*.db
+*.db-wal
+*.db-shm
+
 # The `certs` symlink itself is committed (points at examples/shared-certs/);
 # the actual generated *.crt/*.key files live there and are ignored by that
 # directory's own .gitignore.

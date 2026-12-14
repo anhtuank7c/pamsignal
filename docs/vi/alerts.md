@@ -191,7 +191,7 @@ Gửi trong trường `content` qua [Discord webhook](https://support.discord.co
 
 Gửi dưới dạng request `POST` với `Content-Type: application/json`. Tuân theo ECS nên có thể đưa vào Elastic Stack, Wazuh, hoặc bất kỳ pipeline nào hỗ trợ ECS mà không cần remapping trường.
 
-> **Muốn xây dựng receiver của riêng bạn?** Xem các receiver sẵn sàng triển khai bằng **[Node.js](examples/nodejs-webhook.md)** và **[Python](examples/python-webhook.md)**. Chúng minh họa cách xác thực, phân tích cú pháp ECS JSON payload, và định tuyến các sự kiện PAMSignal.
+> **Muốn xây dựng receiver của riêng bạn?** Xem các receiver sẵn sàng triển khai bằng **[Node.js](examples/nodejs-webhook.md)** và **[Python](examples/python-webhook.md)**. Chúng minh họa cách xác thực, phân tích cú pháp ECS JSON payload, và định tuyến các sự kiện PAMSignal. Cả hai còn lưu mọi sự kiện vào SQLite và cung cấp lại qua cùng một API chỉ đọc, nên một dashboard hay script có thể dựng timeline theo từng user gồm login, `sudo` và `su` trên tất cả server của bạn.
 
 **Sự kiện đăng nhập:**
 
@@ -471,6 +471,8 @@ Receiver nên làm gì:
 2. **Theo dõi sequence theo `(host.hostname, pamsignal.stream)`.** Sequence 41 rồi tới 44 trong cùng một stream nghĩa là thiếu hai sự kiện. `pamsignal.last_sequence` của một heartbeat lớn hơn sequence cao nhất đã nhận nghĩa là thiếu sự kiện ở cuối stream.
 3. **Theo dõi heartbeat.** Không có heartbeat trong hơn hai khoảng `pamsignal.heartbeat_sec`: daemon, forwarder, host hoặc đường mạng đang có vấn đề.
 4. **Trả về status nói đúng chuyện đã xảy ra.** `2xx` nghĩa là đã lưu. `400`, `413`, `415` hoặc `422` nghĩa là "payload này sai, đừng bao giờ gửi lại": forwarder ghi một cảnh báo và đi tiếp. Mọi status khác, kể cả `401`, `403`, `404`, `429` và `5xx`, khiến forwarder gửi lại đúng payload đó (1 giây, nhân đôi tới 5 phút, hoặc sau `Retry-After` giây), và các entry phía sau phải chờ.
+
+Các receiver ví dụ bằng [Python](examples/python-webhook.md#sự-kiện-trùng-lặp-và-bị-thiếu) và [Node.js](examples/nodejs-webhook.md#sự-kiện-trùng-lặp-và-bị-thiếu) làm cả bốn việc này, và liệt kê các số bị thiếu của từng stream qua API chỉ đọc của chúng.
 
 Khi journal không còn giữ entry mà forwarder đã dừng lại (journald đã rotate hoặc vacuum nó trong một lần gián đoạn dài, hoặc journal volatile đã mất khi reboot), forwarder tiếp tục từ entry cũ nhất còn lại và gửi trước một sự kiện `delivery_gap`:
 

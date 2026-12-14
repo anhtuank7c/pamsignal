@@ -112,7 +112,7 @@ Mọi key, kèm khoảng giá trị và ví dụ: [Configuration](configuration.
 
 ## Dùng cùng hệ thống bạn đang có
 
-- **Custom webhook**: alert dạng ECS JSON cho bất kỳ SIEM hay script nào, có thể kèm bearer token và mTLS. Receiver mẫu bằng [Node.js](examples/nodejs-webhook.md) và [Python](examples/python-webhook.md).
+- **Custom webhook**: alert dạng ECS JSON cho bất kỳ SIEM hay script nào, có thể kèm bearer token và mTLS. Receiver mẫu bằng [Node.js](examples/nodejs-webhook.md) và [Python](examples/python-webhook.md) lưu mọi sự kiện vào SQLite và cung cấp lại qua cùng một API chỉ đọc.
 - **Fail2ban**: chặn IP brute-force tại firewall dựa trên phát hiện của PAMSignal: [hướng dẫn](examples/fail2ban.md).
 - **Grafana**: một dashboard cho cả fleet qua Loki và Alloy: [Grafana từ con số 0](grafana-getting-started.md).
 - **who-did-what**: báo cáo chỉ đọc về ai đã đăng nhập, ai đã lên root và họ đã chạy gì: [script](examples/who-did-what.md).
