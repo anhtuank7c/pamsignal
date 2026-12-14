@@ -77,10 +77,15 @@ app.post('/webhook/pamsignal', authenticate, (req: Request, res: Response): void
   // `pamsignal --test-alert` (which checks the status) reports the channel
   // as FAILED instead of silently losing the timeline. Normal alerts are
   // fire-and-forget either way.
+  //
+  // Delivery is at least once: a copy of a stored event (same host and
+  // event.id) is acknowledged with 200 like the first one, so the sender
+  // moves on, and is not stored or printed again.
+  let stored: store.StoreResult;
   try {
     const db = store.connect(dbPath());
     try {
-      store.recordEvent(db, payload);
+      stored = store.storeEvent(db, payload);
     } finally {
       db.close();
     }
@@ -96,6 +101,21 @@ app.post('/webhook/pamsignal', authenticate, (req: Request, res: Response): void
 
   const { event, user, source, host, process: proc, pamsignal } = payload;
   const eventAction = event.action;
+
+  if (stored.duplicate) {
+    if (process.env.NODE_ENV !== 'test') {
+      console.log(`[DUPLICATE] Event ${safe(event?.id)} from ${safe(host?.hostname)} was already stored`);
+    }
+    res.status(200).json({ status: 'success', message: 'Duplicate ignored' });
+    return;
+  }
+  if (stored.missing > 0 && process.env.NODE_ENV !== 'test') {
+    const first = stored.first_missing as number;
+    console.log(
+      `[GAP] ${stored.missing} event(s) missing from ${safe(host?.hostname)}, stream ` +
+        `${safe(pamsignal?.stream)}: sequence ${first} to ${first + stored.missing - 1}`,
+    );
+  }
 
   // Handle the different PAMSignal events
   if (process.env.NODE_ENV !== 'test') {
@@ -126,6 +146,17 @@ app.post('/webhook/pamsignal', authenticate, (req: Request, res: Response): void
 
       case 'session_closed':
         console.log(`[SESSION_CLOSE] Session closed for user '${safe(user?.name)}' on ${safe(host?.hostname)}`);
+        break;
+
+      case 'heartbeat':
+        console.log(`[HEARTBEAT] ${safe(host?.hostname)} is up, last sequence ${safe(pamsignal?.last_sequence)}`);
+        break;
+
+      case 'delivery_gap':
+        console.log(
+          `[DELIVERY_GAP] ${safe(host?.hostname)}: events between ${safe(pamsignal?.after)} and ` +
+            `${safe(pamsignal?.until)} may be lost (${safe(pamsignal?.reason)})`,
+        );
         break;
 
       default:

@@ -126,11 +126,33 @@ def webhook():
     # A failed write answers 500 so `pamsignal --test-alert` (which checks
     # the status) reports the channel as FAILED instead of silently losing
     # the timeline. Normal alerts are fire-and-forget either way.
+    #
+    # Delivery is at least once: a copy of a stored event (same host and
+    # event.id) is acknowledged with 200 like the first one, so the sender
+    # moves on, and is not stored or printed again.
     try:
-        store.record_event(_db(), payload)
+        stored = store.store_event(_db(), payload)
     except (sqlite3.Error, OSError) as exc:
         logger.error("[STORE FAILED] could not write event to %s: %s", _db_path(), exc)
         return jsonify({"error": "Internal Server Error: event not stored"}), 500
+    if stored["duplicate"]:
+        if not _is_test():
+            print(
+                f"[DUPLICATE] Event {_safe((payload.get('event') or {}).get('id'))} "
+                f"from {_safe((payload.get('host') or {}).get('hostname'))} "
+                "was already stored",
+                flush=True,
+            )
+        return jsonify({"status": "success", "message": "Duplicate ignored"}), 200
+    if stored["missing"] and not _is_test():
+        first = stored["first_missing"]
+        print(
+            f"[GAP] {stored['missing']} event(s) missing from "
+            f"{_safe((payload.get('host') or {}).get('hostname'))}, stream "
+            f"{_safe((payload.get('pamsignal') or {}).get('stream'))}: sequence "
+            f"{first} to {first + stored['missing'] - 1}",
+            flush=True,
+        )
 
     # --- Dispatch ------------------------------------------------------------
     if not _is_test():
@@ -187,6 +209,19 @@ def webhook():
             print(
                 f"[SESSION_CLOSE] Session closed for user "
                 f"'{_safe(user.get('name'))}' on {_safe(host.get('hostname'))}",
+                flush=True,
+            )
+        elif action == "heartbeat":
+            print(
+                f"[HEARTBEAT] {_safe(host.get('hostname'))} is up, last sequence "
+                f"{_safe(ps.get('last_sequence'))}",
+                flush=True,
+            )
+        elif action == "delivery_gap":
+            print(
+                f"[DELIVERY_GAP] {_safe(host.get('hostname'))}: events between "
+                f"{_safe(ps.get('after'))} and {_safe(ps.get('until'))} may be "
+                f"lost ({_safe(ps.get('reason'))})",
                 flush=True,
             )
         else:
@@ -381,6 +416,24 @@ def api_stats():
     except ValueError:
         abort(400, description="bucket must be hour or day")
     return jsonify({"since": since, "until": until, **stats})
+
+
+@app.get("/api/streams")
+def api_streams():
+    _require_api_token()
+    return jsonify({"streams": store.query_streams(_db(), host=_text_arg("host"))})
+
+
+@app.get("/api/gaps")
+def api_gaps():
+    _require_api_token()
+    gaps = store.query_gaps(
+        _db(),
+        host=_text_arg("host"),
+        stream=_text_arg("stream"),
+        limit=_limit_arg(500, 5000),
+    )
+    return jsonify({"gaps": gaps})
 
 
 @app.get("/api/sources")

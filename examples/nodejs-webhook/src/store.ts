@@ -41,7 +41,7 @@ import * as fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue, StatementResultingChanges } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 // Column cap for any text value taken from a payload. PAM user names, host
 // names and IPs are far shorter; the cap only bounds what a hostile peer can
@@ -105,7 +105,12 @@ CREATE TABLE IF NOT EXISTS events (
     provider        TEXT,
     service_label   TEXT,
     session_id      INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
-    raw             TEXT NOT NULL
+    raw             TEXT NOT NULL,
+    event_id        TEXT,
+    stream          TEXT,
+    sequence        INTEGER,
+    last_sequence   INTEGER,
+    heartbeat_sec   INTEGER
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS events_principal ON events(principal, ts);
@@ -114,6 +119,24 @@ CREATE INDEX IF NOT EXISTS events_target ON events(target_user, ts);
 CREATE INDEX IF NOT EXISTS events_host ON events(host, ts);
 CREATE INDEX IF NOT EXISTS events_key ON events(host, pid, service, user_name);
 `;
+
+// Columns added in schema version 2, in order. A version 1 file gets them
+// through ALTER TABLE; its rows keep NULL, so they are never deduplicated
+// and carry no sequence.
+export const V2_COLUMNS: [string, string][] = [
+  ['event_id', 'TEXT'],
+  ['stream', 'TEXT'],
+  ['sequence', 'INTEGER'],
+  ['last_sequence', 'INTEGER'],
+  ['heartbeat_sec', 'INTEGER'],
+];
+
+const V2_INDEXES = [
+  `CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events(host, event_id)
+    WHERE event_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS events_stream ON events(host, stream, sequence)
+    WHERE stream IS NOT NULL`,
+];
 
 /** A rejected argument: the counterpart of Python's ValueError in store.py. */
 export class ValueError extends Error {
@@ -149,14 +172,35 @@ export function connect(file: string): DatabaseSync {
     db.exec('PRAGMA journal_mode = WAL');
     db.exec(SCHEMA);
     const version = rawGet(db, 'PRAGMA user_version')?.user_version;
-    if (version === 0n) {
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    if (typeof version === 'bigint' && version < BigInt(SCHEMA_VERSION)) {
+      upgrade(db);
     }
   } catch (err) {
     db.close();
     throw err;
   }
   return db;
+}
+
+/** Bring a new or version 1 file to SCHEMA_VERSION, in one transaction. */
+function upgrade(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const have = new Set(rawAll(db, 'PRAGMA table_info(events)').map((r) => r.name));
+    for (const [name, kind] of V2_COLUMNS) {
+      if (!have.has(name)) db.exec(`ALTER TABLE events ADD COLUMN ${name} ${kind}`);
+    }
+    for (const statement of V2_INDEXES) db.exec(statement);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // No transaction left to roll back; report the original error.
+    }
+    throw err;
+  }
 }
 
 function errno(err: unknown): string | undefined {
@@ -266,6 +310,12 @@ export function cleanText(value: unknown, limit: number = MAX_TEXT): string | nu
 /** Integers only (not booleans, not fractions), within the exact JS range. */
 function toInt(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
+}
+
+/** An integer counter from the payload, or null when absent or below minimum. */
+function toCount(value: unknown, minimum: number): number | null {
+  const n = toInt(value);
+  return n !== null && n >= minimum ? n : null;
 }
 
 function obj(value: unknown): Record<string, unknown> {
@@ -379,6 +429,11 @@ export interface EventRow {
   service_label: string | null;
   session_id: number | null;
   raw: string;
+  event_id: string | null;
+  stream: string | null;
+  sequence: number | null;
+  last_sequence: number | null;
+  heartbeat_sec: number | null;
 }
 
 /**
@@ -429,6 +484,11 @@ export function normalize(payload: Record<string, unknown>, receivedAt: Date): E
     service_label: cleanText(field(labels, 'service_name')),
     session_id: null,
     raw: JSON.stringify(payload),
+    event_id: cleanText(field(event, 'id')),
+    stream: cleanText(field(ps, 'stream')),
+    sequence: toCount(field(event, 'sequence'), 1),
+    last_sequence: toCount(field(ps, 'last_sequence'), 0),
+    heartbeat_sec: toCount(field(ps, 'heartbeat_sec'), 0),
   };
 }
 
@@ -441,22 +501,64 @@ const EVENT_COLUMNS: (keyof EventRow)[] = [
   'service', 'user_name', 'actor', 'target_user', 'principal', 'source_ip',
   'source_port', 'pid', 'uid', 'auth_method', 'attempts', 'failures',
   'window_sec', 'provider', 'service_label', 'session_id', 'raw',
+  'event_id', 'stream', 'sequence', 'last_sequence', 'heartbeat_sec',
 ];
 
 const INSERT_EVENT =
   `INSERT INTO events (${EVENT_COLUMNS.join(', ')}) ` +
   `VALUES (${EVENT_COLUMNS.map(() => '?').join(', ')})`;
 
-/** Store one payload and update the session it belongs to. Returns its id. */
+/**
+ * Store one payload and update the session it belongs to. Returns its id
+ * (the id of the stored copy for a duplicate).
+ */
 export function recordEvent(
   db: DatabaseSync,
   payload: Record<string, unknown>,
   receivedAt: Date = new Date(),
 ): number {
+  return storeEvent(db, payload, receivedAt).id;
+}
+
+export interface StoreResult {
+  id: number;
+  duplicate: boolean;
+  missing: number;
+  first_missing: number | null;
+}
+
+/**
+ * Store one payload unless it is a copy of a stored one.
+ *
+ * Returns `id` (the row, or the stored copy's row for a duplicate),
+ * `duplicate`, and `missing`: how many sequence numbers of the stream this
+ * payload shows to be missing as it arrives. For an event that is the gap
+ * between the highest sequence stored before it and its own; for a
+ * heartbeat, the numbers it announces beyond the highest stored. A stream
+ * with no sequenced event yet (`webhook_delivery = direct` sends none) never
+ * reports missing numbers. `first_missing` is the first of them.
+ */
+export function storeEvent(
+  db: DatabaseSync,
+  payload: Record<string, unknown>,
+  receivedAt: Date = new Date(),
+): StoreResult {
   const row = normalize(payload, receivedAt);
+  const result: StoreResult = { id: 0, duplicate: false, missing: 0, first_missing: null };
   db.exec('BEGIN IMMEDIATE');
   let eventId: Id;
   try {
+    if (row.event_id !== null) {
+      const found = rawGet(db, 'SELECT id FROM events WHERE host = ? AND event_id = ?', [
+        row.host,
+        row.event_id,
+      ]);
+      if (found) {
+        db.exec('COMMIT');
+        return { ...result, id: Number(found.id), duplicate: true };
+      }
+    }
+    checkSequence(db, row, result);
     eventId = run(db, INSERT_EVENT, EVENT_COLUMNS.map((c) => row[c])).lastInsertRowid;
     if (row.action === 'session_opened') {
       onSessionOpened(db, row, eventId);
@@ -474,7 +576,29 @@ export function recordEvent(
     }
     throw err;
   }
-  return Number(eventId);
+  result.id = Number(eventId);
+  return result;
+}
+
+/** Fill result.missing for a payload about to be stored. */
+function checkSequence(db: DatabaseSync, row: EventRow, result: StoreResult): void {
+  if (row.stream === null) return;
+  const seq = row.sequence;
+  const announced = row.last_sequence;
+  if (seq === null && announced === null) return;
+  const got = rawGet(db, 'SELECT MAX(sequence) AS top FROM events WHERE host = ? AND stream = ?', [
+    row.host,
+    row.stream,
+  ])?.top;
+  if (got === null || got === undefined) return;
+  const top = Number(got);
+  if (seq !== null && seq > top + 1) {
+    result.missing = seq - top - 1;
+    result.first_missing = top + 1;
+  } else if (seq === null && announced !== null && announced > top) {
+    result.missing = announced - top;
+    result.first_missing = top + 1;
+  }
 }
 
 function linkWindow(ts: string): [string, string] {
@@ -1029,6 +1153,140 @@ export function queryHosts(db: DatabaseSync): Row[] {
                       WHERE s.host = e.host AND ${OPEN}) AS open_sessions
               FROM events e GROUP BY e.host ORDER BY e.host`;
   return rawAll(db, sql).map(plain);
+}
+
+// --- Delivery completeness ------------------------------------------------
+
+// Heartbeats older than this many intervals mean the host, its daemon, its
+// forwarder or the network path to this receiver is down.
+export const HEARTBEAT_GRACE = 2;
+
+function streamFilters(host: string | null, stream: string | null): [string, string[]] {
+  let sql = '';
+  const args: string[] = [];
+  if (host !== null) {
+    sql += ' AND host = ?';
+    args.push(host);
+  }
+  if (stream !== null) {
+    sql += ' AND stream = ?';
+    args.push(stream);
+  }
+  return [sql, args];
+}
+
+/**
+ * One row per daemon start (`pamsignal.stream`) of every host.
+ *
+ * `received` counts the distinct sequence numbers stored, `missing` the
+ * numbers absent between the lowest and the highest stored, plus those a
+ * heartbeat announced beyond the highest. Numbers below the lowest are not
+ * counted: they predate this receiver or were pruned. `current` marks the
+ * host's most recently heard stream; only that one can be
+ * `heartbeat_overdue`, because an older stream ended when the daemon
+ * restarted. `heartbeat_overdue` is null when the host sends no heartbeats.
+ */
+export function queryStreams(
+  db: DatabaseSync,
+  opts: { host?: string | null; now?: Date } = {},
+): Row[] {
+  const [where, args] = streamFilters(opts.host ?? null, null);
+  const sql = `SELECT host, stream,
+                     MIN(ts) AS first_seen, MAX(ts) AS last_seen,
+                     MIN(received_at) AS first_received,
+                     MAX(received_at) AS last_received,
+                     COUNT(DISTINCT sequence) AS received,
+                     MIN(sequence) AS min_sequence, MAX(sequence) AS max_sequence,
+                     MAX(last_sequence) AS announced_sequence,
+                     MAX(CASE WHEN action = 'heartbeat' THEN ts END)
+                         AS last_heartbeat,
+                     MAX(CASE WHEN action = 'heartbeat' THEN received_at END)
+                         AS last_heartbeat_received,
+                     (SELECT h.heartbeat_sec FROM events h
+                      WHERE h.host = e.host AND h.stream = e.stream
+                        AND h.heartbeat_sec IS NOT NULL
+                      ORDER BY h.ts DESC, h.id DESC LIMIT 1) AS heartbeat_sec
+              FROM events e
+              WHERE stream IS NOT NULL${where}
+              GROUP BY host, stream
+              ORDER BY host, first_received, stream`;
+  const rows = rawAll(db, sql, args).map(plain);
+  const newest = new Map<string, [string, string]>();
+  const later = (a: [string, string], b: [string, string]): boolean =>
+    a[0] !== b[0] ? a[0] > b[0] : a[1] > b[1];
+  for (const r of rows) {
+    const key: [string, string] = [r.last_received as string, r.stream as string];
+    const seen = newest.get(r.host as string);
+    if (!seen || later(key, seen)) newest.set(r.host as string, key);
+  }
+  const clock = (opts.now ?? new Date()).getTime();
+  for (const r of rows) {
+    const top = r.max_sequence as number | null;
+    const low = r.min_sequence as number | null;
+    const announced = r.announced_sequence as number | null;
+    let missing = 0;
+    if (top !== null && low !== null) {
+      missing = top - low + 1 - (r.received as number);
+      if (announced !== null && announced > top) missing += announced - top;
+    }
+    r.missing = missing;
+    const best = newest.get(r.host as string) as [string, string];
+    r.current = best[0] === r.last_received && best[1] === r.stream;
+    let overdue: boolean | null = null;
+    const every = r.heartbeat_sec as number | null;
+    if (r.current && every && r.last_heartbeat_received) {
+      const age = (clock - parseTs(r.last_heartbeat_received as string)) / 1000;
+      overdue = age > HEARTBEAT_GRACE * every;
+    }
+    r.heartbeat_overdue = overdue;
+  }
+  return rows;
+}
+
+/**
+ * Runs of missing sequence numbers, by host, stream and first number.
+ *
+ * `kind` is `hole` for numbers missing between two stored events (`after`
+ * and `before` are their times) and `tail` for numbers a heartbeat
+ * announced beyond the highest stored (`before` is the first heartbeat that
+ * announced them). The `delivery_gap` events the forwarder sends when the
+ * journal lost entries are ordinary events: list them with
+ * `queryFeed({ actions: ['delivery_gap'] })`.
+ */
+export function queryGaps(
+  db: DatabaseSync,
+  opts: { host?: string | null; stream?: string | null; limit?: number } = {},
+): Row[] {
+  const [where, args] = streamFilters(opts.host ?? null, opts.stream ?? null);
+  const sql = `WITH seq AS (
+                SELECT host, stream, sequence, ts,
+                       LAG(sequence) OVER w AS prev, LAG(ts) OVER w AS prev_ts
+                FROM events
+                WHERE stream IS NOT NULL AND sequence IS NOT NULL${where}
+                WINDOW w AS (PARTITION BY host, stream ORDER BY sequence)
+              ),
+              tops AS (
+                SELECT host, stream, MAX(sequence) AS top,
+                       MAX(last_sequence) AS announced
+                FROM events WHERE stream IS NOT NULL${where}
+                GROUP BY host, stream
+                HAVING top IS NOT NULL AND announced > top
+              )
+              SELECT host, stream, prev + 1 AS first_sequence,
+                     sequence - 1 AS last_sequence, sequence - prev - 1 AS missing,
+                     'hole' AS kind, prev_ts AS after, ts AS before
+              FROM seq WHERE prev IS NOT NULL AND sequence > prev + 1
+              UNION ALL
+              SELECT t.host, t.stream, t.top + 1, t.announced, t.announced - t.top,
+                     'tail',
+                     (SELECT MAX(e.ts) FROM events e WHERE e.host = t.host
+                        AND e.stream = t.stream AND e.sequence = t.top),
+                     (SELECT MIN(e.ts) FROM events e WHERE e.host = t.host
+                        AND e.stream = t.stream AND e.last_sequence > t.top)
+              FROM tops t
+              ORDER BY host, stream, first_sequence
+              LIMIT ?`;
+  return rawAll(db, sql, [...args, ...args, opts.limit ?? 500]).map(plain);
 }
 
 // --- Fleet-wide views (used by the /api/ routes) --------------------------

@@ -23,6 +23,14 @@ so the store works for any number of monitored servers. Alerts are sent by
 separate curl processes and can arrive out of order; every link below is made
 from whichever side arrives second.
 
+Delivery is at least once, so a payload can arrive twice. An event with an
+`event.id` is stored once per host; a second copy is acknowledged and dropped.
+With `webhook_delivery = journal` every event carries `event.sequence`, its
+number within `pamsignal.stream` (one daemon start), and every heartbeat says
+which sequence was handed out last. Missing numbers are derived from the
+stored rows when asked (`query_streams`, `query_gaps`), so a late copy that
+fills a hole, or a prune, never leaves stale state behind.
+
 All values are untrusted text from the network: they are stored through
 bound parameters only, control characters are replaced and lengths capped
 before they reach a column. The full payload is kept as JSON in `events.raw`
@@ -39,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Column cap for any text value taken from a payload. PAM user names, host
 # names and IPs are far shorter; the cap only bounds what a hostile peer can
@@ -103,7 +111,12 @@ CREATE TABLE IF NOT EXISTS events (
     provider        TEXT,
     service_label   TEXT,
     session_id      INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
-    raw             TEXT NOT NULL
+    raw             TEXT NOT NULL,
+    event_id        TEXT,
+    stream          TEXT,
+    sequence        INTEGER,
+    last_sequence   INTEGER,
+    heartbeat_sec   INTEGER
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS events_principal ON events(principal, ts);
@@ -111,6 +124,24 @@ CREATE INDEX IF NOT EXISTS events_user ON events(user_name, ts);
 CREATE INDEX IF NOT EXISTS events_target ON events(target_user, ts);
 CREATE INDEX IF NOT EXISTS events_host ON events(host, ts);
 CREATE INDEX IF NOT EXISTS events_key ON events(host, pid, service, user_name);
+"""
+
+# Columns added in schema version 2, in order. A version 1 file gets them
+# through ALTER TABLE; its rows keep NULL, so they are never deduplicated
+# and carry no sequence.
+_V2_COLUMNS = (
+    ("event_id", "TEXT"),
+    ("stream", "TEXT"),
+    ("sequence", "INTEGER"),
+    ("last_sequence", "INTEGER"),
+    ("heartbeat_sec", "INTEGER"),
+)
+
+_V2_INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events(host, event_id)
+    WHERE event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS events_stream ON events(host, stream, sequence)
+    WHERE stream IS NOT NULL;
 """
 
 
@@ -134,13 +165,38 @@ def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(path), timeout=5, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    if not readonly:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(_SCHEMA)
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if readonly:
+        if version < SCHEMA_VERSION:
+            conn.close()
+            raise sqlite3.OperationalError(
+                f"event store has schema version {version}, this code needs "
+                f"{SCHEMA_VERSION}: start the receiver once to upgrade it"
+            )
+        return conn
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript(_SCHEMA)
+    if version < SCHEMA_VERSION:
+        _upgrade(conn)
     return conn
+
+
+def _upgrade(conn: sqlite3.Connection) -> None:
+    """Bring a new or version 1 file to SCHEMA_VERSION, in one transaction."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        have = {r["name"] for r in conn.execute("PRAGMA table_info(events)")}
+        for name, kind in _V2_COLUMNS:
+            if name not in have:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {name} {kind}")
+        for statement in _V2_INDEXES.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def _create_private(path: Path) -> None:
@@ -187,6 +243,12 @@ def _int(value: object) -> int | None:
     if not -(2**63) <= value < 2**63:
         return None
     return value
+
+
+def _count(value: object, minimum: int) -> int | None:
+    """An integer counter from the payload, or None when absent or below minimum."""
+    n = _int(value)
+    return n if n is not None and n >= minimum else None
 
 
 def _obj(value: object) -> dict[str, Any]:
@@ -262,6 +324,11 @@ def normalize(payload: dict[str, Any], received_at: datetime) -> dict[str, Any]:
         "service_label": clean_text(labels.get("service_name")),
         "session_id": None,
         "raw": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        "event_id": clean_text(event.get("id")),
+        "stream": clean_text(ps.get("stream")),
+        "sequence": _count(event.get("sequence"), 1),
+        "last_sequence": _count(ps.get("last_sequence"), 0),
+        "heartbeat_sec": _count(ps.get("heartbeat_sec"), 0),
     }
 
 
@@ -274,6 +341,7 @@ _EVENT_COLUMNS = (
     "service", "user_name", "actor", "target_user", "principal", "source_ip",
     "source_port", "pid", "uid", "auth_method", "attempts", "failures",
     "window_sec", "provider", "service_label", "session_id", "raw",
+    "event_id", "stream", "sequence", "last_sequence", "heartbeat_sec",
 )  # fmt: skip
 
 
@@ -282,10 +350,39 @@ def record_event(
     payload: dict[str, Any],
     received_at: datetime | None = None,
 ) -> int:
-    """Store one payload and update the session it belongs to. Returns its id."""
+    """Store one payload and update the session it belongs to. Returns its id
+    (the id of the stored copy for a duplicate)."""
+    return store_event(conn, payload, received_at)["id"]
+
+
+def store_event(
+    conn: sqlite3.Connection,
+    payload: dict[str, Any],
+    received_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Store one payload unless it is a copy of a stored one.
+
+    Returns `id` (the row, or the stored copy's row for a duplicate),
+    `duplicate`, and `missing`: how many sequence numbers of the stream this
+    payload shows to be missing as it arrives. For an event that is the gap
+    between the highest sequence stored before it and its own; for a
+    heartbeat, the numbers it announces beyond the highest stored. A stream
+    with no sequenced event yet (`webhook_delivery = direct` sends none) never
+    reports missing numbers. `first_missing` is the first of them.
+    """
     row = normalize(payload, received_at or datetime.now(timezone.utc))
+    result: dict[str, Any] = {"duplicate": False, "missing": 0, "first_missing": None}
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if row["event_id"] is not None:
+            found = conn.execute(
+                "SELECT id FROM events WHERE host = ? AND event_id = ?",
+                (row["host"], row["event_id"]),
+            ).fetchone()
+            if found:
+                conn.execute("COMMIT")
+                return {**result, "id": int(found["id"]), "duplicate": True}
+        _check_sequence(conn, row, result)
         placeholders = ", ".join("?" for _ in _EVENT_COLUMNS)
         cur = conn.execute(
             f"INSERT INTO events ({', '.join(_EVENT_COLUMNS)}) VALUES ({placeholders})",
@@ -303,7 +400,30 @@ def record_event(
     except BaseException:
         conn.execute("ROLLBACK")
         raise
-    return event_id
+    result["id"] = event_id
+    return result
+
+
+def _check_sequence(
+    conn: sqlite3.Connection, row: dict[str, Any], result: dict[str, Any]
+) -> None:
+    """Fill result["missing"] for a payload about to be stored."""
+    if row["stream"] is None:
+        return
+    seq = row["sequence"]
+    announced = row["last_sequence"]
+    if seq is None and announced is None:
+        return
+    top = conn.execute(
+        "SELECT MAX(sequence) AS top FROM events WHERE host = ? AND stream = ?",
+        (row["host"], row["stream"]),
+    ).fetchone()["top"]
+    if top is None:
+        return
+    if seq is not None and seq > top + 1:
+        result["missing"], result["first_missing"] = seq - top - 1, top + 1
+    elif seq is None and announced is not None and announced > top:
+        result["missing"], result["first_missing"] = announced - top, top + 1
 
 
 def _window(ts: str) -> tuple[str, str]:
@@ -681,6 +801,132 @@ def query_hosts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                       WHERE s.host = e.host AND {_OPEN}) AS open_sessions
               FROM events e GROUP BY e.host ORDER BY e.host"""
     return [dict(r) for r in conn.execute(sql)]
+
+
+# --- Delivery completeness ------------------------------------------------
+
+# Heartbeats older than this many intervals mean the host, its daemon, its
+# forwarder or the network path to this receiver is down.
+HEARTBEAT_GRACE = 2
+
+
+def _filters(host: str | None, stream: str | None) -> tuple[str, list[Any]]:
+    sql, args = "", []
+    if host is not None:
+        sql += " AND host = ?"
+        args.append(host)
+    if stream is not None:
+        sql += " AND stream = ?"
+        args.append(stream)
+    return sql, args
+
+
+def query_streams(
+    conn: sqlite3.Connection,
+    *,
+    host: str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """One row per daemon start (`pamsignal.stream`) of every host.
+
+    `received` counts the distinct sequence numbers stored, `missing` the
+    numbers absent between the lowest and the highest stored, plus those a
+    heartbeat announced beyond the highest. Numbers below the lowest are not
+    counted: they predate this receiver or were pruned. `current` marks the
+    host's most recently heard stream; only that one can be
+    `heartbeat_overdue`, because an older stream ended when the daemon
+    restarted. `heartbeat_overdue` is None when the host sends no heartbeats.
+    """
+    where, args = _filters(host, None)
+    sql = f"""SELECT host, stream,
+                     MIN(ts) AS first_seen, MAX(ts) AS last_seen,
+                     MIN(received_at) AS first_received,
+                     MAX(received_at) AS last_received,
+                     COUNT(DISTINCT sequence) AS received,
+                     MIN(sequence) AS min_sequence, MAX(sequence) AS max_sequence,
+                     MAX(last_sequence) AS announced_sequence,
+                     MAX(CASE WHEN action = 'heartbeat' THEN ts END)
+                         AS last_heartbeat,
+                     MAX(CASE WHEN action = 'heartbeat' THEN received_at END)
+                         AS last_heartbeat_received,
+                     (SELECT h.heartbeat_sec FROM events h
+                      WHERE h.host = e.host AND h.stream = e.stream
+                        AND h.heartbeat_sec IS NOT NULL
+                      ORDER BY h.ts DESC, h.id DESC LIMIT 1) AS heartbeat_sec
+              FROM events e
+              WHERE stream IS NOT NULL{where}
+              GROUP BY host, stream
+              ORDER BY host, first_received, stream"""
+    rows = [dict(r) for r in conn.execute(sql, args)]
+    newest: dict[str, tuple[str, str]] = {}
+    for r in rows:
+        key = (r["last_received"], r["stream"])
+        if r["host"] not in newest or key > newest[r["host"]]:
+            newest[r["host"]] = key
+    clock = now or datetime.now(timezone.utc)
+    for r in rows:
+        top, low = r["max_sequence"], r["min_sequence"]
+        missing = 0
+        if top is not None:
+            missing = top - low + 1 - r["received"]
+            if r["announced_sequence"] is not None and r["announced_sequence"] > top:
+                missing += r["announced_sequence"] - top
+        r["missing"] = missing
+        r["current"] = newest[r["host"]] == (r["last_received"], r["stream"])
+        overdue = None
+        if r["current"] and r["heartbeat_sec"] and r["last_heartbeat_received"]:
+            age = clock - parse_ts(r["last_heartbeat_received"])
+            overdue = age.total_seconds() > HEARTBEAT_GRACE * r["heartbeat_sec"]
+        r["heartbeat_overdue"] = overdue
+    return rows
+
+
+def query_gaps(
+    conn: sqlite3.Connection,
+    *,
+    host: str | None = None,
+    stream: str | None = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Runs of missing sequence numbers, by host, stream and first number.
+
+    `kind` is `hole` for numbers missing between two stored events (`after`
+    and `before` are their times) and `tail` for numbers a heartbeat
+    announced beyond the highest stored (`before` is the first heartbeat that
+    announced them). The `delivery_gap` events the forwarder sends when the
+    journal lost entries are ordinary events: list them with
+    `query_feed(actions=["delivery_gap"])`.
+    """
+    where, args = _filters(host, stream)
+    sql = f"""WITH seq AS (
+                SELECT host, stream, sequence, ts,
+                       LAG(sequence) OVER w AS prev, LAG(ts) OVER w AS prev_ts
+                FROM events
+                WHERE stream IS NOT NULL AND sequence IS NOT NULL{where}
+                WINDOW w AS (PARTITION BY host, stream ORDER BY sequence)
+              ),
+              tops AS (
+                SELECT host, stream, MAX(sequence) AS top,
+                       MAX(last_sequence) AS announced
+                FROM events WHERE stream IS NOT NULL{where}
+                GROUP BY host, stream
+                HAVING top IS NOT NULL AND announced > top
+              )
+              SELECT host, stream, prev + 1 AS first_sequence,
+                     sequence - 1 AS last_sequence, sequence - prev - 1 AS missing,
+                     'hole' AS kind, prev_ts AS after, ts AS before
+              FROM seq WHERE prev IS NOT NULL AND sequence > prev + 1
+              UNION ALL
+              SELECT t.host, t.stream, t.top + 1, t.announced, t.announced - t.top,
+                     'tail',
+                     (SELECT MAX(e.ts) FROM events e WHERE e.host = t.host
+                        AND e.stream = t.stream AND e.sequence = t.top),
+                     (SELECT MIN(e.ts) FROM events e WHERE e.host = t.host
+                        AND e.stream = t.stream AND e.last_sequence > t.top)
+              FROM tops t
+              ORDER BY host, stream, first_sequence
+              LIMIT ?"""
+    return [dict(r) for r in conn.execute(sql, args + args + [limit])]
 
 
 # --- Fleet-wide views (used by the /api/ routes) --------------------------

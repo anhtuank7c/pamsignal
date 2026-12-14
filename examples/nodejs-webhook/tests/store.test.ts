@@ -38,8 +38,8 @@ const sorted = (xs: string[]): string[] => [...xs].sort();
 // =============================================================================
 
 describe('schema', () => {
-  it('sets user_version 1, WAL and foreign keys', () => {
-    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+  it('sets user_version 2, WAL and foreign keys', () => {
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
     expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
     expect(db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
     expect(db.prepare('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
@@ -52,9 +52,11 @@ describe('schema', () => {
       .map((r) => `${r.type}:${r.name}`);
     expect(names).toEqual([
       'table:events',
+      'index:events_event_id',
       'index:events_host',
       'index:events_key',
       'index:events_principal',
+      'index:events_stream',
       'index:events_target',
       'index:events_ts',
       'index:events_user',

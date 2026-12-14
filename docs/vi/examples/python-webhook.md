@@ -168,6 +168,8 @@ PAMSignal gửi một object ECS JSON cho mỗi alert. Receiver chỉ kiểm tra
 | `brute_force_detected` | `fail_threshold` lần thất bại trong `fail_window_sec` | `pamsignal.attempts`, `source.ip`, `pamsignal.window_sec` |
 | `login_after_failures` | Đăng nhập thành công ngay sau một chuỗi thất bại từ cùng IP | `user.name`, `source.ip`, `pamsignal.failures`, `host.hostname` |
 | `test_alert` | `pamsignal --test-alert` | `host.hostname` |
+| `heartbeat` | Mỗi `webhook_heartbeat_sec` khi dùng `webhook_delivery = journal` hoặc `webhook_heartbeat_post = 1` | `host.hostname`, `pamsignal.last_sequence` |
+| `delivery_gap` | Journal forwarder thấy các entry chưa gửi đã biến mất khỏi journal | `host.hostname`, `pamsignal.after`, `pamsignal.until`, `pamsignal.reason` |
 
 Action khác được ghi là `[UNKNOWN_EVENT]`. Có hai dạng payload cần lưu ý nếu bạn mở rộng handler:
 
@@ -201,6 +203,7 @@ uv run python src/timeline.py sessions --user alice              # her logins wi
 uv run python src/timeline.py events --user alice --since today  # every event, oldest first
 uv run python src/timeline.py sessions --user root               # every way into root, by whom
 uv run python src/timeline.py hosts                              # which servers report in
+uv run python src/timeline.py streams                            # events missing per daemon start
 ```
 
 Mọi lệnh truy vấn đều nhận `--host`, `--since` và `--until`. Thời gian có thể là `today`, `yesterday`, một khoảng lùi (`90m`, `12h`, `7d`, `2w`) hoặc một ngày (`2026-11-24`, `"2026-11-24 09:00"`, `2026-11-24T09:00+07:00`); ngày không kèm offset được hiểu là giờ local. Cửa sổ mặc định là 7 ngày gần nhất.
@@ -250,6 +253,8 @@ Events for alice, 2026-12-04 10:15:00 .. now (UTC+0700)
 | `GET /api/events/<id>` | Một sự kiện kèm payload gốc, đã parse, trong `raw` |
 | `GET /api/sessions` | Các session, session bắt đầu gần nhất đứng trước (`user`, `service` là danh sách phân tách bằng dấu phẩy, tối đa 20 giá trị, `limit` tối đa 1000). `open=1` liệt kê mọi session chưa đóng, bất kể cửa sổ thời gian |
 | `GET /api/stats` | Tổng số, chuỗi thời gian (`bucket=hour` hoặc `day`) và các source IP thất bại nhiều nhất. Cửa sổ mặc định 24 giờ |
+| `GET /api/streams` | Mỗi host và mỗi lần daemon khởi động (`pamsignal.stream`) một mục: số sequence đã nhận (`received`) và bị thiếu (`missing`), `min_sequence`, `max_sequence`, `announced_sequence` (giá trị `pamsignal.last_sequence` cao nhất mà heartbeat gửi), thời điểm của sự kiện và của lần nhận đầu và cuối, heartbeat gần nhất và `heartbeat_sec`, `current` (stream mà host gửi tới gần nhất) và `heartbeat_overdue` (`null` khi stream không phải stream hiện tại hoặc không có heartbeat). Bộ lọc: `host` |
+| `GET /api/gaps` | Các đoạn sequence bị thiếu theo host và stream: `first_sequence`, `last_sequence`, `missing`, `kind` (`hole` khi nằm giữa hai sự kiện đã lưu, `tail` khi heartbeat báo các số vượt quá số cao nhất đã lưu), và `after`, `before` là thời điểm của các sự kiện hai bên đoạn đó. Bộ lọc `host` và `stream`, `limit` tối đa 5000 (mặc định 500) |
 | `GET /api/sources` | Các source IP kèm số login, thất bại và alert, các tên account đã thử từ mỗi IP, và các host |
 
 ```bash
@@ -261,12 +266,45 @@ Lỗi được trả về dạng JSON: `400` với `{"error": "Bad Request: <rea
 
 API có token riêng là có chủ đích: `WEBHOOK_SECRET` nằm trong `pamsignal.conf` trên mọi server được giám sát, và một bản sao lấy từ một server không được phép đọc những gì đã xảy ra trên tất cả các server khác. Mỗi token chỉ mở được các route của nó. Không có `API_TOKEN` thì mọi đường dẫn `/api/` đều trả về 404.
 
+### Sự kiện trùng lặp và bị thiếu
+
+PAMSignal có thể gửi cùng một sự kiện hai lần: với `webhook_delivery = journal` việc gửi là at-least-once, còn với `direct` curl sẽ gửi lại một request bị mất response. Mọi payload trừ test alert đều có `event.id`, nên receiver chỉ lưu mỗi cặp `(host.hostname, event.id)` một lần. Bản lặp được ghi log là `[DUPLICATE]`, được trả `200` với `{"status": "success", "message": "Duplicate ignored"}`, và không thay đổi gì khác, kể cả session. Payload không có `event.id` thì luôn được lưu.
+
+Với `webhook_delivery = journal`, mỗi sự kiện còn mang `event.sequence`, số thứ tự của nó trong `pamsignal.stream` (một lần daemon khởi động), và mỗi heartbeat cho biết qua `pamsignal.last_sequence` số nào đã được cấp gần nhất. Receiver dùng chúng để tìm những sự kiện chưa bao giờ nhận được:
+
+- Khi một sự kiện nhảy số (`41` rồi `44`), hoặc một heartbeat báo các số vượt quá số cao nhất đã lưu, receiver ghi log `[GAP] 2 event(s) missing from web-01, stream <id>: sequence 42 to 43`.
+- Các số bị thiếu được tính lại từ các dòng đã lưu mỗi lần bạn hỏi, nên một bản sao tới muộn sẽ tự lấp chỗ trống của nó.
+- Một `pamsignal.stream` mới nghĩa là daemon đã khởi động lại và đếm lại từ `1`. Các số nhỏ hơn số thấp nhất đã lưu không bị tính là thiếu: chúng có từ trước khi có receiver này hoặc đã bị prune.
+- Chỉ stream mà host gửi tới gần nhất mới có thể bị trễ heartbeat, vì stream cũ hơn đã kết thúc khi daemon khởi động lại. Không có heartbeat trong hơn hai khoảng `pamsignal.heartbeat_sec` nghĩa là daemon, forwarder, host hoặc đường mạng đang có vấn đề.
+
+Với `webhook_delivery = direct` sự kiện không có sequence, nên không có gì bị tính là thiếu; heartbeat (`webhook_heartbeat_post = 1`) vẫn cho biết host còn gửi tới hay không. Khi đó hãy đối chiếu với journal của server, như [Gửi tin cậy](../alerts.md#gửi-tin-cậy-chế-độ-journal) giải thích. Sự kiện `delivery_gap`, do forwarder gửi khi chính journal đã mất entry trong một lần gián đoạn dài, được lưu như mọi sự kiện khác; liệt kê chúng bằng `GET /api/events?action=delivery_gap`.
+
+`timeline.py streams` hiển thị mỗi lần daemon khởi động một dòng, sau đó là các số bị thiếu:
+
+```text
+$ uv run python src/timeline.py streams
+HOST                     STREAM     RECEIVED MISSING  SEQUENCES      LAST HEARTBEAT
+db-01                    c3a1f0e2d4       12       0  1-12           2026-12-11 09:42:00  OVERDUE
+web-01                   0b4c2f1e9a       38       4  1-40           2026-12-11 10:07:00  (ended)
+web-01                   7d1e5a0c3b        5       0  1-5            2026-12-11 10:37:00
+
+Missing sequence numbers:
+  web-01 0b4c2f1e9a  17-18  (2 missing, after 2026-12-11 09:38:00, before 2026-12-11 09:41:00)
+  web-01 0b4c2f1e9a  41-42  (2 missing, after 2026-12-11 10:02:00, announced by a heartbeat at 2026-12-11 10:07:00)
+```
+
+`(ended)` đánh dấu stream mà daemon đã rời đi khi khởi động lại; `OVERDUE` là stream hiện tại đã ngừng gửi heartbeat.
+
+Các sự kiện đã lưu mang những giá trị mới này dưới tên `event_id`, `stream`, `sequence`, `last_sequence` và `heartbeat_sec` trong mọi route trả về sự kiện.
+
+Các cột này có từ schema phiên bản 2 (`PRAGMA user_version = 2`). Một database do phiên bản cũ hơn của ví dụ này hoặc của ví dụ Node.js tạo ra sẽ được nâng cấp tại chỗ ngay lần đầu receiver mở nó: thêm năm cột và hai index, không dòng nào bị ghi lại. `timeline.py` mở file ở chế độ chỉ đọc, nên với file phiên bản 1 nó sẽ yêu cầu bạn khởi động receiver một lần trước.
+
 ### Những gì timeline không thể hiện
 
 - **Các lệnh chạy bằng `sudo`.** PAMSignal đọc message của PAM, vốn chỉ nói rằng alice đã mở một session `sudo` với quyền root, chứ không nói cô ấy chạy gì. Dòng log của chính sudo (`COMMAND=`) và auditd có thông tin này; [`who-did-what`](who-did-what.md) hiển thị cả hai, ngay trên server đó.
 - **Từng lần gõ sai mật khẩu `sudo`/`su`.** PAMSignal không gửi chúng thành alert, chỉ gửi alert brute-force khi vượt `fail_threshold`.
 - **Sự kiện bị lọc bởi `enable_notification_type`.** Thiết lập này cũng áp dụng cho webhook. Hãy để mặc định (`all`), hoặc giữ ít nhất `session_open`, `session_close` và `login_success`, nếu không các session sẽ bị thiếu.
-- **Mọi thứ được gửi trong lúc receiver ngừng chạy.** Việc gửi là fire-and-forget nên PAMSignal không gửi lại. Một session bị lỡ sự kiện mở sẽ hiển thị với thời điểm bắt đầu không rõ. Journal của server (`journalctl -t pamsignal`) vẫn giữ mọi sự kiện.
+- **Mọi thứ được gửi trong lúc receiver ngừng chạy, khi dùng `webhook_delivery = direct`.** Chế độ gửi trực tiếp chỉ thử lại một request trong khoảng tối đa một phút rồi bỏ qua. Một session bị lỡ sự kiện mở sẽ hiển thị với thời điểm bắt đầu không rõ. Journal của server (`journalctl -t pamsignal`) vẫn giữ mọi sự kiện. Với `webhook_delivery = journal`, forwarder gửi bù phần tồn đọng khi receiver chạy lại, và [sự kiện bị thiếu](#sự-kiện-trùng-lặp-và-bị-thiếu) cho thấy những gì vẫn chưa tới.
 
 ### Thời hạn lưu trữ
 

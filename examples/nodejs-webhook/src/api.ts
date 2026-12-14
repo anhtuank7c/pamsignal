@@ -283,6 +283,18 @@ readOnly('/stats', (req, db) => {
   }
 });
 
+readOnly('/streams', (req, db) => ({
+  streams: store.queryStreams(db(), { host: textArg(req, 'host') }),
+}));
+
+readOnly('/gaps', (req, db) => ({
+  gaps: store.queryGaps(db(), {
+    host: textArg(req, 'host'),
+    stream: textArg(req, 'stream'),
+    limit: limitArg(req, 500, 5000),
+  }),
+}));
+
 readOnly('/sources', (req, db) => ({
   sources: store.querySources(db(), {
     host: textArg(req, 'host'),

@@ -4,6 +4,7 @@
     uv run python src/timeline.py sessions --user alice    # her logins, sudo and su, nested
     uv run python src/timeline.py events --user alice      # every event, oldest first
     uv run python src/timeline.py hosts                    # which servers report in
+    uv run python src/timeline.py streams                  # did every event arrive?
     uv run python src/timeline.py prune --older-than 90d   # retention
 
 Reads the SQLite file written by the receiver (DB_PATH, default
@@ -211,6 +212,57 @@ def cmd_hosts(conn: sqlite3.Connection, args: argparse.Namespace, clock: Clock) 
     return 0
 
 
+def cmd_streams(conn: sqlite3.Connection, args: argparse.Namespace, clock: Clock) -> int:
+    """Completeness per daemon start: sequence numbers received and missing.
+
+    Only `webhook_delivery = journal` numbers its events; with `direct` a
+    stream shows its heartbeats and nothing can be counted as missing.
+    """
+    rows = store.query_streams(conn, host=args.host)
+    if not rows:
+        print("No stream seen yet (heartbeats or webhook_delivery = journal).")
+        return 0
+    print(
+        f"{'HOST':<24} {'STREAM':<10} {'RECEIVED':>8} {'MISSING':>7}  "
+        f"{'SEQUENCES':<13}  LAST HEARTBEAT"
+    )
+    for r in rows:
+        seqs = (
+            f"{r['min_sequence']}-{r['max_sequence']}"
+            if r["max_sequence"] is not None
+            else "-"
+        )
+        beat = clock.full(r["last_heartbeat"]) if r["last_heartbeat"] else "-"
+        if r["heartbeat_overdue"]:
+            beat += "  OVERDUE"
+        elif not r["current"]:
+            beat += "  (ended)"
+        print(
+            f"{_s(r['host']):<24} {_s(r['stream'])[:10]:<10} {r['received']:>8} "
+            f"{r['missing']:>7}  {seqs:<13}  {beat}"
+        )
+    gaps = store.query_gaps(conn, host=args.host, limit=args.limit)
+    if gaps:
+        print("\nMissing sequence numbers:")
+        for g in gaps:
+            run = (
+                str(g["first_sequence"])
+                if g["first_sequence"] == g["last_sequence"]
+                else f"{g['first_sequence']}-{g['last_sequence']}"
+            )
+            where = (
+                f"after {clock.full(g['after'])}, before {clock.full(g['before'])}"
+                if g["kind"] == "hole"
+                else f"after {clock.full(g['after'])}, announced by a heartbeat at "
+                f"{clock.full(g['before'])}"
+            )
+            print(
+                f"  {_s(g['host'])} {_s(g['stream'])[:10]}  {run}  "
+                f"({g['missing']} missing, {where})"
+            )
+    return 0
+
+
 def cmd_sessions(
     conn: sqlite3.Connection, args: argparse.Namespace, clock: Clock
 ) -> int:
@@ -345,6 +397,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     command("hosts", "servers that have sent events")
 
+    p = command("streams", "per daemon start: events received, missing, last heartbeat")
+    p.add_argument("--host", help="only this server (host.hostname)")
+    p.add_argument("--limit", type=int, default=50, help="gap runs to list")
+
     p = command("sessions", "logins with their sudo and su sessions nested")
     p.add_argument("--user", required=True)
     window(p)
@@ -362,6 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "users": cmd_users,
     "hosts": cmd_hosts,
+    "streams": cmd_streams,
     "sessions": cmd_sessions,
     "events": cmd_events,
     "prune": cmd_prune,

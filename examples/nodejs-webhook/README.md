@@ -168,6 +168,8 @@ PAMSignal posts one ECS JSON object per alert. The receiver checks only that `ev
 | `brute_force_detected` | `fail_threshold` failures inside `fail_window_sec` | `pamsignal.attempts`, `source.ip`, `pamsignal.window_sec` |
 | `login_after_failures` | A login that succeeds right after a run of failures from the same IP | `user.name`, `source.ip`, `pamsignal.failures`, `host.hostname` |
 | `test_alert` | `pamsignal --test-alert` | `host.hostname` |
+| `heartbeat` | Every `webhook_heartbeat_sec` with `webhook_delivery = journal` or `webhook_heartbeat_post = 1` | `host.hostname`, `pamsignal.last_sequence` |
+| `delivery_gap` | The journal forwarder found entries it had not delivered gone from the journal | `host.hostname`, `pamsignal.after`, `pamsignal.until`, `pamsignal.reason` |
 
 Any other action is logged as `[UNKNOWN_EVENT]`. Two payload shapes matter if you extend the handler:
 
@@ -182,7 +184,7 @@ A chat channel shows alerts one by one, mixed across servers and people, so it i
 
 Every accepted payload is stored before its console line is logged. If the write fails, the receiver answers `500` with `{"error": "Internal Server Error: event not stored"}`, so `pamsignal --test-alert` reports the channel as `FAILED` instead of silently losing events.
 
-The store is a port of the Python example's `store.py`: the same tables, columns, indexes and `PRAGMA user_version = 1`, WAL mode, and the same linking rules. You can point both receivers, or the Python `timeline.py` CLI, at the same file.
+The store is a port of the Python example's `store.py`: the same tables, columns, indexes and `PRAGMA user_version = 2`, WAL mode, and the same linking rules. You can point both receivers, or the Python `timeline.py` CLI, at the same file.
 
 ### How events are linked
 
@@ -209,6 +211,8 @@ Set `API_TOKEN` to serve the stored data as JSON. This is version 1 of the API, 
 | `GET /api/events/<id>` | One event with its original payload, parsed, under `raw` |
 | `GET /api/sessions` | Sessions, most recent start first (`user`, `service` as a comma-separated list of up to 20, `limit` up to 1000). `open=1` lists every session without a close, whatever the window |
 | `GET /api/stats` | Totals, a time series (`bucket=hour` or `day`) and the top failing source IPs. Default window 24 hours |
+| `GET /api/streams` | One entry per host and daemon start (`pamsignal.stream`): `received` and `missing` sequence numbers, `min_sequence`, `max_sequence`, `announced_sequence` (the highest `pamsignal.last_sequence` a heartbeat sent), first and last event and arrival times, the last heartbeat and `heartbeat_sec`, `current` (the stream the host was heard from last) and `heartbeat_overdue` (`null` when the stream is not current or has no heartbeat). Filter: `host` |
+| `GET /api/gaps` | Runs of missing sequence numbers by host and stream: `first_sequence`, `last_sequence`, `missing`, `kind` (`hole` between two stored events, `tail` when a heartbeat announced numbers beyond the highest stored), and `after` and `before`, the event times around the run. Filters `host` and `stream`, `limit` up to 5000 (default 500) |
 | `GET /api/sources` | Source IPs with their logins, failures and alerts, the account names tried from each, and hosts |
 
 ```bash
@@ -220,12 +224,31 @@ Errors are JSON: `400` with `{"error": "Bad Request: <reason>"}` for an invalid 
 
 The API has its own token on purpose: `WEBHOOK_SECRET` is stored in `pamsignal.conf` on every monitored server, and a copy taken from one of them must not read what happened on all the others. Each token opens only its own routes. Without `API_TOKEN` every `/api/` path answers 404.
 
+### Duplicates and missing events
+
+PAMSignal can deliver the same event twice: with `webhook_delivery = journal` delivery is at least once, and with `direct` curl retries a post whose answer got lost. Every payload except the test alert carries `event.id`, so the receiver stores each `(host.hostname, event.id)` once. A repeat is logged as `[DUPLICATE]`, answered `200` with `{"status": "success", "message": "Duplicate ignored"}`, and changes nothing else, sessions included. A payload without `event.id` is always stored.
+
+With `webhook_delivery = journal` every event also carries `event.sequence`, its number within `pamsignal.stream` (one daemon start), and every heartbeat says in `pamsignal.last_sequence` which number was handed out last. The receiver uses them to find the events it never got:
+
+- When an event skips numbers (`41`, then `44`), or a heartbeat announces numbers beyond the highest one stored, the receiver logs `[GAP] 2 event(s) missing from web-01, stream <id>: sequence 42 to 43`.
+- The missing numbers are worked out from the stored rows each time you ask, so a copy that arrives later closes its gap by itself.
+- A new `pamsignal.stream` means the daemon restarted and counts from `1` again. Numbers below the lowest one stored are not counted as missing: they predate this receiver or were pruned.
+- Only the stream a host was heard from last can have an overdue heartbeat, because an older stream ended with a restart. No heartbeat for more than two `pamsignal.heartbeat_sec` intervals means the daemon, the forwarder, the host or the network path is down.
+
+With `webhook_delivery = direct` events carry no sequence, so nothing is counted as missing; heartbeats (`webhook_heartbeat_post = 1`) still show whether a host is reporting. Compare with the server's journal instead, as [Reliable delivery](../../docs/alerts.md#reliable-delivery-journal-mode) explains. A `delivery_gap` event, which the forwarder sends when the journal itself lost entries during a long outage, is stored like any other event; list them with `GET /api/events?action=delivery_gap`.
+
+The Python example's `timeline.py streams` prints the same view from this receiver's file.
+
+Stored events carry the new values as `event_id`, `stream`, `sequence`, `last_sequence` and `heartbeat_sec` in every route that returns events.
+
+These columns came with schema version 2 (`PRAGMA user_version = 2`). A database written by an earlier version of this example or of the Python one is upgraded in place the first time the receiver opens it: five columns and two indexes are added and no row is rewritten.
+
 ### What the store cannot show
 
 - **The commands run with `sudo`.** PAMSignal reads PAM messages, which say that alice opened a `sudo` session as root, not what she ran. sudo's own log line (`COMMAND=`) and auditd have that; [`who-did-what`](../who-did-what/README.md) shows both, on the server itself.
 - **Failed `sudo`/`su` passwords one by one.** PAMSignal does not send them as alerts, only the brute-force alert once they pass `fail_threshold`.
 - **Events filtered out by `enable_notification_type`.** That setting also gates the webhook. Leave it at the default (`all`), or keep at least `session_open`, `session_close` and `login_success`, or the sessions have holes.
-- **Anything sent while the receiver was down.** Delivery is fire-and-forget, so PAMSignal does not retry. A session whose open was missed is shown with its start unknown. The server's journal (`journalctl -t pamsignal`) still has every event.
+- **Anything sent while the receiver was down, with `webhook_delivery = direct`.** Direct delivery retries a post for about a minute at most, then drops it. A session whose open was missed is shown with its start unknown. The server's journal (`journalctl -t pamsignal`) still has every event. With `webhook_delivery = journal` the forwarder delivers the backlog when the receiver is back, and [missing events](#duplicates-and-missing-events) shows anything that still did not arrive.
 
 ### Retention
 
