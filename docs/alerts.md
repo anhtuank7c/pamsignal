@@ -369,7 +369,7 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
   "host": {"hostname": "web-01"},
   "pamsignal": {
     "event_type": "HEARTBEAT",
-    "version": "0.8.3",
+    "version": "0.9.0",
     "stream": "5f0c3e2a9b8d4c1e8f7a6b5c4d3e9a21",
     "last_sequence": 42,
     "heartbeat_sec": 300

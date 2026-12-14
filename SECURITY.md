@@ -40,8 +40,8 @@ Two axes:
 
 | Version | Supported |
 |---------|-----------|
-| `0.8.x` | Yes (current: `0.8.3`) |
-| `< 0.8` | No (upgrade to `0.8.x`) |
+| `0.9.x` | Yes (current: `0.9.0`) |
+| `< 0.9` | No (upgrade to `0.9.x`) |
 
 The recommended install path is the signed apt or dnf repository documented in [`README.md`](./README.md#1-install); `apt upgrade` / `dnf upgrade` keeps you on the supported line automatically.
 

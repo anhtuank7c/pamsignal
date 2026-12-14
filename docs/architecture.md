@@ -141,7 +141,7 @@ The daemon also writes a heartbeat entry (`PRIORITY=6`, info) right after it sta
 |-------|---------|-------------|
 | `EVENT_ACTION`, `EVENT_CATEGORY`, `EVENT_KIND`, `EVENT_MODULE` | `heartbeat`, `process`, `state`, `pamsignal` | Fixed values |
 | `HOST_HOSTNAME` | `web-01` | The host name when the heartbeat was written |
-| `PAMSIGNAL_VERSION` | `0.8.3` | Daemon version |
+| `PAMSIGNAL_VERSION` | `0.9.0` | Daemon version |
 | `PAMSIGNAL_STREAM` | `5f0c...9a21` | The same stream ID as the events of this daemon start |
 | `PAMSIGNAL_LAST_SEQUENCE` | `42` | The last `EVENT_SEQUENCE` handed out in this stream, 0 before the first event. A consumer that has received fewer events lost the rest, also at the end of a stream where no later event would show the gap |
 | `PAMSIGNAL_HEARTBEAT_SEC` | `300` | The interval in force, so a consumer knows when to expect the next one |
