@@ -1,3 +1,23 @@
+pamsignal (0.9.0-1) unstable; urgency=medium
+
+  * New: reliable webhook delivery, opt-in with webhook_delivery = journal.
+    The new unit pamsignal-forward.service (installed disabled, not
+    started) posts the daemon's journal entries one at a time and retries
+    until the receiver accepts them; its position is kept in
+    /var/lib/pamsignal/forward.cursor. Needs a persistent journal.
+  * New: event.id in every webhook payload; event.sequence and
+    pamsignal.stream in journal mode; heartbeat entries in the journal
+    every webhook_heartbeat_sec seconds (default 300, 0 = off).
+  * New: pamsignal --diagnose-forward.
+  * Direct-mode alerts retry transient failures (curl --retry 3,
+    at most 60 s; the curl child is killed after 80 s).
+  * Fix: events in a just-rotated journal file were delayed up to 10 s.
+  * Fix: making the journal persistent while the daemon ran replayed
+    every event since startup.
+  * Fix: an alert could be dropped when the secrets memfd landed on fd 9.
+
+ -- Tuan Nguyen <anhtuank7c@hotmail.com>  Mon, 14 Dec 2026 00:30:00 +0000
+
 pamsignal (0.8.3-1) unstable; urgency=medium
 
   * Fix: 0.8.2 aborted at startup with libsystemd older than 252 (245 on
