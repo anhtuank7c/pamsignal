@@ -18,6 +18,7 @@
 - [x] **An alert could be dropped when the secrets memfd landed on fd 9.** The curl child pins the memfd that holds the webhook URL and tokens at fd 9. The memfd is created close-on-exec, and when the kernel happened to hand out fd 9 for it, `dup2(9, 9)` did nothing and left that flag set, so curl started without its config and the alert was lost. The child now clears the flag in that case (`keep_fd_at()` in `src/notify.c`, with tests).
 
 ### Documentation
+- [x] **Default journal storage on Fedora** ([ADR-0001](docs/adr/0001-reliable-webhook-delivery.md) item 1). Fedora 41 and 42 keep the journal persistent: the `systemd` package owns `/var/log/journal` and creates it on first install. The table in `docs/deployment.md` (EN + VI) now says so instead of "not verified"; rpm-ostree editions and cloud images are still unchecked.
 - [x] **ADR-0001: reliable webhook delivery** (`docs/adr/`, EN + VI). Accepted design for durable, gap-aware webhook delivery: the journal is the queue, an opt-in forwarder unit sends entries with retry and records its position, and stable IDs, sequence numbers and heartbeats let a receiver dedupe and detect loss. Narrows threat-model non-goal NS6.
 
 ## 0.8.3 - 2026-12-13

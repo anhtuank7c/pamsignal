@@ -193,7 +193,7 @@ In this mode the journal is the queue, so it must survive a reboot: journald has
 |---|---|
 | Debian 12, 13; Ubuntu 22.04, 24.04 | Persistent (the `systemd` package creates `/var/log/journal`) |
 | AlmaLinux 9, Rocky Linux 9, RHEL 9 | Volatile, unless the image or installer created `/var/log/journal` |
-| Fedora | Not verified yet: check for `/var/log/journal` |
+| Fedora 41, 42 | Persistent (the `systemd` package creates `/var/log/journal` on first install). Not checked on rpm-ostree editions (CoreOS, Silverblue), where the package cannot write to `/var` |
 
 To make a volatile journal persistent:
 

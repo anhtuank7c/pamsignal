@@ -193,7 +193,7 @@ Lệnh in ra cursor đã lưu, vị trí forwarder sẽ tiếp tục (`after_cur
 |---|---|
 | Debian 12, 13; Ubuntu 22.04, 24.04 | Persistent (gói `systemd` tạo `/var/log/journal`) |
 | AlmaLinux 9, Rocky Linux 9, RHEL 9 | Volatile, trừ khi image hoặc trình cài đặt đã tạo `/var/log/journal` |
-| Fedora | Chưa kiểm tra: hãy xem có `/var/log/journal` không |
+| Fedora 41, 42 | Persistent (gói `systemd` tạo `/var/log/journal` khi cài lần đầu). Chưa kiểm tra trên các bản rpm-ostree (CoreOS, Silverblue), nơi gói không ghi được vào `/var` |
 
 Để chuyển journal volatile sang persistent:
 
