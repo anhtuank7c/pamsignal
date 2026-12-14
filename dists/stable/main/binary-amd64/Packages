@@ -418,6 +418,26 @@ SHA512: eb3a81bf0969c68b87d897b1566980015ac02adac5c7a1c7d289246862776acd6150b52d
 Description: debug symbols for pamsignal
 Build-Ids: 0114ada6c7406f4b01fed99c229867d3a60638de
 
+Package: pamsignal-dbgsym
+Package-Type: ddeb
+Architecture: amd64
+Version: 0.9.1-1
+Auto-Built-Package: debug-symbols
+Priority: optional
+Section: debug
+Source: pamsignal
+Maintainer: Tuan Nguyen <anhtuank7c@hotmail.com>
+Installed-Size: 188
+Depends: pamsignal (= 0.9.1-1)
+Filename: pool/main/p/pamsignal/pamsignal-dbgsym_0.9.1-1_amd64.ddeb
+Size: 145738
+MD5sum: c39ef16d7433f8159a1fd5cc7a8ac0f8
+SHA1: 4291ddf54d66fc341ca1be58efa9ff15a3c211b1
+SHA256: 418831de2a5d881ca3dc4447961a7d8b2e56c40199db5443bc761b59e5a99e9b
+SHA512: d4f2559951f1667e97f86fe507b8cb438b679e4655478facbdab401566b797d82dc4cf7280fe3cacfdb7cab70ed8c7fd47342af873704270a57219a9b25942e8
+Description: debug symbols for pamsignal
+Build-Ids: deb6fa88dcb2d6103a81a67e7327c12c48780fb7
+
 Package: pamsignal
 Architecture: amd64
 Version: 0.2.1-1
@@ -985,6 +1005,37 @@ MD5sum: da3e3f794fa1542ef428aa3f54f0dbbf
 SHA1: 420d91949227d53ffecbd2387823b87aa9a9c67c
 SHA256: 4cb8d17beb813f4fac99e023d9337a63e2886161323041735ee7a596aca3d87a
 SHA512: cb3e3a86e25f4cdf44908dac2c4bf2b842f7d5c03d022d56975ad35f6889108d015b4627720e02a2c18828861e8e512f044fa471c060168916b6293d8abb36c0
+Homepage: https://github.com/anhtuank7c/pamsignal
+Description: Real-time PAM login monitor with multi-channel alerts
+ PAMSignal follows the systemd journal for PAM authentication events from
+ sshd, sudo, su and login. It reports successful and failed logins and
+ session opens and closes, detects brute-force attempts (remote by source
+ IP, local sudo/su by account) and a successful login that follows
+ repeated failures, and sends alerts to Telegram, Slack, Microsoft Teams,
+ WhatsApp, Discord, or a custom HTTPS webhook (ECS JSON, optional auth
+ header and mTLS).
+ .
+ The daemon runs as an unprivileged system user with read access to the
+ journal, ignores entries not written by the real sshd, sudo, su or login
+ binaries, dispatches alerts through fork+exec of curl with credentials
+ kept out of argv, and ships with systemd sandboxing (NoNewPrivileges,
+ ProtectSystem=strict, SystemCallFilter, MemoryDenyWriteExecute, etc.).
+
+Package: pamsignal
+Architecture: amd64
+Version: 0.9.1-1
+Priority: optional
+Section: admin
+Maintainer: Tuan Nguyen <anhtuank7c@hotmail.com>
+Installed-Size: 198
+Pre-Depends: adduser
+Depends: libc6 (>= 2.38), libsystemd0 (>= 232), curl, systemd
+Filename: pool/main/p/pamsignal/pamsignal_0.9.1-1_amd64.deb
+Size: 89122
+MD5sum: 5d819925ce9fbc58ef486a9cce953593
+SHA1: a22baf759b37589318d97afbfdaa041496993f51
+SHA256: c3bd7f57a6ec04d01754922f772cf36799ad913dfd3a6dc40456963f89286ed8
+SHA512: 612a47300ef601cc1d937edf25fb27919bf89220fd2f86d7bc99508603280132e55a23abd6e85ea905b700b5141b26e1d3adc6e2e32a401702101f2ab3a13595
 Homepage: https://github.com/anhtuank7c/pamsignal
 Description: Real-time PAM login monitor with multi-channel alerts
  PAMSignal follows the systemd journal for PAM authentication events from
