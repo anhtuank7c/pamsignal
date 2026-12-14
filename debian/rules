@@ -26,10 +26,12 @@ override_dh_auto_install:
 # Two units ship in one package. pamsignal.service is enabled and started
 # as before. pamsignal-forward.service (webhook_delivery = journal) stays
 # disabled until the operator turns it on; postinst restarts it on upgrade
-# when it is running.
+# when it is running. Without --no-stop-on-upgrade, --no-start makes
+# debhelper stop the unit in preinst, and nothing starts it again.
 override_dh_installsystemd:
 	dh_installsystemd --name=pamsignal
-	dh_installsystemd --name=pamsignal-forward --no-enable --no-start
+	dh_installsystemd --name=pamsignal-forward --no-enable --no-start \
+		--no-stop-on-upgrade
 
 override_dh_auto_test:
 	meson test -C obj-debian
