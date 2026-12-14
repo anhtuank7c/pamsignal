@@ -1548,6 +1548,83 @@ static void test_diagnose_empty_directory_is_clean(void **state) {
     rmdir(dir);
 }
 
+// --- sudo entries without _EXE ---
+
+static void test_uid_may_name(void **state) {
+    (void)state;
+    memset(uid_cache, 0, sizeof(uid_cache));
+    uint64_t t = 1000000000ULL;
+    // Root may name anyone.
+    assert_true(ps_uid_may_name(0, "alice", t));
+    // Others only the account of their uid; nobody is 65534 on Debian,
+    // Ubuntu, Fedora and Alma.
+    assert_true(ps_uid_may_name(65534, "nobody", t));
+    assert_false(ps_uid_may_name(65534, "root", t));
+    assert_false(ps_uid_may_name(65534, "", t));
+    assert_false(ps_uid_may_name(3999999, "nobody", t));
+
+    // The lookup is cached, then refreshed after a minute.
+    int used = 0;
+    for (int i = 0; i < PS_UID_CACHE_SLOTS; i++)
+        used += uid_cache[i].used;
+    assert_int_equal(used, 2);
+    assert_true(ps_uid_may_name(65534, "nobody", t + 1000000));
+    used = 0;
+    for (int i = 0; i < PS_UID_CACHE_SLOTS; i++)
+        used += uid_cache[i].used;
+    assert_int_equal(used, 2);
+    assert_true(ps_uid_may_name(65534, "nobody", t + PS_UID_CACHE_USEC));
+
+    // A full cache replaces the oldest lookup.
+    for (uid_t u = 4000000; u < 4000000 + 2 * PS_UID_CACHE_SLOTS; u++)
+        assert_false(ps_uid_may_name(u, "x", t + PS_UID_CACHE_USEC + u));
+    assert_true(ps_uid_may_name(65534, "nobody", t + 2 * PS_UID_CACHE_USEC));
+}
+
+// --- sudo chat cooldown ---
+
+static void test_sudo_chat_cooldown(void **state) {
+    (void)state;
+    setup_config(5, 300, 16, 60);
+    memset(sudo_cooldown, 0, sizeof(sudo_cooldown));
+    uint64_t t = 1000000000ULL;
+    assert_true(ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/x", t));
+    assert_false(
+        ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/x", t + 1000000));
+    // Another actor, or another event for the same actor, is not held back.
+    assert_true(
+        ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "eve", "/bin/x", t + 1000000));
+    assert_true(
+        ps_sudo_chat_allowed(PS_SUDO_EV_SECRET, "bob", "/bin/x", t + 1000000));
+    // So is another program: a harmless denial does not hide a later one.
+    assert_true(
+        ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/sh", t + 1000000));
+    // After the cooldown it goes through again.
+    assert_true(ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/x",
+                                     t + 61000000ULL));
+
+    // A full table replaces the least recently alerted key.
+    memset(sudo_cooldown, 0, sizeof(sudo_cooldown));
+    char name[16];
+    for (int i = 0; i < PS_SUDO_COOLDOWN_SLOTS; i++) {
+        snprintf(name, sizeof(name), "u%d", i);
+        assert_true(ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, name, "/bin/x",
+                                         t + (uint64_t)i));
+    }
+    assert_true(
+        ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "new", "/bin/x", t + 100));
+    // u0 was the oldest and is gone; u1 is still held back.
+    assert_true(
+        ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "u0", "/bin/x", t + 200));
+    assert_false(
+        ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "u2", "/bin/x", t + 300));
+
+    // A cooldown of 0 lets everything through.
+    g_config.alert_cooldown_sec = 0;
+    assert_true(ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/x", t));
+    assert_true(ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/x", t));
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_init_zero_capacity_rejected, teardown),
@@ -1600,6 +1677,8 @@ int main(void) {
             test_after_failures_chat_alert_respects_cooldown, teardown),
         cmocka_unit_test_teardown(test_dispatch_trusted_source_still_tracked,
                                   teardown),
+        cmocka_unit_test(test_sudo_chat_cooldown),
+        cmocka_unit_test(test_uid_may_name),
         cmocka_unit_test(test_trusted_exe_accepts_canonical_paths),
         cmocka_unit_test(test_trusted_exe_accepts_sshd_session),
         cmocka_unit_test(test_trusted_exe_accepts_alternate_system_prefixes),

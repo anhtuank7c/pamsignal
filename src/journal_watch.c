@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -934,6 +935,17 @@ static int ps_entry_exe_trusted(sd_journal *j) {
     return ps_is_trusted_exe(exe);
 }
 
+// Whether the current entry has no _EXE and a _COMM of sudo: what sudo
+// writes when it exits before journald reads /proc/<pid>/exe. Such an
+// entry is trusted only after the check in ps_sudo_entry.
+static int ps_entry_sudo_without_exe(sd_journal *j) {
+    char buf[32];
+    if (ps_entry_field(j, "_EXE", buf, sizeof(buf)) == 0)
+        return 0;
+    return ps_entry_field(j, "_COMM", buf, sizeof(buf)) == 0 &&
+           strcmp(buf, "sudo") == 0;
+}
+
 // Reads the auth event carried by the current journal entry. Returns 1 and
 // fills *event when the entry parses as an auth event written by a trusted
 // executable, 0 when it is not an auth event, and -1 when it parses but
@@ -1000,6 +1012,353 @@ static int ps_entry_read_event(sd_journal *j, ps_pam_event_t *event) {
     return 1;
 }
 
+// --- sudo command lines ---
+//
+// sudo's own log line ("alice : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=...")
+// is read here, from entries whose _EXE is a trusted sudo binary. Lines
+// sudo split over several entries are joined first (ps_sudo_pending_t), so
+// each line is reported once it is complete: when the same sudo process
+// logs anything else (its pam_unix session line, normally), or when no
+// piece has come for PS_SUDO_PENDING_USEC (ps_sudo_flush_idle).
+
+static ps_sudo_pending_set_t sudo_pending;
+// One message at a time; static to keep 16 KB off the stack.
+static char sudo_msg[PS_SUDO_LINE_MAX];
+
+// Chat cooldown per (event, actor, program), so one user repeating a
+// denied command or a command with a secret does not flood the channel,
+// while a different program still gets through. The journal and the
+// webhook still get every event. A full table replaces the least recently
+// alerted key, which can only let an alert through early.
+#define PS_SUDO_COOLDOWN_SLOTS 32
+
+typedef struct {
+    int used;
+    ps_sudo_event_t kind;
+    char actor[64];
+    uint64_t program;   // FNV-1a of the program; a collision only shares a slot
+    uint64_t last_usec; // CLOCK_MONOTONIC
+} ps_sudo_cooldown_t;
+
+static ps_sudo_cooldown_t sudo_cooldown[PS_SUDO_COOLDOWN_SLOTS];
+
+static uint64_t ps_fnv1a(const void *data, size_t len) {
+    const unsigned char *p = data;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int ps_sudo_chat_allowed(ps_sudo_event_t kind, const char *actor,
+                                const char *program, uint64_t now) {
+    int cooldown = g_config.alert_cooldown_sec;
+    if (cooldown <= 0)
+        return 1;
+    uint64_t span = (uint64_t)cooldown * 1000000ULL;
+    uint64_t prog = ps_fnv1a(program, strlen(program));
+    ps_sudo_cooldown_t *victim = &sudo_cooldown[0];
+    for (int i = 0; i < PS_SUDO_COOLDOWN_SLOTS; i++) {
+        ps_sudo_cooldown_t *c = &sudo_cooldown[i];
+        if (c->used && c->kind == kind && c->program == prog &&
+            strcmp(c->actor, actor) == 0) {
+            if (now >= c->last_usec && now - c->last_usec < span)
+                return 0;
+            c->last_usec = now;
+            return 1;
+        }
+        // Prefer a free slot, then the least recently alerted one.
+        if (victim->used && (!c->used || c->last_usec < victim->last_usec))
+            victim = c;
+    }
+    victim->used = 1;
+    victim->kind = kind;
+    victim->program = prog;
+    snprintf(victim->actor, sizeof(victim->actor), "%s", actor);
+    victim->last_usec = now;
+    return 1;
+}
+
+// Writes one sudo event to the journal. The entry carries only what may
+// leave the host: the parser already reduced the command to the detail
+// level, and secrets are named by rule, never by value.
+static void ps_log_sudo(ps_sudo_event_t kind, const ps_sudo_cmd_t *cmd,
+                        const char *event_id) {
+    const ps_sudo_event_info_t *info = ps_sudo_event_info(kind);
+    if (!info)
+        return;
+    char timebuf[32];
+    char pid_str[16], uid_str[16], sev_str[8];
+    char rules[PS_SECRET_RULES_MAX];
+    char extra[PS_SECRET_RULES_MAX + 32] = "";
+    ps_format_timestamp(cmd->timestamp_usec, timebuf, sizeof(timebuf));
+    snprintf(pid_str, sizeof(pid_str), "%d", (int)cmd->pid);
+    snprintf(uid_str, sizeof(uid_str), "%d", (int)cmd->uid);
+    snprintf(sev_str, sizeof(sev_str), "%d", info->severity);
+    ps_secret_rules_str(cmd->secret_rules, rules, sizeof(rules));
+    const char *reason =
+        kind == PS_SUDO_EV_DENIED ? ps_sudo_reason_str(cmd->reason) : "";
+    if (kind == PS_SUDO_EV_DENIED)
+        snprintf(extra, sizeof(extra), " reason=%s", reason);
+    else if (kind == PS_SUDO_EV_SECRET)
+        snprintf(extra, sizeof(extra), " rules=%s", rules);
+
+    char msg[1024];
+    if (kind == PS_SUDO_EV_FORGED)
+        snprintf(msg, sizeof(msg), "pamsignal: %s actor=%s at %s",
+                 info->event_type, cmd->actor, timebuf);
+    else
+        snprintf(msg, sizeof(msg),
+                 "pamsignal: %s actor=%s target=%s program=%s%s at %s",
+                 info->event_type, cmd->actor, cmd->target, cmd->program, extra,
+                 timebuf);
+
+    ps_entry_stamp_t st;
+    ps_entry_stamp(&st, cmd->timestamp_usec);
+    sd_journal_send(
+        "MESSAGE=%s", msg, "PRIORITY=%d", info->priority,
+        "SYSLOG_IDENTIFIER=pamsignal", "EVENT_ACTION=%s", info->action,
+        "EVENT_CATEGORY=%s", info->category, "EVENT_KIND=%s", info->kind,
+        "EVENT_OUTCOME=%s", info->outcome, "EVENT_SEVERITY=%s", sev_str,
+        "EVENT_MODULE=pamsignal", "USER_NAME=%s", cmd->actor,
+        "USER_TARGET_NAME=%s", cmd->target, "SERVICE_NAME=sudo",
+        "HOST_HOSTNAME=%s", cmd->hostname, "PROCESS_PID=%s", pid_str,
+        "PROCESS_USER_ID=%s", uid_str, "PROCESS_EXECUTABLE=%s", cmd->program,
+        "PAMSIGNAL_SUDO_DETAIL=%s", ps_sudo_detail_str(cmd->detail),
+        "PAMSIGNAL_SUDO_TTY=%s", cmd->tty, "PAMSIGNAL_SUDO_ARGS=%s", cmd->args,
+        "PAMSIGNAL_SUDO_CWD=%s", cmd->cwd, "PAMSIGNAL_SUDO_ENV=%s", cmd->env,
+        "PAMSIGNAL_SUDO_TRUNCATED=%d", cmd->truncated ? 1 : 0,
+        "PAMSIGNAL_SUDO_REASON=%s", reason, "PAMSIGNAL_SECRET_RULES=%s", rules,
+        "EVENT_ID=%s", event_id, "EVENT_SEQUENCE=%s", st.seq,
+        "PAMSIGNAL_STREAM=%s", ps_stream_id(), "PAMSIGNAL_TIMESTAMP_USEC=%s",
+        st.ts, NULL);
+}
+
+static void ps_emit_sudo(ps_sudo_event_t kind, const ps_sudo_cmd_t *cmd,
+                         const char *event_id) {
+    ps_log_sudo(kind, cmd, event_id);
+    int chat = kind != PS_SUDO_EV_COMMAND &&
+               ps_sudo_chat_allowed(kind, cmd->actor, cmd->program,
+                                    ps_clock_usec(CLOCK_MONOTONIC));
+    ps_notify_sudo(&g_config, kind, cmd, event_id, chat);
+}
+
+// The events one parsed sudo line produces.
+static void ps_handle_sudo(const ps_sudo_cmd_t *cmd) {
+    if (cmd->status == PS_SUDO_FORGED) {
+        ps_emit_sudo(PS_SUDO_EV_FORGED, cmd, cmd->event_id);
+        return;
+    }
+    if (cmd->status == PS_SUDO_DENIED)
+        ps_emit_sudo(PS_SUDO_EV_DENIED, cmd, cmd->event_id);
+    else if (g_config.sudo_command_detail != PS_SUDO_DETAIL_OFF)
+        ps_emit_sudo(PS_SUDO_EV_COMMAND, cmd, cmd->event_id);
+    if (cmd->secret_rules) {
+        char id[PS_EVENT_ID_MAX];
+        ps_derived_event_id(cmd->event_id,
+                            ps_sudo_event_info(PS_SUDO_EV_SECRET)->suffix, id,
+                            sizeof(id));
+        ps_emit_sudo(PS_SUDO_EV_SECRET, cmd, id);
+    }
+}
+
+static void ps_sudo_flush(ps_sudo_pending_t *s) {
+    ps_sudo_cmd_t cmd;
+    if (ps_sudo_pending_take(s, g_config.sudo_command_detail, &cmd) == 0)
+        ps_handle_sudo(&cmd);
+}
+
+// Hands on pending lines no piece has come for in PS_SUDO_PENDING_USEC, or
+// all of them.
+static void ps_sudo_flush_idle(int all) {
+    uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
+    for (int i = 0; i < PS_SUDO_PENDING_SLOTS; i++) {
+        ps_sudo_pending_t *s = &sudo_pending.slot[i];
+        if (s->pid != 0 && (all || now < s->last_usec ||
+                            now - s->last_usec >= PS_SUDO_PENDING_USEC))
+            ps_sudo_flush(s);
+    }
+}
+
+// Reads a non-negative integer field. Returns 0, or -1 when it is absent
+// or malformed.
+static int ps_entry_long(sd_journal *j, const char *name, long *out) {
+    char buf[32];
+    if (ps_entry_field(j, name, buf, sizeof(buf)) != 0)
+        return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(buf, &end, 10);
+    if (end == buf || *end != '\0' || errno == ERANGE || v < 0 || v > INT_MAX)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+// The current entry's pid, uid, hostname, time and event ID.
+static void ps_sudo_meta(sd_journal *j, pid_t pid, ps_sudo_cmd_t *meta) {
+    memset(meta, 0, sizeof(*meta));
+    meta->pid = pid;
+    long v;
+    if (ps_entry_long(j, "_UID", &v) == 0)
+        meta->uid = (uid_t)v;
+    if (ps_entry_field(j, "_HOSTNAME", meta->hostname,
+                       sizeof(meta->hostname)) == 0) {
+        for (char *c = meta->hostname; *c; c++) {
+            if (*c < 0x20 || *c == 0x7f)
+                *c = '?';
+        }
+    }
+    sd_journal_get_realtime_usec(j, &meta->timestamp_usec);
+    ps_entry_event_id(j, meta->event_id, sizeof(meta->event_id));
+}
+
+// Whether a message sent by uid may name actor: root may name anyone,
+// anyone else only the account sudo would log for their uid (sudo takes
+// the name from getpwuid). Lookups are cached for a minute, so a stream of
+// lines from one user costs one NSS query, and the name looked up is never
+// one the sender chose.
+#define PS_UID_CACHE_SLOTS 8
+#define PS_UID_CACHE_USEC  60000000ULL
+
+typedef struct {
+    int used;
+    uid_t uid;
+    int found;
+    char name[64];
+    uint64_t at_usec; // CLOCK_MONOTONIC
+} ps_uid_cache_t;
+
+static ps_uid_cache_t uid_cache[PS_UID_CACHE_SLOTS];
+
+static const ps_uid_cache_t *ps_uid_lookup(uid_t uid, uint64_t now) {
+    ps_uid_cache_t *victim = &uid_cache[0];
+    for (int i = 0; i < PS_UID_CACHE_SLOTS; i++) {
+        ps_uid_cache_t *c = &uid_cache[i];
+        if (c->used && c->uid == uid && now >= c->at_usec &&
+            now - c->at_usec < PS_UID_CACHE_USEC)
+            return c;
+        if (victim->used && (!c->used || c->at_usec < victim->at_usec))
+            victim = c;
+    }
+    struct passwd pw;
+    struct passwd *res = NULL;
+    char buf[4096];
+    victim->used = 1;
+    victim->uid = uid;
+    victim->at_usec = now;
+    victim->found = getpwuid_r(uid, &pw, buf, sizeof(buf), &res) == 0 && res &&
+                    strlen(res->pw_name) < sizeof(victim->name);
+    snprintf(victim->name, sizeof(victim->name), "%s",
+             victim->found ? res->pw_name : "");
+    return victim;
+}
+
+static int ps_uid_may_name(uid_t uid, const char *actor, uint64_t now) {
+    if (uid == 0)
+        return 1;
+    const ps_uid_cache_t *c = ps_uid_lookup(uid, now);
+    return c->found && strcmp(c->name, actor) == 0;
+}
+
+// Handles the current entry when it is a sudo line or a piece of one.
+// Returns 1 when the entry was consumed, 0 when the auth event parser
+// should look at it.
+//
+// The entry must come from a trusted sudo binary (_EXE). sudo often exits
+// before journald reads /proc/<pid>/exe, and always does for a refused
+// command, so _EXE is often missing; then _COMM must be sudo. _EXE and
+// _COMM are read from /proc after the message arrives, so a process can
+// send a line and then exec sudo to borrow them. _UID cannot be borrowed:
+// the kernel attaches it to the message. So every line must also name the
+// account of the uid that sent it (or come from root): whoever wrote it
+// can at most report on themselves.
+static int ps_sudo_entry(sd_journal *j) {
+    char exe[256];
+    if (ps_entry_field(j, "_EXE", exe, sizeof(exe)) == 0) {
+        if (!ps_is_trusted_exe(exe))
+            return 0;
+        const char *base = strrchr(exe, '/');
+        if (!base || strcmp(base + 1, "sudo") != 0)
+            return 0;
+    } else {
+        char comm[32];
+        if (ps_entry_field(j, "_COMM", comm, sizeof(comm)) != 0 ||
+            strcmp(comm, "sudo") != 0)
+            return 0;
+    }
+    long pid;
+    long uid;
+    if (ps_entry_long(j, "_PID", &pid) != 0 || pid <= 0 ||
+        ps_entry_long(j, "_UID", &uid) != 0)
+        return 0;
+
+    const void *data;
+    size_t length;
+    if (sd_journal_get_data(j, "MESSAGE", &data, &length) < 0)
+        return 0;
+    const char *val = ps_field_value(data, length);
+    if (!val)
+        return 0;
+    size_t n = length - (size_t)(val - (const char *)data);
+    int msg_cut = 0;
+    if (n >= sizeof(sudo_msg)) {
+        n = sizeof(sudo_msg) - 1;
+        msg_cut = 1;
+    }
+    memcpy(sudo_msg, val, n);
+    sudo_msg[n] = '\0';
+    if (strlen(sudo_msg) < n)
+        msg_cut = 1; // an embedded NUL hides the rest
+
+    uint64_t now = ps_clock_usec(CLOCK_MONOTONIC);
+    char actor[64];
+    const char *rest;
+    ps_sudo_pending_t *s = ps_sudo_pending_find(&sudo_pending, (pid_t)pid);
+    if (ps_sudo_continuation(sudo_msg, actor, sizeof(actor), &rest)) {
+        if (!ps_uid_may_name((uid_t)uid, actor, now))
+            return 0;
+        if (s && strcmp(s->actor, actor) == 0) {
+            ps_sudo_pending_append(s, rest, msg_cut, now);
+            return 1;
+        }
+        // A piece of a line that was already handed on (or never seen).
+        // If it carries fields, what was reported may have been a fake.
+        if (ps_sudo_rest_has_fields(rest)) {
+            ps_sudo_cmd_t cmd;
+            ps_sudo_meta(j, (pid_t)pid, &cmd);
+            cmd.status = PS_SUDO_FORGED;
+            cmd.detail = g_config.sudo_command_detail == PS_SUDO_DETAIL_OFF
+                             ? PS_SUDO_DETAIL_PROGRAM
+                             : g_config.sudo_command_detail;
+            snprintf(cmd.actor, sizeof(cmd.actor), "%s", actor);
+            cmd.secret_rules = ps_secret_scan(NULL, rest, NULL, 0, NULL);
+            ps_handle_sudo(&cmd);
+        }
+        return 1;
+    }
+
+    // Anything else from this process ends its pending line.
+    if (s)
+        ps_sudo_flush(s);
+    if (!ps_sudo_line_start(sudo_msg, actor, sizeof(actor)))
+        return 0;
+    if (!ps_uid_may_name((uid_t)uid, actor, now))
+        return 0;
+
+    ps_sudo_cmd_t meta;
+    ps_sudo_meta(j, (pid_t)pid, &meta);
+    s = ps_sudo_pending_free(&sudo_pending);
+    if (!s) {
+        s = ps_sudo_pending_oldest(&sudo_pending);
+        ps_sudo_flush(s);
+    }
+    ps_sudo_pending_begin(s, actor, sudo_msg, msg_cut, &meta, now);
+    return 1;
+}
+
 static void ps_process_entry(sd_journal *j) {
     int stale = ps_entry_is_stale(j);
     if (stale == PS_STALE_OTHER_RUN) {
@@ -1010,6 +1369,9 @@ static void ps_process_entry(sd_journal *j) {
         stale_skipped++;
         return;
     }
+
+    if (ps_sudo_entry(j))
+        return;
 
     ps_pam_event_t event;
     if (ps_entry_read_event(j, &event) != 1)
@@ -1185,16 +1547,6 @@ static int ps_entry_is_auth_source(sd_journal *j) {
     return 0;
 }
 
-static uint64_t ps_fnv1a(const void *data, size_t len) {
-    const unsigned char *p = data;
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 // Identity of the current entry across files: journald keeps the boot ID
 // and both timestamps when it copies an entry. Returns 0, or -1 when the
 // timestamps cannot be read.
@@ -1346,15 +1698,20 @@ static void ps_source_drain(ps_journal_watch_t *w, ps_source_t *s,
 
         // Only entries from a trusted executable enter the ring, so forged
         // entries cannot push real ones out of it. fn rejects them anyway.
+        // A sudo entry without _EXE (a refused command, see ps_sudo_entry)
+        // is still checked against and moves the flush mark: that only
+        // compares journal timestamps, which no writer chooses.
         ps_entry_key_t key;
-        if (ps_entry_exe_trusted(s->j) && ps_entry_key(s->j, &key) == 0) {
+        int trusted = ps_entry_exe_trusted(s->j);
+        if ((trusted || ps_entry_sudo_without_exe(s->j)) &&
+            ps_entry_key(s->j, &key) == 0) {
             key.dev = s->dev;
             key.ino = s->ino;
             if (ps_flush_copy(w, s->dir, &key)) {
                 w->flush_copies++;
                 continue;
             }
-            if (ps_recent_seen(w, &key))
+            if (trusted && ps_recent_seen(w, &key))
                 continue;
             ps_runtime_mark(w, s->dir, &key);
         }
@@ -1867,6 +2224,7 @@ int ps_journal_watch_run(ps_journal_watch_t *w) {
         }
 
         ps_watch_step(w, 1000, ps_daemon_entry, NULL);
+        ps_sudo_flush_idle(0);
         ps_heartbeat_tick();
 
         if (stale_skipped > 0) {
@@ -1886,6 +2244,7 @@ int ps_journal_watch_run(ps_journal_watch_t *w) {
         }
     }
 
+    ps_sudo_flush_idle(1);
     return PS_OK;
 }
 

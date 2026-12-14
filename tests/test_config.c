@@ -419,15 +419,68 @@ static void test_notify_type_whitespace_and_case(void **state) {
     cleanup_tmp();
 }
 
-static void test_notify_type_all_six_categories(void **state) {
+static void test_notify_type_all_categories(void **state) {
+    (void)state;
+    write_tmp_config("enable_notification_type = login_success,login_failed,"
+                     "session_open,session_close,brute_force,"
+                     "login_after_failures,sudo_denied,"
+                     "secret_on_command_line,sudo_log_forged\n");
+    ps_config_t cfg;
+    int ret = ps_config_load(tmp_path, &cfg);
+    assert_int_equal(ret, PS_OK);
+    assert_int_equal(cfg.enable_notification_type, PS_NOTIFY_ALL);
+    cleanup_tmp();
+}
+
+// A list written before the sudo types existed keeps them off.
+static void test_notify_type_old_list_leaves_sudo_off(void **state) {
     (void)state;
     write_tmp_config("enable_notification_type = login_success,login_failed,"
                      "session_open,session_close,brute_force,"
                      "login_after_failures\n");
     ps_config_t cfg;
-    int ret = ps_config_load(tmp_path, &cfg);
-    assert_int_equal(ret, PS_OK);
-    assert_int_equal(cfg.enable_notification_type, PS_NOTIFY_ALL);
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_SUDO_DENIED, 0);
+    assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_SECRET, 0);
+    assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_SUDO_FORGED, 0);
+    cleanup_tmp();
+}
+
+static void test_sudo_command_detail_default(void **state) {
+    (void)state;
+    write_tmp_config("fail_threshold = 5\n");
+    ps_config_t cfg;
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.sudo_command_detail, PS_SUDO_DETAIL_PROGRAM);
+    cleanup_tmp();
+}
+
+static void test_sudo_command_detail_values(void **state) {
+    (void)state;
+    static const struct {
+        const char *value;
+        ps_sudo_detail_t want;
+    } cases[] = {{"off", PS_SUDO_DETAIL_OFF},
+                 {"program", PS_SUDO_DETAIL_PROGRAM},
+                 {"redacted", PS_SUDO_DETAIL_REDACTED},
+                 {"FULL", PS_SUDO_DETAIL_FULL}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char line[64];
+        snprintf(line, sizeof(line), "sudo_command_detail = %s\n",
+                 cases[i].value);
+        write_tmp_config(line);
+        ps_config_t cfg;
+        assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+        assert_int_equal(cfg.sudo_command_detail, cases[i].want);
+        cleanup_tmp();
+    }
+}
+
+static void test_sudo_command_detail_rejects_unknown(void **state) {
+    (void)state;
+    write_tmp_config("sudo_command_detail = everything\n");
+    ps_config_t cfg;
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
     cleanup_tmp();
 }
 
@@ -1338,7 +1391,11 @@ int main(void) {
         cmocka_unit_test(test_notify_type_multiple_categories),
         cmocka_unit_test(test_notify_type_all_sentinel),
         cmocka_unit_test(test_notify_type_whitespace_and_case),
-        cmocka_unit_test(test_notify_type_all_six_categories),
+        cmocka_unit_test(test_notify_type_all_categories),
+        cmocka_unit_test(test_notify_type_old_list_leaves_sudo_off),
+        cmocka_unit_test(test_sudo_command_detail_default),
+        cmocka_unit_test(test_sudo_command_detail_values),
+        cmocka_unit_test(test_sudo_command_detail_rejects_unknown),
         cmocka_unit_test(test_notify_type_login_after_failures_token),
         cmocka_unit_test(test_message_style_default_compact),
         cmocka_unit_test(test_message_style_values),

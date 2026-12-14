@@ -344,6 +344,8 @@ static int run_check_config(void) {
     printf("  message style: %s\n",
            g_config.message_style == PS_MESSAGE_STYLE_PRETTY ? "pretty"
                                                              : "compact");
+    printf("  sudo commands: %s\n",
+           ps_sudo_detail_str(g_config.sudo_command_detail));
     return 0;
 }
 

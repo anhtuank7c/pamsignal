@@ -35,6 +35,7 @@ The numbers follow one authentication event:
 | `config.c` | INI parser, validation, `trusted_sources`, SIGHUP reload into a temporary struct |
 | `journal_watch.c` | Journal reading (one reader per active journal file), startup gate, event loop, `_EXE` spoof check, structured journal output, brute-force and login-after-failures tracking |
 | `utils.c` | Anchored PAM message parsers, IP validation (`inet_pton`), log sanitization |
+| `sudo_cmd.c` | sudo's own command line: parser, forged-line check, joining lines sudo split, secret rules, detail levels |
 | `notify.c` | Notification-type filter and cooldown, chat text (compact / pretty), ECS JSON, memfd-backed curl config, fork+exec dispatch |
 
 ### Event flow
@@ -42,6 +43,8 @@ The numbers follow one authentication event:
 [![Sequence diagram: one failed SSH password from log line to chat alert, including the brute-force and login-after-failures trackers](diagrams/event-flow.drawio.svg)](diagrams/event-flow.drawio.svg)
 
 The journal record is always written before any alert is attempted. An entry that matches no PAM pattern, or whose `_EXE` is missing or is not a trusted binary, is dropped. Trusted means a path under `/usr/`, `/bin/`, `/sbin/`, `/lib/`, `/lib64/` or `/opt/` whose basename is `sshd`, `sshd-session`, `sudo`, `su`, `login` or `systemd-logind`. A per-event chat alert is skipped for sudo/su failures (those alert only as brute force) and for sources in `trusted_sources`; the brute-force and login-after-failures trackers still see every event.
+
+sudo's own command line (`alice : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=...`) takes a separate path through `sudo_cmd.c`, before the PAM parsers. sudo splits a line longer than about 960 bytes into several entries, the later ones starting `(command continued)`, and the first piece alone can look like a complete, harmless line. The pieces are therefore joined per sudo process (four lines at a time, up to 16 KB each), and a line is parsed once it is complete: when the same process writes anything else, normally its pam_unix session line, or after a second without another piece. A piece that arrives after its line was handed on and carries fields is reported as `sudo_log_forged`. A refused command has no session line, so it is reported when that second has passed. A sudo entry must come from a trusted `sudo` binary or, since sudo usually exits before journald reads its executable, have no `_EXE` and a `_COMM` of `sudo`. Both are read from `/proc` after the line arrives, so a program could send a line and then exec sudo to borrow them; the line must therefore also name the account of the `_UID` the kernel attached to it, unless that is root (see [Configuration → sudo commands](configuration.md#sudo-commands)). sudo writes `TTY=`, `CHROOT=` (with `-R`) and `PWD=` before `USER=`; a line naming one user and one command with its fields out of that order is reported as `sudo_log_forged`. journald's rate limit can drop pieces of a split line during a burst of log traffic; the line is then read from the pieces that arrived, so a flood timed with a long sudo command can leave only its harmless-looking first piece.
 
 ### Lifecycle
 
@@ -121,10 +124,32 @@ Login and session entries use `PRIORITY=5` (notice). The detections pamsignal wr
 | Brute force, remote (keyed by IP) | 4 (warning) | `brute_force_detected`, `authentication,intrusion_detection`, `alert`, `unknown`, `8` | `USER_NAME` (last username tried), `SOURCE_IP`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
 | Brute force, local sudo/su (keyed by actor) | 4 (warning) | same as above | `USER_NAME` (the actor), `USER_TARGET_NAME` (the user the actor tried to become, e.g. `root`), `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
 | Login after failures | 2 (crit) | `login_after_failures`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_AUTH_METHOD`, `PAMSIGNAL_FAILURES`, `PAMSIGNAL_WINDOW_SEC` |
+| sudo command | 6 (info) | `sudo_command`, `process`, `event`, `success`, `3` | the sudo fields below |
+| sudo refused | 4 (warning) | `sudo_denied`, `authentication,intrusion_detection`, `alert`, `failure`, `8` | the sudo fields below |
+| Secret on a sudo command line | 4 (warning) | `secret_on_command_line`, `process`, `alert`, `unknown`, `5` | the sudo fields below |
+| Forged sudo line | 4 (warning) | `sudo_log_forged`, `process,intrusion_detection`, `alert`, `unknown`, `8` | the sudo fields below, all empty but `USER_NAME`, `PROCESS_PID`, `PROCESS_USER_ID` and `PAMSIGNAL_SUDO_DETAIL` |
 
 In a detection, `PROCESS_PID` is the PID from the attempt that crossed the threshold (or the successful login), `PAMSIGNAL_ATTEMPTS` is the number of failures that crossed it, `PAMSIGNAL_FAILURES` is the length of the run before the successful login, and `PAMSIGNAL_WINDOW_SEC` is the configured `fail_window_sec`.
 
 A detection entry is written every time the threshold is crossed; `alert_cooldown_sec` only spaces out the chat and webhook alerts.
+
+The sudo events carry the command at the `sudo_command_detail` level, so the entry holds only what may leave the host (sudo's own line, with everything, is next to it in the journal). Every field is present; the ones the level or the event does not use are empty:
+
+| Field | Example | Description |
+|-------|---------|-------------|
+| `USER_NAME` | `alice` | The account that typed `sudo` |
+| `USER_TARGET_NAME` | `root` | The account the command ran as (`USER=`) |
+| `SERVICE_NAME` | `sudo` | Always `sudo` |
+| `PROCESS_PID`, `PROCESS_USER_ID` | `12375`, `1001` | The sudo process and the user who ran it |
+| `PROCESS_EXECUTABLE` | `/usr/bin/mysql` | The program |
+| `PAMSIGNAL_SUDO_DETAIL` | `program` | The level the entry was written at |
+| `PAMSIGNAL_SUDO_TTY` | `pts/0` | Terminal, empty without one |
+| `PAMSIGNAL_SUDO_ARGS`, `PAMSIGNAL_SUDO_CWD`, `PAMSIGNAL_SUDO_ENV` | `-u root -p[REDACTED] shop` | Arguments, working directory and variables; only at `redacted` (secrets replaced) and `full` |
+| `PAMSIGNAL_SUDO_TRUNCATED` | `0` | `1` when a field or the line was cut |
+| `PAMSIGNAL_SUDO_REASON` | `not_in_sudoers` | `sudo_denied` only |
+| `PAMSIGNAL_SECRET_RULES` | `secret_option` | Comma-separated names of the secret rules that matched |
+
+`EVENT_ID` is that of sudo's own entry (its first piece, for a split line); the `secret_on_command_line` entry adds `-sec`. Every sudo event is written to the journal; `alert_cooldown_sec` spaces out chat alerts per event, actor and program.
 
 Every entry, login, session or detection, also carries identity fields, so a consumer can drop duplicates and notice lost entries ([ADR-0001](adr/0001-reliable-webhook-delivery.md)):
 
@@ -167,6 +192,10 @@ journalctl -t pamsignal EVENT_ACTION=brute_force_detected
 # Logins that succeeded right after a run of failures
 journalctl -t pamsignal EVENT_ACTION=login_after_failures
 
+# Commands alice ran with sudo, and the ones sudo refused
+journalctl -t pamsignal EVENT_ACTION=sudo_command USER_NAME=alice
+journalctl -t pamsignal EVENT_ACTION=sudo_denied
+
 # Events from a specific IP
 journalctl -t pamsignal SOURCE_IP=203.0.113.45
 
@@ -194,7 +223,7 @@ Three concerns balanced:
 A separate relay (journal subscriber in Python) is the architecturally purest approach but doubles the operational complexity. Fork+exec achieves the same fault isolation with zero user-facing complexity. The one relay PAMSignal has, the [journal forwarder](#journal-forwarder), is opt-in and is the same binary reading the same config file; it exists because retrying until delivered needs a process that may wait, and the daemon must never wait.
 
 **Why one reader per journal file (not one handle over the whole journal)?**
-A single `sd_journal` handle merges all journal files into one stream by comparing entries: by sequence number inside one file chain, otherwise by monotonic time when the boot ID matches. Some container platforms (OpenVZ) keep the boot ID across a container restart while the monotonic clock starts again, so the monotonic times of two runs cannot be compared. The merge order then contradicts itself: a restart could replay old logins, and new entries could be skipped for days because they compared as older than the read position ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Newer systemd releases compare the same way. The daemon therefore opens only the files journald writes to (`system.journal`, `user-<uid>.journal`), each through its own handle that never compares entries across files. A file present at startup is read from its end, a file that appears later (rotation, a user's first session) from its start, and a file that is rotated away is read to its end before it is closed. inotify on the journal directories wakes the loop, and a rescan every 10 seconds covers lost events. journald creates a new file before it writes its header, so a file that cannot be opened yet when its name appears is retried every 200 ms for the next 10 seconds. Archived files are never opened, which also keeps the journal size out of the service's memory. At most 64 files are open at once; user journals may take 60 of them, so `system.journal`, which carries the sshd and login events, always gets a slot, and refused user journals are logged with a count. Since journald's flush from `/run` to `/var` writes the same entry into a second file, an entry already read from another file is dropped; only entries from a trusted executable enter that check.
+A single `sd_journal` handle merges all journal files into one stream by comparing entries: by sequence number inside one file chain, otherwise by monotonic time when the boot ID matches. Some container platforms (OpenVZ) keep the boot ID across a container restart while the monotonic clock starts again, so the monotonic times of two runs cannot be compared. The merge order then contradicts itself: a restart could replay old logins, and new entries could be skipped for days because they compared as older than the read position ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Newer systemd releases compare the same way. The daemon therefore opens only the files journald writes to (`system.journal`, `user-<uid>.journal`), each through its own handle that never compares entries across files. A file present at startup is read from its end, a file that appears later (rotation, a user's first session) from its start, and a file that is rotated away is read to its end before it is closed. inotify on the journal directories wakes the loop, and a rescan every 10 seconds covers lost events. journald creates a new file before it writes its header, so a file that cannot be opened yet when its name appears is retried every 200 ms for the next 10 seconds. Archived files are never opened, which also keeps the journal size out of the service's memory. At most 64 files are open at once; user journals may take 60 of them, so `system.journal`, which carries the sshd and login events, always gets a slot, and refused user journals are logged with a count. Since journald's flush from `/run` to `/var` writes the same entry into a second file, an entry already read from another file is dropped; only entries from a trusted executable enter that check, and a sudo entry without `_EXE` enters its timestamp part, which no writer can choose.
 
 The startup gate drops anything recorded before the daemon started, as defense in depth: an entry of another boot, an entry stamped before the start point on the monotonic clock, and an entry of an earlier run of the same boot ID (its wall-clock time minus its monotonic time differs from the current run's).
 

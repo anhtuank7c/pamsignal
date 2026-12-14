@@ -28,6 +28,7 @@ Muốn tin nhắn nhiều dòng dễ đọc trên điện thoại? Đặt `messa
 
 - **Đăng nhập**: các lần đăng nhập SSH thành công và thất bại, kèm IP nguồn và phương thức xác thực.
 - **Thay đổi quyền**: các phiên `sudo`, `su` và console, kể cả ai đã lên root (`actor=`).
+- **Lệnh sudo**: mỗi người đã chạy gì bằng `sudo`, các lệnh sudo từ chối, và mật khẩu hay token bị gõ trên dòng lệnh sudo (báo theo tên quy tắc, giá trị vẫn ở trên host). Bạn chọn bao nhiêu phần của lệnh được đưa ra khỏi host.
 - **Brute force**: nhiều lần thất bại từ một IP, hoặc một tài khoản gõ sai password `sudo`/`su` nhiều lần.
 - **Password bị đoán trúng**: một lần đăng nhập thành công ngay sau chuỗi thất bại từ cùng một IP. Đây là cảnh báo bạn không bao giờ muốn bỏ lỡ.
 

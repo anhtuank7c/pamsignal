@@ -2068,6 +2068,188 @@ static void test_keep_fd_at_dups_to_target(void **state) {
     close(fd);
 }
 
+// --- sudo events ---
+
+static ps_sudo_cmd_t make_sudo(ps_sudo_detail_t detail) {
+    ps_sudo_cmd_t c;
+    assert_int_equal(
+        ps_parse_sudo_line("   alice : TTY=pts/0 ; PWD=/home/alice ; "
+                           "USER=root ; COMMAND=/usr/bin/mysql -u root "
+                           "-phunter2 db",
+                           detail, &c),
+        0);
+    c.pid = 4242;
+    c.uid = 1000;
+    c.timestamp_usec = 1700000000000000ULL;
+    snprintf(c.hostname, sizeof(c.hostname), "web-01");
+    snprintf(c.event_id, sizeof(c.event_id), "abc-1");
+    return c;
+}
+
+static void test_sudo_json_program(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_sudo_cmd_t c = make_sudo(PS_SUDO_DETAIL_PROGRAM);
+    char buf[PS_SUDO_JSON_MAX];
+    format_sudo_json(&cfg, PS_SUDO_EV_COMMAND, &c, "abc-1", buf, sizeof(buf));
+    assert_string_equal(
+        buf, "{\"@timestamp\":\"2023-11-14T22:13:20+0000\","
+             "\"event\":{\"id\":\"abc-1\",\"action\":\"sudo_command\","
+             "\"category\":[\"process\"],\"kind\":\"event\","
+             "\"outcome\":\"success\",\"severity\":3,\"module\":\"pamsignal\","
+             "\"dataset\":\"pamsignal.events\"},"
+             "\"host\":{\"hostname\":\"web-01\"},"
+             "\"user\":{\"name\":\"alice\",\"target\":{\"name\":\"root\"}},"
+             "\"service\":{\"name\":\"sudo\"},"
+             "\"process\":{\"pid\":4242,\"user\":{\"id\":\"1000\"},"
+             "\"executable\":\"/usr/bin/mysql\"},"
+             "\"pamsignal\":{\"event_type\":\"SUDO_COMMAND\","
+             "\"sudo\":{\"detail\":\"program\",\"tty\":\"pts/0\"},"
+             "\"secret_rules\":[\"secret_option\"]}}");
+    assert_null(strstr(buf, "hunter2"));
+}
+
+static void test_sudo_json_redacted_and_full(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    char buf[PS_SUDO_JSON_MAX];
+    ps_sudo_cmd_t c = make_sudo(PS_SUDO_DETAIL_REDACTED);
+    format_sudo_json(&cfg, PS_SUDO_EV_COMMAND, &c, "abc-1", buf, sizeof(buf));
+    assert_non_null(
+        strstr(buf, "\"command_line\":\"/usr/bin/mysql -u root -p[REDACTED] "
+                    "db\",\"working_directory\":\"/home/alice\"}"));
+    assert_non_null(strstr(buf, "\"detail\":\"redacted\""));
+    assert_null(strstr(buf, "hunter2"));
+
+    c = make_sudo(PS_SUDO_DETAIL_FULL);
+    format_sudo_json(&cfg, PS_SUDO_EV_COMMAND, &c, "abc-1", buf, sizeof(buf));
+    assert_non_null(strstr(buf, "-phunter2 db\""));
+    assert_non_null(strstr(buf, "\"detail\":\"full\""));
+}
+
+static void test_sudo_json_denied_and_forged(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    char buf[PS_SUDO_JSON_MAX];
+    ps_sudo_cmd_t c;
+    assert_int_equal(ps_parse_sudo_line("bob : user NOT in sudoers ; "
+                                        "TTY=pts/1 ; PWD=/ ; USER=root ; "
+                                        "COMMAND=/bin/sh",
+                                        PS_SUDO_DETAIL_PROGRAM, &c),
+                     0);
+    format_sudo_json(&cfg, PS_SUDO_EV_DENIED, &c, "d-1", buf, sizeof(buf));
+    assert_non_null(strstr(
+        buf, "\"category\":[\"authentication\",\"intrusion_detection\"],"
+             "\"kind\":\"alert\",\"outcome\":\"failure\",\"severity\":8"));
+    assert_non_null(strstr(buf, "},\"reason\":\"not_in_sudoers\"}}"));
+
+    assert_int_equal(ps_parse_sudo_line("alice : PWD=/x ; USER=a ; "
+                                        "COMMAND=/b ; USER=root ; "
+                                        "COMMAND=/bin/sh",
+                                        PS_SUDO_DETAIL_FULL, &c),
+                     0);
+    assert_int_equal(c.status, PS_SUDO_FORGED);
+    format_sudo_json(&cfg, PS_SUDO_EV_FORGED, &c, "f-1", buf, sizeof(buf));
+    assert_non_null(strstr(buf, "\"user\":{\"name\":\"alice\"},"));
+    assert_null(strstr(buf, "target"));
+    assert_null(strstr(buf, "executable"));
+    assert_null(strstr(buf, "command_line"));
+    assert_non_null(strstr(buf, "\"event_type\":\"SUDO_LOG_FORGED\""));
+}
+
+// The longest fields, every byte needing an escape, still give a complete
+// object within PS_SUDO_JSON_MAX.
+static void test_sudo_json_worst_case(void **state) {
+    (void)state;
+    char quotes[64];
+    memset(quotes, '"', sizeof(quotes) - 1);
+    quotes[sizeof(quotes) - 1] = '\0';
+    ps_config_t cfg;
+    make_cfg_with_labels(&cfg, quotes, quotes);
+
+    ps_sudo_cmd_t c;
+    memset(&c, 0, sizeof(c));
+    c.status = PS_SUDO_DENIED;
+    c.reason = PS_SUDO_REASON_NOT_ON_HOST;
+    c.detail = PS_SUDO_DETAIL_FULL;
+    c.truncated = 1;
+    c.secret_rules = PS_SECRET_ALL;
+    memset(c.actor, '"', sizeof(c.actor) - 1);
+    memset(c.target, '"', sizeof(c.target) - 1);
+    memset(c.tty, '"', sizeof(c.tty) - 1);
+    memset(c.cwd, '"', sizeof(c.cwd) - 1);
+    memset(c.env, '"', sizeof(c.env) - 1);
+    memset(c.program, '"', sizeof(c.program) - 1);
+    memset(c.args, '"', sizeof(c.args) - 1);
+    memset(c.hostname, '"', sizeof(c.hostname) - 1);
+    char id[PS_EVENT_ID_MAX];
+    memset(id, 'a', sizeof(id) - 1);
+    id[sizeof(id) - 1] = '\0';
+
+    char buf[PS_SUDO_JSON_MAX];
+    for (int k = 0; k < PS_SUDO_EV_COUNT; k++) {
+        format_sudo_json(&cfg, (ps_sudo_event_t)k, &c, id, buf, sizeof(buf));
+        assert_true(strlen(buf) > 0);
+        assert_int_equal(buf[strlen(buf) - 1], '}');
+        assert_non_null(strstr(buf, "\\\"\"}}"));
+        assert_non_null(strstr(buf, "\"truncated\":true"));
+    }
+    // Too small a buffer gives nothing rather than broken JSON.
+    format_sudo_json(&cfg, PS_SUDO_EV_DENIED, &c, id, buf, 2048);
+    assert_string_equal(buf, "");
+}
+
+static void test_sudo_text(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_with_labels(&cfg, "aws", NULL);
+    ps_sudo_cmd_t c = make_sudo(PS_SUDO_DETAIL_FULL);
+    char buf[2048];
+    format_sudo_text(&cfg, PS_SUDO_EV_SECRET, &c, buf, sizeof(buf));
+    assert_string_equal(buf, "[WARN]   auth.secret_on_command_line "
+                             "actor=alice target=root program=/usr/bin/mysql "
+                             "rules=secret_option host=web-01 pid=4242 "
+                             "ts=2023-11-14T22:13:20+0000 provider=aws");
+    // Chat text never carries the arguments, whatever the detail level.
+    assert_null(strstr(buf, "hunter2"));
+
+    c.status = PS_SUDO_DENIED;
+    c.reason = PS_SUDO_REASON_NOT_ALLOWED;
+    format_sudo_text(&cfg, PS_SUDO_EV_DENIED, &c, buf, sizeof(buf));
+    assert_non_null(strstr(buf, "[ALERT]  auth.sudo_denied actor=alice "
+                                "target=root reason=command_not_allowed "
+                                "program=/usr/bin/mysql host=web-01"));
+    format_sudo_text(&cfg, PS_SUDO_EV_FORGED, &c, buf, sizeof(buf));
+    assert_string_equal(buf, "[ALERT]  auth.sudo_log_forged actor=alice "
+                             "host=web-01 pid=4242 "
+                             "ts=2023-11-14T22:13:20+0000 provider=aws");
+}
+
+static void test_sudo_pretty(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_sudo_cmd_t c = make_sudo(PS_SUDO_DETAIL_FULL);
+    ps_pretty_msg_t m;
+    build_pretty_sudo(&cfg, PS_SUDO_EV_SECRET, &c, &m);
+    assert_string_equal(m.title, "Secret on the command line");
+    assert_non_null(m.note);
+    char buf[PS_CHAT_TEXT_MAX];
+    assert_int_equal(render_pretty(&m, PS_MARKUP_TELEGRAM, buf, sizeof(buf)),
+                     0);
+    assert_non_null(strstr(buf, "<b>Rules:</b> <code>secret_option</code>"));
+    assert_non_null(strstr(buf, "<b>Program:</b> <code>/usr/bin/mysql</code>"));
+    assert_null(strstr(buf, "hunter2"));
+
+    build_pretty_sudo(&cfg, PS_SUDO_EV_FORGED, &c, &m);
+    assert_string_equal(m.title, "Forged sudo log line");
+    for (int i = 0; i < m.row_count; i++)
+        assert_string_not_equal(m.rows[i].label, "Program");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_keep_fd_at_clears_cloexec_in_place),
@@ -2120,6 +2302,12 @@ int main(void) {
         cmocka_unit_test(test_format_json_labels_worst_case_not_truncated),
         cmocka_unit_test(test_pretty_event_rows),
         cmocka_unit_test(test_pretty_event_ssh_key_row),
+        cmocka_unit_test(test_sudo_json_program),
+        cmocka_unit_test(test_sudo_json_redacted_and_full),
+        cmocka_unit_test(test_sudo_json_denied_and_forged),
+        cmocka_unit_test(test_sudo_json_worst_case),
+        cmocka_unit_test(test_sudo_text),
+        cmocka_unit_test(test_sudo_pretty),
         cmocka_unit_test(test_pretty_sudo_session_rows),
         cmocka_unit_test(test_pretty_su_session_rows),
         cmocka_unit_test(test_pretty_session_titles_per_service),

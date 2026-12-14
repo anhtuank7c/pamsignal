@@ -28,6 +28,7 @@ Prefer a multi-line message on your phone? Set `message_style = pretty`.
 
 - **Logins**: successful and failed SSH logins, with source IP and auth method.
 - **Privilege changes**: `sudo`, `su` and console sessions, including who became root (`actor=`).
+- **sudo commands**: what each person ran with `sudo`, commands sudo refused, and passwords or tokens typed on a sudo command line (named by rule, the value stays on the host). You choose how much of a command leaves the host.
 - **Brute force**: repeated failures from one IP, or repeated wrong `sudo`/`su` passwords from one account.
 - **A guessed password**: a successful login right after a run of failures from the same IP. This is the alert you never want to miss.
 

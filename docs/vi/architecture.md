@@ -35,6 +35,7 @@ Các con số đi theo một sự kiện xác thực:
 | `config.c` | Bộ phân tích INI, kiểm tra hợp lệ, `trusted_sources`, reload bằng SIGHUP vào một struct tạm |
 | `journal_watch.c` | Đọc journal (mỗi file journal đang ghi một reader riêng), cổng kiểm tra lúc khởi động, vòng lặp sự kiện, kiểm tra giả mạo `_EXE`, ghi journal có cấu trúc, theo dõi brute-force và login-after-failures |
 | `utils.c` | Các bộ phân tích PAM message neo theo tiền tố, kiểm tra IP (`inet_pton`), làm sạch log |
+| `sudo_cmd.c` | Dòng lệnh của chính sudo: bộ phân tích, kiểm tra dòng giả mạo, ghép các dòng sudo đã cắt, quy tắc bí mật, các mức chi tiết |
 | `notify.c` | Lọc theo loại thông báo và cooldown, văn bản chat (compact / pretty), ECS JSON, config curl qua memfd, gửi bằng fork+exec |
 
 ### Luồng sự kiện
@@ -42,6 +43,8 @@ Các con số đi theo một sự kiện xác thực:
 [![Sequence diagram: one failed SSH password from log line to chat alert, including the brute-force and login-after-failures trackers](../diagrams/event-flow.drawio.svg)](../diagrams/event-flow.drawio.svg)
 
 Bản ghi journal luôn được ghi trước khi thử gửi bất kỳ cảnh báo nào. Entry không khớp mẫu PAM nào, hoặc có `_EXE` bị thiếu hay không phải binary đáng tin cậy, sẽ bị bỏ qua. Đáng tin cậy nghĩa là đường dẫn nằm dưới `/usr/`, `/bin/`, `/sbin/`, `/lib/`, `/lib64/` hoặc `/opt/` và có basename là `sshd`, `sshd-session`, `sudo`, `su`, `login` hoặc `systemd-logind`. Cảnh báo chat theo từng sự kiện không được gửi cho các lần sudo/su thất bại (những trường hợp này chỉ cảnh báo dưới dạng brute force) và cho các nguồn nằm trong `trusted_sources`; bộ theo dõi brute-force và login-after-failures vẫn thấy mọi sự kiện.
+
+Dòng lệnh của chính sudo (`alice : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=...`) đi theo một đường riêng qua `sudo_cmd.c`, trước các bộ phân tích PAM. sudo cắt một dòng dài hơn khoảng 960 byte thành nhiều entry, các entry sau bắt đầu bằng `(command continued)`, và riêng mảnh đầu có thể trông như một dòng hoàn chỉnh, vô hại. Vì vậy các mảnh được ghép theo từng tiến trình sudo (bốn dòng cùng lúc, mỗi dòng tối đa 16 KB), và một dòng chỉ được phân tích khi đã đủ: khi cùng tiến trình đó ghi bất cứ thứ gì khác, thường là dòng session của pam_unix, hoặc sau một giây không có mảnh nào nữa. Một mảnh đến sau khi dòng của nó đã được xử lý mà có chứa trường sẽ bị báo là `sudo_log_forged`. Lệnh bị từ chối không có dòng session, nên được báo khi một giây đó trôi qua. Một entry sudo phải đến từ một binary `sudo` tin cậy, hoặc, vì sudo thường thoát trước khi journald đọc được executable của nó, không có `_EXE` và có `_COMM` là `sudo`. Cả hai đều được đọc từ `/proc` sau khi dòng đến, nên một chương trình có thể gửi một dòng rồi exec sudo để mượn chúng; vì vậy dòng đó còn phải nêu đúng tên tài khoản của `_UID` mà kernel gắn vào, trừ khi đó là root (xem [Configuration → Lệnh sudo](configuration.md#lệnh-sudo)). sudo ghi `TTY=`, `CHROOT=` (với `-R`) và `PWD=` trước `USER=`; một dòng nêu một user và một lệnh nhưng các trường sai thứ tự đó sẽ bị báo là `sudo_log_forged`. Giới hạn tốc độ (rate limit) của journald có thể làm rơi các mảnh của một dòng bị cắt khi log dồn dập; dòng đó khi ấy được đọc từ những mảnh đã đến, nên một đợt flood canh đúng lúc với một lệnh sudo dài có thể chỉ để lại mảnh đầu trông vô hại.
 
 ### Vòng đời
 
@@ -121,10 +124,32 @@ Entry login và session dùng `PRIORITY=5` (notice). Các phát hiện do chính
 | Brute force từ xa (theo IP) | 4 (warning) | `brute_force_detected`, `authentication,intrusion_detection`, `alert`, `unknown`, `8` | `USER_NAME` (username thử gần nhất), `SOURCE_IP`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
 | Brute force cục bộ sudo/su (theo actor) | 4 (warning) | giống như trên | `USER_NAME` (actor), `USER_TARGET_NAME` (người dùng mà actor cố leo thang đến, ví dụ `root`), `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_ATTEMPTS`, `PAMSIGNAL_WINDOW_SEC` |
 | Đăng nhập sau nhiều lần thất bại | 2 (crit) | `login_after_failures`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_AUTH_METHOD`, `PAMSIGNAL_FAILURES`, `PAMSIGNAL_WINDOW_SEC` |
+| Lệnh sudo | 6 (info) | `sudo_command`, `process`, `event`, `success`, `3` | các trường sudo bên dưới |
+| sudo từ chối | 4 (warning) | `sudo_denied`, `authentication,intrusion_detection`, `alert`, `failure`, `8` | các trường sudo bên dưới |
+| Bí mật trên dòng lệnh sudo | 4 (warning) | `secret_on_command_line`, `process`, `alert`, `unknown`, `5` | các trường sudo bên dưới |
+| Dòng sudo giả mạo | 4 (warning) | `sudo_log_forged`, `process,intrusion_detection`, `alert`, `unknown`, `8` | các trường sudo bên dưới, tất cả đều rỗng trừ `USER_NAME`, `PROCESS_PID`, `PROCESS_USER_ID` và `PAMSIGNAL_SUDO_DETAIL` |
 
 Trong một phát hiện, `PROCESS_PID` là PID của lần thử đã vượt ngưỡng (hoặc của lần đăng nhập thành công), `PAMSIGNAL_ATTEMPTS` là số lần thất bại đã vượt ngưỡng, `PAMSIGNAL_FAILURES` là độ dài chuỗi thất bại trước lần đăng nhập thành công, và `PAMSIGNAL_WINDOW_SEC` là giá trị `fail_window_sec` đã cấu hình.
 
 Một entry phát hiện được ghi mỗi lần vượt ngưỡng; `alert_cooldown_sec` chỉ giãn cách các cảnh báo chat và webhook.
+
+Các sự kiện sudo mang lệnh ở mức `sudo_command_detail`, nên entry chỉ chứa những gì được phép rời khỏi host (dòng của chính sudo, với đầy đủ mọi thứ, nằm ngay cạnh trong journal). Mọi trường đều có mặt; những trường mà mức chi tiết hoặc loại sự kiện không dùng thì để rỗng:
+
+| Trường | Ví dụ | Mô tả |
+|--------|-------|-------|
+| `USER_NAME` | `alice` | Tài khoản đã gõ `sudo` |
+| `USER_TARGET_NAME` | `root` | Tài khoản dùng để chạy lệnh (`USER=`) |
+| `SERVICE_NAME` | `sudo` | Luôn là `sudo` |
+| `PROCESS_PID`, `PROCESS_USER_ID` | `12375`, `1001` | Tiến trình sudo và user đã chạy nó |
+| `PROCESS_EXECUTABLE` | `/usr/bin/mysql` | Chương trình |
+| `PAMSIGNAL_SUDO_DETAIL` | `program` | Mức chi tiết lúc ghi entry |
+| `PAMSIGNAL_SUDO_TTY` | `pts/0` | Terminal, rỗng nếu không có |
+| `PAMSIGNAL_SUDO_ARGS`, `PAMSIGNAL_SUDO_CWD`, `PAMSIGNAL_SUDO_ENV` | `-u root -p[REDACTED] shop` | Tham số, thư mục làm việc và biến; chỉ có ở mức `redacted` (đã thay bí mật) và `full` |
+| `PAMSIGNAL_SUDO_TRUNCATED` | `0` | `1` khi một trường hoặc cả dòng bị cắt |
+| `PAMSIGNAL_SUDO_REASON` | `not_in_sudoers` | Chỉ với `sudo_denied` |
+| `PAMSIGNAL_SECRET_RULES` | `secret_option` | Tên các quy tắc bí mật đã khớp, cách nhau bằng dấu phẩy |
+
+`EVENT_ID` là ID của chính entry sudo (mảnh đầu, với dòng bị cắt); entry `secret_on_command_line` thêm `-sec`. Mọi sự kiện sudo đều được ghi vào journal; `alert_cooldown_sec` giãn cách cảnh báo chat theo từng loại sự kiện, actor và chương trình.
 
 Mọi entry, dù là login, session hay phát hiện, đều có thêm các trường định danh để bên tiêu thụ bỏ được bản trùng và nhận ra entry bị mất ([ADR-0001](adr/0001-reliable-webhook-delivery.md)):
 
@@ -167,6 +192,10 @@ journalctl -t pamsignal EVENT_ACTION=brute_force_detected
 # Logins that succeeded right after a run of failures
 journalctl -t pamsignal EVENT_ACTION=login_after_failures
 
+# Commands alice ran with sudo, and the ones sudo refused
+journalctl -t pamsignal EVENT_ACTION=sudo_command USER_NAME=alice
+journalctl -t pamsignal EVENT_ACTION=sudo_denied
+
 # Events from a specific IP
 journalctl -t pamsignal SOURCE_IP=203.0.113.45
 
@@ -194,7 +223,7 @@ Ba mối quan tâm được cân bằng:
 Một relay riêng (journal subscriber bằng Python) là cách tiếp cận kiến trúc thuần khiết nhất nhưng làm đôi độ phức tạp vận hành. Fork+exec đạt được sự cô lập lỗi tương tự với zero độ phức tạp phía người dùng. Relay duy nhất PAMSignal có, [forwarder đọc journal](#forwarder-đọc-journal), là tùy chọn và chính là cùng binary đọc cùng file config; nó tồn tại vì gửi lại cho tới khi thành công cần một tiến trình được phép chờ, còn daemon thì không bao giờ được chờ.
 
 **Tại sao mỗi file journal một reader (thay vì một handle cho cả journal)?**
-Một handle `sd_journal` duy nhất gộp mọi file journal thành một dòng bằng cách so sánh entry: theo sequence number nếu cùng một chuỗi file, còn không thì theo thời gian monotonic khi boot ID trùng nhau. Một số nền tảng container (OpenVZ) giữ nguyên boot ID khi container khởi động lại trong khi monotonic clock chạy lại từ đầu, nên thời gian monotonic của hai lần chạy không so sánh được với nhau. Khi đó thứ tự gộp tự mâu thuẫn: một lần restart có thể gửi lại alert cho các lần đăng nhập cũ, và entry mới có thể bị bỏ qua nhiều ngày vì bị coi là cũ hơn vị trí đọc ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Các bản systemd mới hơn vẫn so sánh theo cách này. Vì vậy daemon chỉ mở các file mà journald đang ghi (`system.journal`, `user-<uid>.journal`), mỗi file qua một handle riêng không bao giờ so sánh entry giữa các file. File có sẵn lúc khởi động được đọc từ cuối, file xuất hiện sau đó (rotate, phiên đầu tiên của một user) được đọc từ đầu, còn file bị rotate đi thì được đọc hết rồi mới đóng. inotify trên các thư mục journal đánh thức vòng lặp, và cứ 10 giây daemon quét lại một lần để bù cho sự kiện bị lỡ. journald tạo file mới trước rồi mới ghi header, nên file nào chưa mở được lúc tên của nó vừa xuất hiện sẽ được thử lại mỗi 200 ms trong 10 giây tiếp theo. File đã archive không bao giờ được mở, nhờ vậy dung lượng journal cũng không còn tính vào bộ nhớ của service. Daemon mở tối đa 64 file cùng lúc; user journal chỉ được dùng 60 chỗ, nên `system.journal`, nơi chứa sự kiện của sshd và login, luôn có chỗ, và các user journal bị từ chối được ghi log kèm số lượng. Vì lần flush từ `/run` sang `/var` của journald ghi cùng một entry vào file thứ hai, entry đã đọc từ một file khác sẽ bị bỏ qua; chỉ entry từ binary tin cậy mới được đưa vào bước kiểm tra này.
+Một handle `sd_journal` duy nhất gộp mọi file journal thành một dòng bằng cách so sánh entry: theo sequence number nếu cùng một chuỗi file, còn không thì theo thời gian monotonic khi boot ID trùng nhau. Một số nền tảng container (OpenVZ) giữ nguyên boot ID khi container khởi động lại trong khi monotonic clock chạy lại từ đầu, nên thời gian monotonic của hai lần chạy không so sánh được với nhau. Khi đó thứ tự gộp tự mâu thuẫn: một lần restart có thể gửi lại alert cho các lần đăng nhập cũ, và entry mới có thể bị bỏ qua nhiều ngày vì bị coi là cũ hơn vị trí đọc ([#52](https://github.com/anhtuank7c/pamsignal/issues/52)). Các bản systemd mới hơn vẫn so sánh theo cách này. Vì vậy daemon chỉ mở các file mà journald đang ghi (`system.journal`, `user-<uid>.journal`), mỗi file qua một handle riêng không bao giờ so sánh entry giữa các file. File có sẵn lúc khởi động được đọc từ cuối, file xuất hiện sau đó (rotate, phiên đầu tiên của một user) được đọc từ đầu, còn file bị rotate đi thì được đọc hết rồi mới đóng. inotify trên các thư mục journal đánh thức vòng lặp, và cứ 10 giây daemon quét lại một lần để bù cho sự kiện bị lỡ. journald tạo file mới trước rồi mới ghi header, nên file nào chưa mở được lúc tên của nó vừa xuất hiện sẽ được thử lại mỗi 200 ms trong 10 giây tiếp theo. File đã archive không bao giờ được mở, nhờ vậy dung lượng journal cũng không còn tính vào bộ nhớ của service. Daemon mở tối đa 64 file cùng lúc; user journal chỉ được dùng 60 chỗ, nên `system.journal`, nơi chứa sự kiện của sshd và login, luôn có chỗ, và các user journal bị từ chối được ghi log kèm số lượng. Vì lần flush từ `/run` sang `/var` của journald ghi cùng một entry vào file thứ hai, entry đã đọc từ một file khác sẽ bị bỏ qua; chỉ entry từ binary tin cậy mới được đưa vào bước kiểm tra này, còn entry sudo không có `_EXE` thì đi qua phần so timestamp của bước đó, phần mà không ai ghi log chọn được.
 
 Cổng kiểm tra lúc khởi động loại mọi thứ được ghi trước khi daemon chạy, như một lớp phòng thủ thêm: entry của boot khác, entry có dấu thời gian monotonic trước điểm khởi động, và entry của một lần chạy trước cùng boot ID (thời gian wall-clock trừ thời gian monotonic của nó khác với lần chạy hiện tại).
 

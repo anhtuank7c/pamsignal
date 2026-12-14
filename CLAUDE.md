@@ -33,7 +33,7 @@ journalctl -t pamsignal -f
 
 ## Project Structure
 
-- `src/`: 7 C modules (main, config, init, journal_watch, notify, forward, utils)
+- `src/`: 8 C modules (main, config, init, journal_watch, notify, forward, sudo_cmd, utils)
 - `include/`: corresponding headers
 - `docs/`: architecture, configuration, alerts, development, deployment guides
 - `docs/vi/`: Vietnamese mirror of all user-facing docs (see Documentation rule)

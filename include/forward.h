@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "pam_event.h"
+#include "sudo_cmd.h"
 #include "utils.h"
 
 // The journal forwarder (`pamsignal --forward`, webhook_delivery = journal).
@@ -36,6 +37,7 @@ typedef enum {
     PS_FWD_AFTER_FAILURES, // login_after_failures
     PS_FWD_HEARTBEAT,      // heartbeat
     PS_FWD_GAP,            // delivery_gap, made by the forwarder itself
+    PS_FWD_SUDO,           // sudo_command, sudo_denied, ... (see sudo_kind)
 } ps_fwd_kind_t;
 
 // One entry to forward, rebuilt from the journal fields.
@@ -69,6 +71,10 @@ typedef struct ps_fwd_entry_s {
     const char *gap_reason;
     uint64_t gap_after_usec;
     uint64_t gap_until_usec;
+    // sudo events: which one, and the command with pid, uid, hostname,
+    // timestamp and event ID copied from ev.
+    ps_sudo_event_t sudo_kind;
+    ps_sudo_cmd_t sudo;
 } ps_fwd_entry_t;
 
 // Reads one journal field into buf. Returns 0 when the field is present and

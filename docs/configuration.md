@@ -44,6 +44,10 @@ enable_notification_type = all
 # Chat message layout: compact (default) or pretty
 message_style = compact
 
+# How much of each sudo command leaves the host: off, program (default),
+# redacted or full
+sudo_command_detail = program
+
 # Telegram
 telegram_bot_token = <bot_token>
 telegram_chat_id = <chat_id>
@@ -151,9 +155,12 @@ A bare address means that single host. The prefix length must be at least 1 (`0.
 | `session_close` | A PAM session closes |
 | `brute_force` | Either remote (IP-based) or local (sudo/su actor-based) brute-force threshold is crossed |
 | `login_after_failures` | A login succeeds from an IP with a run of recent failures (see [Login-after-failures detection](#login-after-failures-detection)) |
+| `sudo_denied` | sudo refuses a command: the user is not in sudoers, the command is not allowed, or not on this host (see [sudo commands](#sudo-commands)) |
+| `secret_on_command_line` | A password, token or key sits on a sudo command line |
+| `sudo_log_forged` | A sudo log line cannot be trusted: someone wrote text that imitates its fields |
 | `all` | Sentinel for every category above (equivalent to omitting the key) |
 
-> **Upgrading with an explicit list?** `login_after_failures` is a new category. If your config already names specific tokens (for example `login_success,brute_force`), add `login_after_failures` to keep receiving that alert in chat; with `all` or the key omitted you get it automatically.
+> **Upgrading with an explicit list?** `login_after_failures`, `sudo_denied`, `secret_on_command_line` and `sudo_log_forged` are newer categories. If your config already names specific tokens (for example `login_success,brute_force`), add them to receive those alerts; with `all` or the key omitted you get them automatically.
 
 **Scope.** This filter only gates chat dispatch (Telegram, Slack, Teams, WhatsApp, Discord, and the custom webhook in `direct` [delivery mode](#webhook-delivery); with `webhook_delivery = journal` the webhook receives every event). The local `journalctl -t pamsignal` trail records every event regardless, so the forensic log stays complete. The existing per-event suppression for sudo/su `LOGIN_FAILED` (only the brute-force alert fires) is independent and layered beneath this filter.
 
@@ -169,6 +176,49 @@ enable_notification_type = brute_force
 # Everything (default)
 enable_notification_type = all
 ```
+
+## sudo commands
+
+sudo logs every command it runs or refuses (`alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt install nginx`). PAMSignal reads that line and reports four events:
+
+| Event | When | Where it goes |
+|-------|------|---------------|
+| `sudo_command` | sudo ran a command | Journal and webhook only, never chat |
+| `sudo_denied` | sudo refused: user not in sudoers, command not allowed, or not allowed on this host | Chat, journal, webhook |
+| `secret_on_command_line` | A secret rule matched the command, the variables given to sudo, or the working directory | Chat, journal, webhook |
+| `sudo_log_forged` | The line cannot be trusted (see below) | Chat, journal, webhook |
+
+| Key | Default | Values | Description |
+|-----|---------|--------|-------------|
+| `sudo_command_detail` | `program` | `off`, `program`, `redacted`, `full` | How much of each command leaves the host |
+
+- **`off`**: no `sudo_command` events. Refusals, secrets and forged lines are still reported.
+- **`program`** (default): the program path (`/usr/bin/apt`) and the terminal. No arguments, no working directory, no variables.
+- **`redacted`**: the whole command line, the working directory and the variables, with every value a secret rule matches replaced by `[REDACTED]`.
+- **`full`**: everything sudo logged, as it is.
+
+You choose the level and are responsible for what it sends. Weigh these before raising it:
+
+- **The rules do not find every secret.** A password given as a plain argument (`htpasswd -b file alice s3cret`) or a token in a format the rules do not know passes through `redacted` unchanged. `redacted` lowers the risk; it does not remove it.
+- **The full line stays on the host anyway.** sudo writes it to the journal itself, so with `program` an investigator still reads the details on the host: `journalctl _COMM=sudo`.
+- **Chat never gets more than the program**, whatever the level. Arguments, directory and variables only ever go to the journal and the webhook.
+
+**Secret rules.** They run on every sudo line, whatever the level, and report which rule matched, never the value. `secret_on_command_line` says "alice put a password on the command line"; the password itself stays in the host's journal, where sudo wrote it.
+
+| Rule | Matches |
+|------|---------|
+| `secret_option` | `--password=x`, `--token x`, `--api-key x`, `--client-secret x` and other options named like a secret; `mysql -px`; `sshpass -p x` |
+| `secret_variable` | A variable named like a secret: `MYSQL_PWD=x`, `PGPASSWORD=x`, `AWS_SECRET_ACCESS_KEY=x`, `GITHUB_TOKEN=x` |
+| `auth_header` | `Authorization: Bearer x`, `X-API-Key: x` |
+| `url_credential` | A password in a URL: `https://user:pass@host` |
+| `user_password` | `curl -u user:pass` |
+| `known_token` | AWS access key IDs (`AKIA...`), GitHub (`ghp_...`, `github_pat_...`), GitLab (`glpat-...`), Slack (`xoxb-...`), Stripe (`sk_live_...`) |
+
+**Forged lines.** sudo does not escape ` ; ` inside the working directory, the variables or the arguments, so anyone allowed to run sudo can write text that looks like more fields. Running a command from a directory named `x ; USER=root ; COMMAND=/bin/true` makes sudo's line show two commands, and only one of them ran. sudo also splits lines longer than about 960 bytes into several journal entries (`(command continued)`), so a long enough directory name can push the real command into the next entry. PAMSignal joins the pieces before it reads the line, and reports `sudo_log_forged` instead of a command whenever a field appears more than once or out of sudo's order, or when a line longer than 16 KB could hide the command past the part it read. A legitimate command whose arguments contain ` ; USER=` or ` ; COMMAND=` is reported as forged too. Look at the line on the host before you trust either reading.
+
+**Trust.** Only lines written by a sudo binary under a system path are read (`_EXE`). sudo often exits before journald records its executable, and always does after refusing a command; such a line is accepted when its process is named `sudo`. Either way, the user ID the kernel attached to the line (`_UID`) must be the account the line names, or root: the executable and the process name are read after the line arrives, so a program could send a line and then start sudo to borrow them. Whoever wrote a line can then report only on themselves.
+
+**Limits.** sudo's default text log format only: with `Defaults log_format=json`, or with sudo logging to its own file and not syslog, there are no sudo events. A refused command is reported a second or two after sudo exits, when no further piece of its line can come. journald's rate limit can drop pieces of a long line during a burst of log traffic; the line is then read from the pieces that arrived.
 
 ## Message style
 
@@ -250,7 +300,7 @@ webhook_client_key  = /etc/pamsignal/webhook-client.key
 webhook_ca_bundle   = /etc/pamsignal/internal-ca.pem
 ```
 
-*Any of these patterns can be paired with `enable_notification_type` to narrow which event categories reach the webhook. See [Notification-type filter](#notification-type-filter) above for the full list of tokens (`login_success`, `login_failed`, `session_open`, `session_close`, `brute_force`, `login_after_failures`, `all`).*
+*Any of these patterns can be paired with `enable_notification_type` to narrow which event categories reach the webhook. See [Notification-type filter](#notification-type-filter) above for the full list of tokens (`login_success`, `login_failed`, `session_open`, `session_close`, `brute_force`, `login_after_failures`, `sudo_denied`, `secret_on_command_line`, `sudo_log_forged`, `all`).*
 
 **Validation enforced at config load:**
 
@@ -347,6 +397,7 @@ pamsignal: /etc/pamsignal/pamsignal.conf: configuration OK
   alert channels: telegram slack
   trusted sources: 2
   message style: compact
+  sudo commands: program
 ```
 
 Warnings such as `config:7: unknown key: fail_treshold` are printed too but do not change the exit status, so read the output, not only the exit code.

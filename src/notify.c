@@ -987,6 +987,169 @@ static void format_test_json(const ps_config_t *cfg, const char *host,
              timebuf, esc_host, labels_json);
 }
 
+// --- sudo events ---
+//
+// Chat text names the program only: arguments, directory and variables can
+// hold secrets, so they go to the webhook alone, and only at the detail
+// level the admin chose (sudo_command_detail).
+
+static void format_sudo_text(const ps_config_t *cfg, ps_sudo_event_t kind,
+                             const ps_sudo_cmd_t *cmd, char *buf, size_t len) {
+    char timebuf[32];
+    char context[256];
+    ps_format_timestamp(cmd->timestamp_usec, timebuf, sizeof(timebuf));
+    format_context_text(cfg, context, sizeof(context));
+
+    switch (kind) {
+    case PS_SUDO_EV_DENIED:
+        snprintf(buf, len,
+                 "[ALERT]  auth.sudo_denied actor=%s target=%s reason=%s "
+                 "program=%s host=%s pid=%d ts=%s%s",
+                 cmd->actor, cmd->target, ps_sudo_reason_str(cmd->reason),
+                 cmd->program, cmd->hostname, (int)cmd->pid, timebuf, context);
+        return;
+    case PS_SUDO_EV_SECRET: {
+        char rules[PS_SECRET_RULES_MAX];
+        ps_secret_rules_str(cmd->secret_rules, rules, sizeof(rules));
+        snprintf(buf, len,
+                 "[WARN]   auth.secret_on_command_line actor=%s target=%s "
+                 "program=%s rules=%s host=%s pid=%d ts=%s%s",
+                 cmd->actor, cmd->target, cmd->program, rules, cmd->hostname,
+                 (int)cmd->pid, timebuf, context);
+        return;
+    }
+    case PS_SUDO_EV_FORGED:
+        snprintf(buf, len,
+                 "[ALERT]  auth.sudo_log_forged actor=%s host=%s pid=%d "
+                 "ts=%s%s",
+                 cmd->actor, cmd->hostname, (int)cmd->pid, timebuf, context);
+        return;
+    case PS_SUDO_EV_COMMAND:
+    case PS_SUDO_EV_COUNT:
+        break;
+    }
+    snprintf(buf, len,
+             "[INFO]   auth.sudo_command actor=%s target=%s program=%s "
+             "host=%s pid=%d ts=%s%s",
+             cmd->actor, cmd->target, cmd->program, cmd->hostname,
+             (int)cmd->pid, timebuf, context);
+}
+
+// Appends ,"name":"<escaped value>" to the builder unless value is empty.
+static void sudo_json_str(char *buf, size_t len, size_t *pos, const char *name,
+                          const char *value) {
+    if (!value[0] || *pos >= len)
+        return;
+    char esc[2 * PS_SUDO_PROGRAM_MAX + 2 * PS_SUDO_ARGS_MAX + 16];
+    json_escape(value, esc, sizeof(esc));
+    int n = snprintf(buf + *pos, len - *pos, ",\"%s\":\"%s\"", name, esc);
+    *pos = n < 0 ? len : *pos + (size_t)n;
+}
+
+// ECS JSON for a sudo event. Fields the detail level dropped are empty in
+// cmd and left out here.
+static void format_sudo_json(const ps_config_t *cfg, ps_sudo_event_t kind,
+                             const ps_sudo_cmd_t *cmd, const char *event_id,
+                             char *buf, size_t len) {
+    const ps_sudo_event_info_t *info = ps_sudo_event_info(kind);
+    if (!buf || len == 0)
+        return;
+    buf[0] = '\0';
+    if (!info)
+        return;
+
+    char timebuf[32];
+    char esc_host[512], esc_actor[128], esc_target[128];
+    char labels_json[320];
+    char id_json[PS_EVENT_ID_MAX + 8];
+    ps_format_timestamp(cmd->timestamp_usec, timebuf, sizeof(timebuf));
+    json_escape(cmd->hostname, esc_host, sizeof(esc_host));
+    json_escape(cmd->actor, esc_actor, sizeof(esc_actor));
+    json_escape(cmd->target, esc_target, sizeof(esc_target));
+    format_labels_json(cfg, labels_json, sizeof(labels_json));
+    format_event_id_json(event_id, id_json, sizeof(id_json));
+
+    size_t pos = 0;
+    int n = snprintf(
+        buf, len,
+        "{\"@timestamp\":\"%s\","
+        "\"event\":{%s\"action\":\"%s\",\"category\":%s,"
+        "\"kind\":\"%s\",\"outcome\":\"%s\",\"severity\":%d,"
+        "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
+        "\"host\":{\"hostname\":\"%s\"},"
+        "\"user\":{\"name\":\"%s\"",
+        timebuf, id_json, info->action, info->category_json, info->kind,
+        info->outcome, info->severity, esc_host, esc_actor);
+    pos = n < 0 ? len : (size_t)n;
+    if (cmd->target[0] && pos < len) {
+        n = snprintf(buf + pos, len - pos, ",\"target\":{\"name\":\"%s\"}",
+                     esc_target);
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    if (pos < len) {
+        n = snprintf(buf + pos, len - pos,
+                     "},\"service\":{\"name\":\"sudo\"},"
+                     "\"process\":{\"pid\":%d,\"user\":{\"id\":\"%d\"}",
+                     (int)cmd->pid, (int)cmd->uid);
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    sudo_json_str(buf, len, &pos, "executable", cmd->program);
+    if (cmd->detail == PS_SUDO_DETAIL_REDACTED ||
+        cmd->detail == PS_SUDO_DETAIL_FULL) {
+        char line[PS_SUDO_PROGRAM_MAX + PS_SUDO_ARGS_MAX + 2] = "";
+        if (cmd->program[0])
+            snprintf(line, sizeof(line), "%s%s%s", cmd->program,
+                     cmd->args[0] ? " " : "", cmd->args);
+        sudo_json_str(buf, len, &pos, "command_line", line);
+        sudo_json_str(buf, len, &pos, "working_directory", cmd->cwd);
+    }
+    if (pos < len) {
+        n = snprintf(buf + pos, len - pos,
+                     "},\"pamsignal\":{\"event_type\":\"%s\","
+                     "\"sudo\":{\"detail\":\"%s\"",
+                     info->event_type, ps_sudo_detail_str(cmd->detail));
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    sudo_json_str(buf, len, &pos, "tty", cmd->tty);
+    sudo_json_str(buf, len, &pos, "env", cmd->env);
+    if (cmd->truncated && pos < len) {
+        n = snprintf(buf + pos, len - pos, ",\"truncated\":true");
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    if (pos < len) {
+        n = snprintf(buf + pos, len - pos, "}");
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    if (kind == PS_SUDO_EV_DENIED && cmd->reason != PS_SUDO_REASON_NONE)
+        sudo_json_str(buf, len, &pos, "reason",
+                      ps_sudo_reason_str(cmd->reason));
+    if (cmd->secret_rules && pos < len) {
+        // Rule names are fixed identifiers: no escaping needed.
+        char rules[PS_SECRET_RULES_MAX];
+        char arr[2 * PS_SECRET_RULES_MAX] = "";
+        size_t an = 0;
+        ps_secret_rules_str(cmd->secret_rules, rules, sizeof(rules));
+        char *save = NULL;
+        for (char *r = strtok_r(rules, ",", &save); r;
+             r = strtok_r(NULL, ",", &save)) {
+            int k = snprintf(arr + an, sizeof(arr) - an, "%s\"%s\"",
+                             an ? "," : "", r);
+            if (k < 0 || (size_t)k >= sizeof(arr) - an)
+                break;
+            an += (size_t)k;
+        }
+        n = snprintf(buf + pos, len - pos, ",\"secret_rules\":[%s]", arr);
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    if (pos < len) {
+        n = snprintf(buf + pos, len - pos, "}%s}", labels_json);
+        pos = n < 0 ? len : pos + (size_t)n;
+    }
+    // Anything cut is dropped rather than sent as broken JSON.
+    if (pos >= len)
+        buf[0] = '\0';
+}
+
 // --- Pretty messages (message_style = pretty) ---
 //
 // A pretty message is a headline plus label/value rows, rendered in each chat
@@ -1209,6 +1372,47 @@ static void build_pretty_test(const ps_config_t *cfg, const char *host,
     m->note = "This channel is working";
     pretty_add(m, "Host", "%s", host);
     pretty_add_common(m, cfg, ts);
+}
+
+static void build_pretty_sudo(const ps_config_t *cfg, ps_sudo_event_t kind,
+                              const ps_sudo_cmd_t *cmd, ps_pretty_msg_t *m) {
+    memset(m, 0, sizeof(*m));
+    switch (kind) {
+    case PS_SUDO_EV_DENIED:
+        m->emoji = "\xF0\x9F\x9A\xAB"; // no entry sign
+        m->title = "Sudo denied";
+        break;
+    case PS_SUDO_EV_SECRET:
+        m->emoji = "\xF0\x9F\x94\x90"; // closed lock with key
+        m->title = "Secret on the command line";
+        m->note = "The value stays on the host";
+        break;
+    case PS_SUDO_EV_FORGED:
+        m->emoji = "\xE2\x9A\xA0"; // warning sign
+        m->title = "Forged sudo log line";
+        m->note = "The logged command cannot be trusted";
+        break;
+    case PS_SUDO_EV_COMMAND:
+    case PS_SUDO_EV_COUNT:
+        m->emoji = "\xF0\x9F\x94\x91"; // key
+        m->title = "Sudo command";
+        break;
+    }
+    pretty_add(m, "Host", "%s", cmd->hostname);
+    pretty_add(m, "By", "%s", cmd->actor);
+    if (kind != PS_SUDO_EV_FORGED) {
+        pretty_add(m, "Run as", "%s", cmd->target);
+        pretty_add(m, "Program", "%s", cmd->program);
+    }
+    if (kind == PS_SUDO_EV_DENIED)
+        pretty_add(m, "Reason", "%s", ps_sudo_reason_str(cmd->reason));
+    if (kind == PS_SUDO_EV_SECRET) {
+        char rules[PS_SECRET_RULES_MAX];
+        ps_secret_rules_str(cmd->secret_rules, rules, sizeof(rules));
+        pretty_add(m, "Rules", "%s", rules);
+    }
+    pretty_add(m, "PID", "%d", (int)cmd->pid);
+    pretty_add_common(m, cfg, cmd->timestamp_usec);
 }
 
 // Bounded string builder. Once an append does not fit, overflow latches and
@@ -1976,6 +2180,53 @@ void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb) {
     post_alert(&cc, json);
 }
 
+static unsigned int sudo_notify_bit(ps_sudo_event_t kind) {
+    switch (kind) {
+    case PS_SUDO_EV_DENIED:
+        return PS_NOTIFY_SUDO_DENIED;
+    case PS_SUDO_EV_SECRET:
+        return PS_NOTIFY_SECRET;
+    case PS_SUDO_EV_FORGED:
+        return PS_NOTIFY_SUDO_FORGED;
+    case PS_SUDO_EV_COMMAND:
+    case PS_SUDO_EV_COUNT:
+        break;
+    }
+    return 0;
+}
+
+void ps_notify_sudo(const ps_config_t *cfg, ps_sudo_event_t kind,
+                    const ps_sudo_cmd_t *cmd, const char *event_id,
+                    int chat_allowed) {
+    if (!cfg || !cmd || !ps_sudo_event_info(kind))
+        return;
+    // sudo_command goes to the webhook only; the others to chat as well,
+    // when their notification type is on and the caller's cooldown allows.
+    unsigned int bit = sudo_notify_bit(kind);
+    if (bit != 0 && (cfg->enable_notification_type & bit) == 0)
+        return;
+    if (bit != 0 && chat_allowed) {
+        char text[2048];
+        format_sudo_text(cfg, kind, cmd, text, sizeof(text));
+        ps_pretty_msg_t pretty;
+        const ps_pretty_msg_t *pretty_ptr = NULL;
+        if (use_pretty(cfg)) {
+            build_pretty_sudo(cfg, kind, cmd, &pretty);
+            pretty_ptr = &pretty;
+        }
+        dispatch_chat(cfg, text, pretty_ptr);
+    }
+
+    if (webhook_direct(cfg)) {
+        char json[PS_SUDO_JSON_MAX];
+        format_sudo_json(cfg, kind, cmd, event_id, json, sizeof(json));
+        if (json[0] == '\0')
+            return;
+        curl_config_t cc = webhook_curl_config(cfg);
+        post_alert(&cc, json);
+    }
+}
+
 // --- Forwarder (webhook_delivery = journal) ---
 
 // Response headers kept from one POST; the rest is read and dropped.
@@ -2225,6 +2476,14 @@ int ps_format_forward_json(const ps_config_t *cfg, const ps_fwd_entry_t *e,
     case PS_FWD_GAP:
         format_gap_json(cfg, e, buf, len);
         break;
+    case PS_FWD_SUDO: {
+        // The entry was written under the config of its time; send no more
+        // than the current one allows.
+        ps_sudo_cmd_t sudo = e->sudo;
+        ps_sudo_cmd_reduce(&sudo, cfg->sudo_command_detail);
+        format_sudo_json(cfg, e->sudo_kind, &sudo, ev->event_id, buf, len);
+        break;
+    }
     case PS_FWD_SKIP:
     default:
         return -1;

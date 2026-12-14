@@ -55,9 +55,10 @@
 # --- Chat-dispatch filter ---
 # Comma-separated list of event categories that fire a chat alert.
 # Valid tokens: login_success, login_failed, session_open, session_close,
-# brute_force, login_after_failures, all (case-insensitive).
-# Default: all. An explicit list must name login_after_failures to receive
-# that alert. Filters only the chat channels and the webhook; the local
+# brute_force, login_after_failures, sudo_denied, secret_on_command_line,
+# sudo_log_forged, all (case-insensitive).
+# Default: all. An explicit list must name each of the newer categories
+# (login_after_failures and the three sudo ones) to receive those alerts. Filters only the chat channels and the webhook; the local
 # journal (journalctl -t pamsignal) still records every event.
 # Example:
 #   enable_notification_type = login_success,brute_force,login_after_failures
@@ -71,6 +72,21 @@
 # The custom webhook's JSON payload is the same in both styles.
 # Preview either style with:  sudo -u pamsignal pamsignal --test-alert
 # message_style = compact
+
+# --- sudo commands ---
+# How much of each command run with sudo leaves the host (journal and
+# webhook; chat alerts only ever name the program):
+#   off       no sudo_command events (refusals, secrets and forged lines
+#             are still reported)
+#   program   the program path and terminal only (default)
+#   redacted  the whole command line, working directory and variables, with
+#             what the secret rules match replaced by [REDACTED]
+#   full      everything sudo logged
+# Secret rules run at every level and report which rule matched, never the
+# value. They do not catch every secret: you choose the level and are
+# responsible for what it sends. sudo's full line stays in this host's
+# journal either way (journalctl _COMM=sudo).
+# sudo_command_detail = program
 
 # --- Context tags (optional) ---
 # Free text (at most 63 characters each), added to every alert so you can

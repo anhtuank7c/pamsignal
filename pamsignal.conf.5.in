@@ -147,14 +147,16 @@ always records every event; this filter only affects Telegram, Slack,
 Teams, WhatsApp, Discord and custom-webhook delivery.
 
 Valid tokens:
-.BR login_success , " " login_failed , " " session_open , " " session_close , " " brute_force , " " login_after_failures , " " all .
+.BR login_success , " " login_failed , " " session_open , " " session_close , " " brute_force , " " login_after_failures , " " sudo_denied , " " secret_on_command_line , " " sudo_log_forged , " " all .
 
 Unknown tokens, empty values and empty list elements are hard errors.
 The default (or the token
 .BR all )
 means every category. Tokens are case-insensitive. An explicit list must name
-.B login_after_failures
-to receive that alert.
+.BR login_after_failures , " " sudo_denied , " " secret_on_command_line
+and
+.B sudo_log_forged
+to receive those alerts.
 
 The existing per-event suppression for sudo/su
 .B LOGIN_FAILED
@@ -164,6 +166,53 @@ Example:
 .EX
 enable_notification_type = login_success,brute_force
 .EE
+.SH SUDO COMMANDS
+PAMSignal reads the line sudo logs for every command it runs or refuses.
+A command that ran is a
+.B sudo_command
+event, sent to the journal and the custom webhook only, never to chat. A
+refusal
+.RB ( sudo_denied ),
+a secret on the command line
+.RB ( secret_on_command_line )
+and a line that cannot be trusted
+.RB ( sudo_log_forged )
+also go to chat.
+.TP
+.B sudo_command_detail
+How much of each command leaves the host. One of:
+.RS
+.TP
+.B off
+No
+.B sudo_command
+events. Refusals, secrets and forged lines are still reported.
+.TP
+.B program
+The program path and the terminal only. This is the default.
+.TP
+.B redacted
+The whole command line, the working directory and the variables, with every
+value a secret rule matches replaced by
+.BR [REDACTED] .
+.TP
+.B full
+Everything sudo logged.
+.RE
+.IP
+Chat alerts only ever name the program. The secret rules run at every level
+and report which rule matched, never the value; they do not catch every
+secret, so the administrator chooses the level and is responsible for what
+it sends. sudo's own line, with everything, stays in the host's journal
+.RB ( journalctl\ _COMM=sudo ).
+sudo does not escape
+.B " ; "
+inside the directory, the variables or the arguments, and splits long
+lines over several journal entries; a line where a field appears twice, or
+too long to check, is reported as
+.B sudo_log_forged
+instead of a command. Only sudo's default text log format is read. Any
+other value is a hard error.
 .SH MESSAGE STYLE
 .TP
 .B message_style

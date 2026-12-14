@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "paths.h"
+#include "sudo_cmd.h"
 
 // Defaults for brute-force detection
 #define PS_DEFAULT_FAIL_THRESHOLD        5
@@ -32,10 +33,14 @@
 #define PS_NOTIFY_SESSION_CLOSE        0x08u
 #define PS_NOTIFY_BRUTE_FORCE          0x10u
 #define PS_NOTIFY_LOGIN_AFTER_FAILURES 0x20u
-#define PS_NOTIFY_ALL                                   \
-    (PS_NOTIFY_LOGIN_SUCCESS | PS_NOTIFY_LOGIN_FAILED | \
-     PS_NOTIFY_SESSION_OPEN | PS_NOTIFY_SESSION_CLOSE | \
-     PS_NOTIFY_BRUTE_FORCE | PS_NOTIFY_LOGIN_AFTER_FAILURES)
+#define PS_NOTIFY_SUDO_DENIED          0x40u
+#define PS_NOTIFY_SECRET               0x80u
+#define PS_NOTIFY_SUDO_FORGED          0x100u
+#define PS_NOTIFY_ALL                                         \
+    (PS_NOTIFY_LOGIN_SUCCESS | PS_NOTIFY_LOGIN_FAILED |       \
+     PS_NOTIFY_SESSION_OPEN | PS_NOTIFY_SESSION_CLOSE |       \
+     PS_NOTIFY_BRUTE_FORCE | PS_NOTIFY_LOGIN_AFTER_FAILURES | \
+     PS_NOTIFY_SUDO_DENIED | PS_NOTIFY_SECRET | PS_NOTIFY_SUDO_FORGED)
 
 // How chat alerts are laid out. Compact is the one-line key=value text;
 // pretty is a multi-line message with bold labels and monospace values in
@@ -112,6 +117,10 @@ typedef struct {
 
     // Chat message layout. Default PS_MESSAGE_STYLE_COMPACT.
     ps_message_style_t message_style;
+
+    // How much of each sudo command leaves the host. Default
+    // PS_SUDO_DETAIL_PROGRAM.
+    ps_sudo_detail_t sudo_command_detail;
 } ps_config_t;
 
 // Fill cfg with compiled defaults
