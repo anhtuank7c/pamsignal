@@ -46,6 +46,10 @@
 // always when the forwarder catches up or stops.
 #define PS_FWD_SAVE_INTERVAL_USEC 1000000ULL
 
+// Where journald keeps a persistent journal. libsystemd watches only the
+// journal directories that existed when the journal was opened.
+#define PS_PERSISTENT_JOURNAL_DIR "/var/log/journal"
+
 // --- Parsing ---
 
 static int parse_u64_field(ps_field_get_t get, void *ctx, const char *field,
@@ -373,6 +377,14 @@ int ps_forward_cursor_save(int dirfd, const char *cursor) {
     return 0;
 }
 
+int ps_forward_dir_appeared(const char *dir, int *present) {
+    struct stat st;
+    int now = stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    int appeared = now && !*present;
+    *present = now;
+    return appeared;
+}
+
 // --- Runtime ---
 
 typedef struct {
@@ -391,6 +403,8 @@ typedef struct {
     // Set by --diagnose-forward: report on stdout, write nothing to the
     // journal.
     int quiet;
+    // Whether PS_PERSISTENT_JOURNAL_DIR existed at the last check.
+    int persistent;
 } ps_forwarder_t;
 
 // Where position_journal() left the journal.
@@ -828,6 +842,36 @@ static int open_forward_journal(ps_forwarder_t *f, const char *dir) {
     return 0;
 }
 
+// Called when /var/log/journal appeared after the journal was opened: an
+// operator made a volatile journal persistent (mkdir /var/log/journal,
+// journalctl --flush). The open journal does not watch that directory, and
+// the flush deletes the /run files it was reading, so it would never
+// return another entry. Open it again and resume from the saved cursor,
+// as a restart does: entries the flush copied under new cursors are
+// recognised by boot ID and timestamps. Returns 0 or a negative errno.
+static int reopen_journal(ps_forwarder_t *f, int *pending) {
+    fwd_log(f, LOG_INFO,
+            "pamsignal-forward: %s appeared (persistent journal); "
+            "reopening the journal",
+            PS_PERSISTENT_JOURNAL_DIR);
+    save_cursor(f);
+    sd_journal_close(f->j);
+    f->j = NULL;
+    int r = open_forward_journal(f, NULL);
+    if (r < 0) {
+        sd_journal_print(LOG_ERR,
+                         "pamsignal-forward: cannot reopen the journal: %s",
+                         strerror(-r));
+        return r;
+    }
+    ps_fwd_entry_t gap;
+    ps_fwd_cursor_state_t cursor_state;
+    (void)position_journal(f, pending, &gap, &cursor_state);
+    if (gap.kind == PS_FWD_GAP && deliver(f, &gap, 0, 0) == 0)
+        remember(f, gap.ev.event_id);
+    return 0;
+}
+
 int ps_forward_run(void) {
     if (g_config.webhook_delivery != PS_WEBHOOK_JOURNAL ||
         !g_config.webhook_url[0]) {
@@ -870,7 +914,9 @@ int ps_forward_run(void) {
         return 1;
     }
 
+    (void)ps_forward_dir_appeared(PS_PERSISTENT_JOURNAL_DIR, &f.persistent);
     int pending = 0;
+    int status = 0;
     ps_fwd_entry_t gap;
     ps_fwd_cursor_state_t cursor_state;
     (void)position_journal(&f, &pending, &gap, &cursor_state);
@@ -903,6 +949,13 @@ int ps_forward_run(void) {
                 // Caught up: make the position durable, then wait.
                 save_cursor(&f);
                 sd_journal_wait(f.j, 1000000);
+                if (ps_forward_dir_appeared(PS_PERSISTENT_JOURNAL_DIR,
+                                            &f.persistent) &&
+                    reopen_journal(&f, &pending) < 0) {
+                    // Exit with a failure so systemd restarts the unit.
+                    status = 1;
+                    break;
+                }
                 continue;
             }
         }
@@ -929,9 +982,10 @@ int ps_forward_run(void) {
                      "pamsignal-forward: stopping (%" PRIu64
                      " delivered, %" PRIu64 " rejected)",
                      f.delivered, f.rejected);
-    sd_journal_close(f.j);
+    if (f.j)
+        sd_journal_close(f.j);
     close(f.state_fd);
-    return 0;
+    return status;
 }
 
 // --- Rehearsal (--diagnose-forward) ---

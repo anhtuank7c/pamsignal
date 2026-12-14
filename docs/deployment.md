@@ -203,6 +203,8 @@ sudo systemd-tmpfiles --create --prefix /var/log/journal
 sudo journalctl --flush
 ```
 
+The daemon and a running forwarder pick up the new directory by themselves; neither needs a restart.
+
 How long an outage the queue can bridge depends on journald's retention (`SystemMaxUse=`, `MaxRetentionSec=`, see [Keep the journal size bounded](#keep-the-journal-size-bounded)). When the entry the forwarder stopped at has been rotated away, it resumes at the oldest entry left and sends a `delivery_gap` event first ([Alerts → Reliable delivery](alerts.md#reliable-delivery-journal-mode)).
 
 ## Stop

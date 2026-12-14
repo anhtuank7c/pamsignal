@@ -5,8 +5,9 @@
 #
 # DESTRUCTIVE: installs pamsignal into /usr/local and its units into
 # /etc/systemd/system, writes /etc/pamsignal/pamsignal.conf, creates users,
-# enables sshd password logins. Run it only on a throwaway VM or a CI
-# runner, as root, after a build configured with
+# enables sshd password logins, and moves the persistent journal aside to
+# /var/log/journal.pamsignal-e2e.<pid> (case J). Run it only on a
+# throwaway VM or a CI runner, as root, after a build configured with
 #     meson setup build --prefix=/usr/local --sysconfdir=/etc \
 #         --localstatedir=/var
 # then:
@@ -175,17 +176,19 @@ fwd_log() {
         --no-pager 2>/dev/null
 }
 
-# no_duplicates LABEL: every accepted event ID is unique, and every
-# sequence number of each stream reached the receiver (accepted or not:
-# a rejected event is skipped on purpose).
+# no_duplicates LABEL [FROM_LOG FROM_ALL]: every accepted event ID is
+# unique, and every sequence number of each stream reached the receiver
+# (accepted or not: a rejected event is skipped on purpose). With FROM_LOG
+# and FROM_ALL, only the lines after those counts of rx.log and rx.all.
 no_duplicates() {
-    if python3 - "$W/rx.log" "$W/rx.all" <<'PY'; then ok "$1"; else bad "$1"; fi
+    if python3 - "$W/rx.log" "$W/rx.all" "${2:-0}" "${3:-0}" <<'PY'; then ok "$1"; else bad "$1"; fi
 import collections, json, sys
-rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+log = [l for l in open(sys.argv[1]) if l.strip()][int(sys.argv[3]):]
+rows = [json.loads(l) for l in log]
 ids = collections.Counter(r["event"]["id"] for r in rows)
 dups = {k: v for k, v in ids.items() if v > 1}
 seqs = collections.defaultdict(set)
-for line in open(sys.argv[2]):
+for line in open(sys.argv[2]).readlines()[int(sys.argv[4]):]:
     r = json.loads(line.split(" ", 1)[1])
     if "sequence" in r["event"]:
         seqs[r["pamsignal"]["stream"]].add(r["event"]["sequence"])
@@ -339,6 +342,42 @@ if wait_for 10 bash -c '[ "$(stat -c "%a %U" /var/lib/pamsignal/forward.cursor)"
 else
     bad "H: cursor file after recovery: $perm"
 fi
+
+# --- J: a volatile journal made persistent while the forwarder runs -----
+# The default on AlmaLinux and Rocky Linux 9. The persistent journal is
+# moved aside (not deleted) so journald starts volatile.
+systemctl stop pamsignal-forward.service pamsignal.service
+JSAVED=/var/log/journal.pamsignal-e2e.$$
+[ -d /var/log/journal ] && mv /var/log/journal "$JSAVED"
+systemctl restart systemd-journald.service
+rm -f /var/lib/pamsignal/forward.cursor
+# H restarted at the current boot and sent it again on purpose: check
+# duplicates from here on only.
+from_log=$(wc -l <"$W/rx.log")
+from_all=$(wc -l <"$W/rx.all")
+systemctl start pamsignal.service pamsignal-forward.service
+before=$(count login_failure)
+login_fail
+if wait_for 30 at_least login_failure $((before + 1)); then
+    ok "J: event delivered from a volatile journal"
+else
+    bad "J: no event delivered from a volatile journal"
+fi
+restarts=$(systemctl show -p NRestarts --value pamsignal-forward.service)
+# The steps in docs/deployment.md, "Persistent journal".
+mkdir -p /var/log/journal
+systemd-tmpfiles --create --prefix /var/log/journal
+journalctl --flush
+login_fail
+login_fail
+if wait_for 30 at_least login_failure $((before + 3)) &&
+    [ "$(systemctl show -p NRestarts --value pamsignal-forward.service)" = "$restarts" ]; then
+    ok "J: events after the flush delivered without a restart"
+else
+    bad "J: expected $((before + 3)) login failures without a restart, got $(count login_failure)"
+fi
+no_duplicates "J: no duplicates across the flush" "$from_log" "$from_all"
+[ -d "$JSAVED" ] && echo "  the earlier persistent journal was moved to $JSAVED"
 
 # --- I: reload to direct delivery stops the forwarder -------------------
 sed -i 's/^webhook_delivery = journal/webhook_delivery = direct/' \

@@ -101,6 +101,11 @@ int ps_forward_already_sent(const ps_cursor_info_t *saved, sd_id128_t boot_id,
 int ps_forward_cursor_load(int dirfd, char *buf, size_t size);
 int ps_forward_cursor_save(int dirfd, const char *cursor);
 
+// Whether directory dir exists now but did not at the previous call.
+// *present holds the previous answer and is updated. The forwarder uses it
+// to notice /var/log/journal appearing after it opened a volatile journal.
+int ps_forward_dir_appeared(const char *dir, int *present);
+
 // Runs the forwarder with g_config until SIGTERM / SIGINT. Returns the
 // process exit status.
 int ps_forward_run(void);
