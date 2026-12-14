@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-14
+
+Patch release: Debian and Ubuntu packaging only. The 0.9.0 `.deb` could not be installed, so the release pipeline never published 0.9.0 to the apt or dnf repository; its `.deb` files were withdrawn from the release page, and its `.rpm` files there work. An upgrade also stopped a running forwarder, and removing the package left it running. Nothing else changed: everything in 0.9.0 below reaches the repositories with this release.
+
 ### Fixed
 - [x] **The 0.9.0 `.deb` could not be installed.** Its postinst failed with `,: not found`: a comment in `debian/pamsignal.postinst` mentioned the debhelper token, and debhelper replaces that token wherever it appears, so the rest of the comment line became a command. dpkg left the package half-configured. The release workflow's install test caught it and the apt repository was not updated; the `.rpm` packages were not affected. The comment no longer names the token, and a new `maintainer-scripts` job in `ci.yml` fails when the token is not alone on its line, or not there exactly once, and runs shellcheck on the maintainer scripts, so this is caught on the pull request instead of after a release.
 - [x] **A `.deb` upgrade left a running forwarder stopped.** `dh_installsystemd --no-start` also makes debhelper stop the unit in preinst on upgrade, and the postinst's `try-restart` only restarts a unit that is running, so `pamsignal-forward.service` stayed down after an upgrade. The unit is now installed with `--no-stop-on-upgrade`, and postinst restarts it on the new binary whether it is enabled or only started.

@@ -1,3 +1,15 @@
+pamsignal (0.9.1-1) unstable; urgency=medium
+
+  * Fix: postinst failed (",: not found") because a comment named the
+    debhelper token, which debhelper substitutes anywhere.
+  * Fix: an upgrade stopped a running pamsignal-forward.service and
+    nothing started it again (now --no-stop-on-upgrade; postinst
+    restarts it on the new binary).
+  * Fix: removing the package left pamsignal-forward.service running;
+    prerm now stops it.
+
+ -- Tuan Nguyen <anhtuank7c@hotmail.com>  Mon, 14 Dec 2026 09:00:00 +0000
+
 pamsignal (0.9.0-1) unstable; urgency=medium
 
   * New: reliable webhook delivery, opt-in with webhook_delivery = journal.
