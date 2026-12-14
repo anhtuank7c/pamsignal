@@ -387,6 +387,7 @@ Every payload gets the same `labels` object when `provider` or `service_name` is
 | Content-Type | `application/json` |
 | Scheme | HTTPS only: `webhook_url` must start with `https://`, and curl runs with `--proto =https --proto-redir =https` |
 | Timeout | 10 seconds (`--max-time 10`) |
+| Retries | `webhook_delivery = direct`: up to 3 (`--retry 3 --retry-connrefused --retry-max-time 60`) after a timeout, a refused connection or HTTP 408, 429, 500, 502, 503 or 504, never after another status such as 401. No retry starts after 60 seconds, and the curl child is stopped after 80 seconds. Chat channels are retried the same way. When a 2xx answer is lost on the way back, the receiver gets the payload twice: dedupe on `event.id` |
 | Response | `webhook_delivery = direct`: not checked. Delivery is fire-and-forget, so a non-2xx status is not logged. `pamsignal --test-alert` does check it (curl `-f`) and reports each channel as `ok` or `FAILED`. `webhook_delivery = journal`: the forwarder reads the status and retries; see [Reliable delivery](#reliable-delivery-journal-mode) |
 
 **Authentication (optional):**

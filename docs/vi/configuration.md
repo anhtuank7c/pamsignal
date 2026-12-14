@@ -201,7 +201,7 @@ Chạy `sudo -u pamsignal pamsignal --test-alert` để xem kiểu đã chọn n
 
 ## Các kênh cảnh báo
 
-Chỉ cấu hình những kênh bạn sử dụng. PAMSignal gửi cảnh báo đến tất cả các kênh đã có thông tin xác thực. Cảnh báo theo kiểu fire-and-forget: một lần gửi thất bại sẽ không được thử lại và không bao giờ làm dừng việc giám sát. Ngoại lệ duy nhất là custom webhook với `webhook_delivery = journal`: mỗi sự kiện được gửi lại cho đến khi receiver nhận (xem [Cách gửi webhook](#cách-gửi-webhook)). Dùng `--test-alert` để xác nhận một kênh hoạt động.
+Chỉ cấu hình những kênh bạn sử dụng. PAMSignal gửi cảnh báo đến tất cả các kênh đã có thông tin xác thực. Cảnh báo theo kiểu fire-and-forget: curl thử lại lỗi tạm thời (timeout, kết nối bị từ chối, HTTP 408, 429, 500, 502, 503 hoặc 504) tối đa 3 lần trong 60 giây, sau đó cảnh báo bị bỏ, và một lần gửi thất bại không bao giờ làm dừng việc giám sát. Ngoại lệ duy nhất là custom webhook với `webhook_delivery = journal`: mỗi sự kiện được gửi lại cho đến khi receiver nhận (xem [Cách gửi webhook](#cách-gửi-webhook)). Dùng `--test-alert` để xác nhận một kênh hoạt động.
 
 Các value được kiểm tra khi load. `slack_webhook_url`, `teams_webhook_url`, `discord_webhook_url` và `webhook_url` phải bắt đầu bằng `https://` và không chứa khoảng trắng, dấu nháy hay ký tự đặc biệt của shell. `telegram_bot_token` phải có dạng `123456:ABC...` (các chữ số, dấu hai chấm, rồi ít nhất 20 ký tự chữ, số, `_` hoặc `-`) và cần có `telegram_chat_id` (một số, âm với group, hoặc `@channelname`). Khi `whatsapp_access_token` được đặt, `whatsapp_phone_number_id` và `whatsapp_recipient` chỉ được chứa chữ số. Một value dài hơn mức key cho phép (511 ký tự với các key URL) là lỗi, không bao giờ bị cắt ngầm, và một dòng dài hơn 1022 ký tự cũng vậy.
 

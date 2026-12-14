@@ -161,7 +161,7 @@ This sends SIGHUP: no downtime, no restart. The daemon loads the file into a tem
 
 ## Reliable webhook delivery
 
-By default the daemon posts to `webhook_url` fire-and-forget, so an event is lost when the receiver is unreachable. With `webhook_delivery = journal` a second unit, `pamsignal-forward.service`, reads the daemon's events back from the journal and retries each one until the receiver accepts it ([Configuration → Webhook delivery](configuration.md#webhook-delivery)). The packages install that unit disabled. To turn it on:
+By default the daemon posts to `webhook_url` fire-and-forget: curl retries for at most 60 seconds, so an event is lost when the receiver is unreachable for longer. With `webhook_delivery = journal` a second unit, `pamsignal-forward.service`, reads the daemon's events back from the journal and retries each one until the receiver accepts it ([Configuration → Webhook delivery](configuration.md#webhook-delivery)). The packages install that unit disabled. To turn it on:
 
 ```bash
 # 1. In /etc/pamsignal/pamsignal.conf, next to webhook_url:

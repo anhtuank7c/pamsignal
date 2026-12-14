@@ -1895,6 +1895,88 @@ static void test_notify_event_unknown_type_never_dispatches(void **state) {
     assert_int_equal(used_cooldown_slots(), 0);
 }
 
+// --- ps_curl_argv (what the curl child runs) ---
+
+static int argv_has(char **argv, const char *arg) {
+    for (int i = 0; argv[i]; i++) {
+        if (strcmp(argv[i], arg) == 0)
+            return i;
+    }
+    return -1;
+}
+
+// Fire-and-forget alerts retry transient failures within a bound.
+static void test_curl_argv_async_retries(void **state) {
+    (void)state;
+    char *argv[PS_CURL_ARGV_MAX];
+    char fdpath[] = "/dev/fd/9";
+    char body[] = "{}";
+    int argc = ps_curl_argv(argv, PS_CURL_ASYNC, fdpath, body);
+
+    assert_true(argc < PS_CURL_ARGV_MAX);
+    assert_null(argv[argc]);
+    int i = argv_has(argv, "--retry");
+    assert_true(i > 0);
+    assert_string_equal(argv[i + 1], "3");
+    i = argv_has(argv, "--retry-max-time");
+    assert_true(i > 0);
+    assert_string_equal(argv[i + 1], "60");
+    assert_true(argv_has(argv, "--retry-connrefused") > 0);
+    // Never every error: a wrong token (401, 403) must not be resent.
+    assert_int_equal(argv_has(argv, "--retry-all-errors"), -1);
+    assert_int_equal(argv_has(argv, "-f"), -1);
+    i = argv_has(argv, "--max-time");
+    assert_string_equal(argv[i + 1], "10");
+    i = argv_has(argv, "--proto");
+    assert_string_equal(argv[i + 1], "=https");
+    i = argv_has(argv, "-K");
+    assert_ptr_equal(argv[i + 1], fdpath);
+    assert_string_equal(argv[argc - 2], "-d");
+    assert_ptr_equal(argv[argc - 1], body);
+}
+
+// --test-alert reports at once and the forwarder retries on its own: no
+// curl retries in either.
+static void test_curl_argv_sync_modes_do_not_retry(void **state) {
+    (void)state;
+    char *argv[PS_CURL_ARGV_MAX];
+    char fdpath[] = "/dev/fd/9";
+    char body[] = "{}";
+
+    int argc = ps_curl_argv(argv, PS_CURL_TEST, fdpath, body);
+    assert_true(argc < PS_CURL_ARGV_MAX);
+    assert_int_equal(argv_has(argv, "--retry"), -1);
+    assert_true(argv_has(argv, "-f") > 0);
+
+    argc = ps_curl_argv(argv, PS_CURL_FORWARD, fdpath, body);
+    assert_true(argc < PS_CURL_ARGV_MAX);
+    assert_int_equal(argv_has(argv, "--retry"), -1);
+    assert_true(argv_has(argv, "-D") > 0);
+}
+
+// The lifetime cap leaves room for the last attempt curl may start just
+// before PS_CURL_RETRY_MAX_SEC, and an alarm set before execv still fires
+// in the new program and kills it.
+static void test_curl_lifetime_alarm_survives_exec(void **state) {
+    (void)state;
+    assert_true(PS_CURL_LIFETIME_SEC >=
+                PS_CURL_RETRY_MAX_SEC + PS_CURL_TIMEOUT_SEC);
+
+    pid_t pid = fork();
+    assert_true(pid >= 0);
+    if (pid == 0) {
+        signal(SIGALRM, SIG_DFL);
+        alarm(1);
+        char *args[] = {"sleep", "5", NULL};
+        execv("/bin/sleep", args);
+        _exit(127);
+    }
+    int status = 0;
+    assert_int_equal(waitpid(pid, &status, 0), pid);
+    assert_true(WIFSIGNALED(status));
+    assert_int_equal(WTERMSIG(status), SIGALRM);
+}
+
 // --- keep_fd_at (fd handed to the curl child) ---
 
 static void test_keep_fd_at_clears_cloexec_in_place(void **state) {
@@ -1925,6 +2007,9 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_keep_fd_at_clears_cloexec_in_place),
         cmocka_unit_test(test_keep_fd_at_dups_to_target),
+        cmocka_unit_test(test_curl_argv_async_retries),
+        cmocka_unit_test(test_curl_argv_sync_modes_do_not_retry),
+        cmocka_unit_test(test_curl_lifetime_alarm_survives_exec),
         // json_escape
         cmocka_unit_test(test_json_escape_plain),
         cmocka_unit_test(test_json_escape_quotes),

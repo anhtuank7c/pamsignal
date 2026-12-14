@@ -207,7 +207,9 @@ apart. Default: empty.
 Only the channels for which credentials are present are used. Multiple
 channels may be configured simultaneously; each receives an independent
 copy of every alert that passes the filter. Delivery is fire-and-forget:
-a failed delivery is not retried and does not stop monitoring.
+curl retries a transient failure (a timeout, a refused connection, HTTP
+408, 429, 500, 502, 503 or 504) up to 3 times within 60 seconds, then the
+alert is dropped. A failed delivery does not stop monitoring.
 
 .TP
 .B telegram_bot_token
