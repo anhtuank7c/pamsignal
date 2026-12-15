@@ -111,6 +111,8 @@ Mọi entry đều được ghi với `SYSLOG_IDENTIFIER=pamsignal` và một `M
 | `PAMSIGNAL_ACTOR` | `alice` | Chỉ với sự kiện session: tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó. Để trống khi trùng với `USER_NAME` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), với `session_closed`, hoặc khi pam_unix không ghi tên |
 | `PROCESS_USER_ID` | `0` | UID của tiến trình đã ghi dòng PAM |
 | `PAMSIGNAL_AUTH_METHOD` | `password` | Chỉ với sự kiện login: `password`, `publickey`, `keyboard-interactive`, hoặc `unknown` |
+| `PAMSIGNAL_SSH_KEY_TYPE` | `ED25519` | Chỉ với sự kiện login: loại key của lần đăng nhập bằng public key, theo cách sshd gọi. Rỗng với các kiểu đăng nhập khác và khi sshd không ghi key |
+| `PAMSIGNAL_SSH_KEY_FINGERPRINT` | `SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk` | Chỉ với sự kiện login: fingerprint của key đó (cũng có trong `MESSAGE` dưới dạng `key=`). Rỗng khi `PAMSIGNAL_SSH_KEY_TYPE` rỗng |
 
 Entry login và session dùng `PRIORITY=5` (notice). Các phát hiện do chính pamsignal ghi có bộ trường khác:
 

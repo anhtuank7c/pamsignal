@@ -9,6 +9,12 @@
 // such as "-laf" (see ps_event_id_from_cursor in journal_watch.c).
 #define PS_EVENT_ID_MAX 64
 
+// sshd key types are short names ("ED25519-CERT", "ECDSA-SK"). A SHA256
+// fingerprint is "SHA256:" plus 43 base64 characters, an MD5 one "MD5:"
+// plus 47; the rest is headroom for hashes OpenSSH may add.
+#define PS_SSH_KEY_TYPE_MAX 32
+#define PS_SSH_KEY_FP_MAX   128
+
 typedef enum {
     PS_EVENT_SESSION_OPEN,
     PS_EVENT_SESSION_CLOSE,
@@ -56,6 +62,14 @@ typedef struct {
     char actor[64];
     char source_ip[INET6_ADDRSTRLEN];
     int port;
+    // The key an sshd public key login used, from "Accepted publickey for
+    // USER from IP port N ssh2: TYPE FINGERPRINT": the type as sshd names
+    // it ("ED25519", "RSA-CERT") and the fingerprint ("SHA256:<base64>", or
+    // "MD5:<hex>" with FingerprintHash md5). For a certificate this is the
+    // certificate key's own fingerprint. Both empty for every other event,
+    // and when the line does not have this exact shape.
+    char ssh_key_type[PS_SSH_KEY_TYPE_MAX];
+    char ssh_key_fingerprint[PS_SSH_KEY_FP_MAX];
     pid_t pid;
     uid_t uid;
     char hostname[256];

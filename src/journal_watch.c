@@ -621,12 +621,15 @@ static void ps_log_event(const ps_pam_event_t *event) {
                         "PAMSIGNAL_STREAM=%s", ps_stream_id(),
                         "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
     } else {
+        char key[PS_SSH_KEY_FP_MAX + 8] = "";
+        if (event->ssh_key_fingerprint[0])
+            snprintf(key, sizeof(key), " key=%s", event->ssh_key_fingerprint);
         snprintf(msg, sizeof(msg),
-                 "pamsignal: %s user=%s from=%s port=%d service=%s auth=%s "
+                 "pamsignal: %s user=%s from=%s port=%d service=%s auth=%s%s "
                  "at %s",
                  ps_event_type_str(event->type), event->username,
                  event->source_ip, event->port, ps_service_str(event->service),
-                 ps_auth_method_str(event->auth_method), timebuf);
+                 ps_auth_method_str(event->auth_method), key, timebuf);
 
         sd_journal_send(
             "MESSAGE=%s", msg, "PRIORITY=%d", LOG_NOTICE,
@@ -640,9 +643,11 @@ static void ps_log_event(const ps_pam_event_t *event) {
             port_str, "SERVICE_NAME=%s", ps_service_str(event->service),
             "HOST_HOSTNAME=%s", event->hostname, "PROCESS_PID=%s", pid_str,
             "PROCESS_USER_ID=%s", uid_str, "PAMSIGNAL_AUTH_METHOD=%s",
-            ps_auth_method_str(event->auth_method), "EVENT_ID=%s",
-            event->event_id, "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s",
-            ps_stream_id(), "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
+            ps_auth_method_str(event->auth_method), "PAMSIGNAL_SSH_KEY_TYPE=%s",
+            event->ssh_key_type, "PAMSIGNAL_SSH_KEY_FINGERPRINT=%s",
+            event->ssh_key_fingerprint, "EVENT_ID=%s", event->event_id,
+            "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s", ps_stream_id(),
+            "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
     }
 }
 

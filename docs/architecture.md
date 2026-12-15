@@ -111,6 +111,8 @@ Every entry is written with `SYSLOG_IDENTIFIER=pamsignal` and a human-readable `
 | `PAMSIGNAL_ACTOR` | `alice` | Session events only: the account that logged in to the session `sudo`/`su` ran from. Empty when it equals `USER_NAME` (an SSH login), for a console login (`LOGIN`), for `session_closed`, or when pam_unix logs no name |
 | `PROCESS_USER_ID` | `0` | UID of the process that wrote the PAM line |
 | `PAMSIGNAL_AUTH_METHOD` | `password` | Login events only: `password`, `publickey`, `keyboard-interactive`, or `unknown` |
+| `PAMSIGNAL_SSH_KEY_TYPE` | `ED25519` | Login events only: the key type of a public key login, as sshd names it. Empty for other logins and when sshd did not log the key |
+| `PAMSIGNAL_SSH_KEY_FINGERPRINT` | `SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk` | Login events only: the fingerprint of that key (also in `MESSAGE` as `key=`). Empty when `PAMSIGNAL_SSH_KEY_TYPE` is |
 
 Login and session entries use `PRIORITY=5` (notice). The detections pamsignal writes itself carry a different field set:
 

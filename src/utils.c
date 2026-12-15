@@ -187,6 +187,101 @@ static int parse_login_fields(const char *p, ps_pam_event_t *event,
     return 0;
 }
 
+// Copies the run of characters at p accepted by ok() into out and returns a
+// pointer just past it, or NULL when the run is empty or does not fit (a
+// shortened fingerprint could match another key, so nothing is kept).
+static const char *copy_token(const char *p, int (*ok)(int c), char *out,
+                              size_t len) {
+    size_t n = 0;
+    while (p[n] && ok((unsigned char)p[n]))
+        n++;
+    if (n == 0 || n >= len)
+        return NULL;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return p + n;
+}
+
+static int key_type_char(int c) {
+    return isalnum(c) || c == '-';
+}
+
+static int fp_hash_char(int c) {
+    return isalnum(c);
+}
+
+// base64 (SHA256) or colon-separated hex (MD5)
+static int fp_digest_char(int c) {
+    return isalnum(c) || c == '+' || c == '/' || c == '=' || c == ':';
+}
+
+// Reads the key sshd names after a public key login:
+//   "USER from IP port N ssh2: TYPE HASH:DIGEST[ ...|, ...]"
+// OpenSSH appends " ID <key id> (serial N) CA ..." for a certificate and
+// ", <method info>" in some setups; both follow the fingerprint and are
+// ignored. The line comes from sshd for an account that authenticated, so
+// the first " from " is sshd's own (see parse_login_fields). Anything that
+// does not have this exact shape leaves both fields empty.
+static void parse_ssh_key(const char *p, ps_pam_event_t *event) {
+    const char *q = strstr(p, " from ");
+    if (!q)
+        return;
+    q = strstr(q, " port ");
+    if (!q)
+        return;
+    q += sizeof(" port ") - 1;
+    if (*q < '0' || *q > '9')
+        return;
+    while (*q >= '0' && *q <= '9')
+        q++;
+    q = skip_prefix(q, " ssh2: ");
+    if (!q)
+        return;
+
+    char type[PS_SSH_KEY_TYPE_MAX];
+    char fp[PS_SSH_KEY_FP_MAX];
+    q = copy_token(q, key_type_char, type, sizeof(type));
+    if (!q || *q != ' ')
+        return;
+
+    // "HASH:" then the digest, as one token in fp
+    const char *d = copy_token(q + 1, fp_hash_char, fp, sizeof(fp));
+    if (!d || *d != ':')
+        return;
+    size_t hash_len = (size_t)(d - (q + 1));
+    if (hash_len + 1 >= sizeof(fp))
+        return;
+    fp[hash_len] = ':';
+    d = copy_token(d + 1, fp_digest_char, fp + hash_len + 1,
+                   sizeof(fp) - hash_len - 1);
+    if (!d || (*d != '\0' && *d != ' ' && *d != ','))
+        return;
+
+    snprintf(event->ssh_key_type, sizeof(event->ssh_key_type), "%s", type);
+    snprintf(event->ssh_key_fingerprint, sizeof(event->ssh_key_fingerprint),
+             "%s", fp);
+}
+
+int ps_ssh_key_valid(const char *type, const char *fp) {
+    if (!type || !fp)
+        return 0;
+    size_t n = 0;
+    while (key_type_char((unsigned char)type[n]))
+        n++;
+    if (n == 0 || type[n] != '\0' || n >= PS_SSH_KEY_TYPE_MAX)
+        return 0;
+
+    size_t h = 0;
+    while (fp_hash_char((unsigned char)fp[h]))
+        h++;
+    if (h == 0 || fp[h] != ':')
+        return 0;
+    size_t d = h + 1;
+    while (fp_digest_char((unsigned char)fp[d]))
+        d++;
+    return d > h + 1 && fp[d] == '\0' && d < PS_SSH_KEY_FP_MAX;
+}
+
 int ps_parse_message(const char *message, ps_pam_event_t *event) {
     memset(event, 0, sizeof(*event));
     event->type = PS_EVENT_UNKNOWN;
@@ -238,13 +333,15 @@ int ps_parse_message(const char *message, ps_pam_event_t *event) {
         return PS_OK;
     }
 
-    // Accepted publickey: "Accepted publickey for USER from IP port PORT ssh2"
+    // Accepted publickey: "Accepted publickey for USER from IP port PORT
+    // ssh2: TYPE FINGERPRINT"
     p = skip_prefix(message, "Accepted publickey for ");
     if (p) {
         event->type = PS_EVENT_LOGIN_SUCCESS;
         event->auth_method = PS_AUTH_PUBLICKEY;
         event->service = PS_SERVICE_SSHD;
         parse_login_fields(p, event, 0);
+        parse_ssh_key(p, event);
         return PS_OK;
     }
 

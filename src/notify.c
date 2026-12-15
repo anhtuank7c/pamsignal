@@ -517,12 +517,17 @@ static void format_event_text(const ps_config_t *cfg,
             severity, action, event->username, actor, event->hostname,
             ps_service_str(event->service), (int)event->pid, timebuf, context);
     } else {
+        // key= (the public key's fingerprint) sits right after auth=.
+        char key[PS_SSH_KEY_FP_MAX + PS_SSH_KEY_TYPE_MAX + 24] = "";
+        if (event->ssh_key_fingerprint[0])
+            snprintf(key, sizeof(key), " key=%s key_type=%s",
+                     event->ssh_key_fingerprint, event->ssh_key_type);
         snprintf(buf, len,
                  "%s auth.%s user=%s src=%s:%d host=%s service=%s "
-                 "auth=%s pid=%d ts=%s%s",
+                 "auth=%s%s pid=%d ts=%s%s",
                  severity, action, event->username, event->source_ip,
                  event->port, event->hostname, ps_service_str(event->service),
-                 ps_auth_method_str(event->auth_method), (int)event->pid,
+                 ps_auth_method_str(event->auth_method), key, (int)event->pid,
                  timebuf, context);
     }
 }
@@ -583,6 +588,28 @@ static void format_event_id_json(const char *event_id, char *buf, size_t len) {
     memcpy(buf, head, head_len);
     memcpy(buf + head_len, event_id, n);
     memcpy(buf + head_len + n, tail, tail_len + 1);
+}
+
+// Render ",\"ssh_key\":{\"type\":...,\"fingerprint\":...}" for the
+// pamsignal object, or nothing when the event names no key. Both values were
+// checked character by character by the parser; they are escaped anyway,
+// since the forwarder fills them from journal fields.
+static void format_ssh_key_json(const ps_pam_event_t *event, char *buf,
+                                size_t len) {
+    if (!buf || len == 0)
+        return;
+    buf[0] = '\0';
+    if (!event->ssh_key_fingerprint[0])
+        return;
+    char esc_type[2 * PS_SSH_KEY_TYPE_MAX];
+    char esc_fp[2 * PS_SSH_KEY_FP_MAX];
+    json_escape(event->ssh_key_type, esc_type, sizeof(esc_type));
+    json_escape(event->ssh_key_fingerprint, esc_fp, sizeof(esc_fp));
+    int n = snprintf(buf, len,
+                     ",\"ssh_key\":{\"type\":\"%s\",\"fingerprint\":\"%s\"}",
+                     esc_type, esc_fp);
+    if (n < 0 || (size_t)n >= len)
+        buf[0] = '\0';
 }
 
 static void format_event_json(const ps_config_t *cfg,
@@ -651,6 +678,8 @@ static void format_event_json(const ps_config_t *cfg,
             ps_service_str(event->service), (int)event->pid, (int)event->uid,
             ps_event_type_str(event->type), actor_json, labels_json);
     } else {
+        char key_json[2 * (PS_SSH_KEY_FP_MAX + PS_SSH_KEY_TYPE_MAX) + 64] = "";
+        format_ssh_key_json(event, key_json, sizeof(key_json));
         snprintf(
             buf, len,
             "{\"@timestamp\":\"%s\","
@@ -663,13 +692,13 @@ static void format_event_json(const ps_config_t *cfg,
             "\"source\":{\"ip\":\"%s\",\"port\":%d},"
             "\"process\":{\"pid\":%d,\"user\":{\"id\":\"%d\"}},"
             "\"pamsignal\":{\"event_type\":\"%s\","
-            "\"auth_method\":\"%s\"}%s}",
+            "\"auth_method\":\"%s\"%s}%s}",
             timebuf, id_json, ps_event_action_str(event->type), category_array,
             ps_event_kind_str(event->type), ps_event_outcome_str(event->type),
             ps_event_severity_num(event->type), esc_host, esc_user,
             ps_service_str(event->service), event->source_ip, event->port,
             (int)event->pid, (int)event->uid, ps_event_type_str(event->type),
-            ps_auth_method_str(event->auth_method), labels_json);
+            ps_auth_method_str(event->auth_method), key_json, labels_json);
     }
 }
 
@@ -1114,6 +1143,9 @@ static void build_pretty_event(const ps_config_t *cfg,
             pretty_add(m, "Source", "%s:%d", event->source_ip, event->port);
         pretty_add(m, "Auth", "%s (%s)", ps_auth_method_str(event->auth_method),
                    ps_service_str(event->service));
+        if (event->ssh_key_fingerprint[0])
+            pretty_add(m, "Key", "%s %s", event->ssh_key_type,
+                       event->ssh_key_fingerprint);
     } else {
         pretty_add(m, "Service", "%s", ps_service_str(event->service));
     }

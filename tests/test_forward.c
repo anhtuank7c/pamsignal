@@ -758,6 +758,69 @@ static void test_json_event_has_sequence_and_stream(void **state) {
     assert_int_equal(buf[strlen(buf) - 1], '}');
 }
 
+#define FWD_FP "SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk"
+
+// A public key login keeps its key on the way through the journal; a key
+// field without its partner is dropped.
+static void test_json_ssh_key(void **state) {
+    (void)state;
+    const char *kv[] = {"EVENT_ACTION",
+                        "login_success",
+                        "EVENT_ID",
+                        EVID,
+                        "PAMSIGNAL_STREAM",
+                        STREAM,
+                        "EVENT_SEQUENCE",
+                        "42",
+                        "PAMSIGNAL_TIMESTAMP_USEC",
+                        "1774794181000000",
+                        "USER_NAME",
+                        "alice",
+                        "SOURCE_IP",
+                        "203.0.113.7",
+                        "SERVICE_NAME",
+                        "sshd",
+                        "PAMSIGNAL_AUTH_METHOD",
+                        "publickey",
+                        "PAMSIGNAL_SSH_KEY_TYPE",
+                        "ED25519",
+                        "PAMSIGNAL_SSH_KEY_FINGERPRINT",
+                        FWD_FP,
+                        NULL};
+    ps_fwd_entry_t e;
+    assert_int_equal(parse(kv, &e), PS_FWD_EVENT);
+    assert_string_equal(e.ev.ssh_key_type, "ED25519");
+    assert_string_equal(e.ev.ssh_key_fingerprint, FWD_FP);
+
+    ps_config_t cfg;
+    ps_config_defaults(&cfg);
+    char buf[4096];
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(strstr(buf, "\"auth_method\":\"publickey\","
+                                "\"ssh_key\":{\"type\":\"ED25519\","
+                                "\"fingerprint\":\"" FWD_FP "\"}}"));
+
+    // Without the type (an empty value, as the daemon writes for logins
+    // without a key) the fingerprint is not sent either.
+    kv[19] = "";
+    assert_int_equal(parse(kv, &e), PS_FWD_EVENT);
+    assert_string_equal(e.ev.ssh_key_fingerprint, "");
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_null(strstr(buf, "ssh_key"));
+
+    kv[19] = "ED25519";
+    kv[21] = "";
+    assert_int_equal(parse(kv, &e), PS_FWD_EVENT);
+    assert_string_equal(e.ev.ssh_key_type, "");
+
+    // A value the daemon's parser would not have kept is dropped too.
+    kv[21] = "SHA256:abc\"},\"x\":\"y";
+    assert_int_equal(parse(kv, &e), PS_FWD_EVENT);
+    assert_string_equal(e.ev.ssh_key_fingerprint, "");
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_null(strstr(buf, "ssh_key"));
+}
+
 static void test_json_each_kind_renders(void **state) {
     (void)state;
     ps_config_t cfg;
@@ -1058,6 +1121,7 @@ int main(void) {
         cmocka_unit_test(test_parse_skips_incomplete),
         cmocka_unit_test(test_parse_invalid_source_ip_dropped),
         cmocka_unit_test(test_json_event_has_sequence_and_stream),
+        cmocka_unit_test(test_json_ssh_key),
         cmocka_unit_test(test_json_each_kind_renders),
         cmocka_unit_test(test_json_heartbeat_backlog),
         cmocka_unit_test(test_json_gap),

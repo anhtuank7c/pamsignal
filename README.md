@@ -16,7 +16,7 @@
 PAMSignal watches the systemd journal for SSH, `sudo`, `su` and console logins, and sends an alert to Telegram, Slack, Microsoft Teams, Discord, WhatsApp or your own webhook within seconds. One small C daemon, one config file, no agents or servers to run.
 
 ```text
-[NOTICE] auth.login_success user=admin src=192.168.1.100:52341 host=web-01 service=sshd auth=publickey pid=4211 ts=2026-11-24T09:12:03+0700
+[NOTICE] auth.login_success user=admin src=192.168.1.100:52341 host=web-01 service=sshd auth=publickey key=SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk key_type=ED25519 pid=4211 ts=2026-11-24T09:12:03+0700
 [INFO]   auth.session_opened user=root actor=admin host=web-01 service=sudo pid=4250 ts=2026-11-24T09:12:40+0700
 [ALERT]  auth.brute_force_detected src=203.0.113.50 attempts=12 window=300s user=root host=web-01 pid=4377 ts=2026-11-24T09:15:02+0700
 [CRIT]   auth.login_after_failures user=root src=203.0.113.50:40122 failures=12 window=300s host=web-01 service=sshd auth=password pid=4390 ts=2026-11-24T09:15:20+0700

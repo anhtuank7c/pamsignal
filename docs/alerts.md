@@ -38,11 +38,14 @@ Severity bracket is fixed-width (8 chars) so columns align in monospace renderin
 [INFO]   auth.session_opened user=root actor=alice host=web-01 service=sudo pid=12345 ts=2026-03-29T14:23:01+0000 provider=aws service_name=web-api
 [INFO]   auth.session_closed user=root host=web-01 service=sshd pid=12346 ts=2026-03-29T14:25:10+0000 provider=aws service_name=web-api
 [NOTICE] auth.login_success user=admin src=192.168.1.100:52341 host=web-01 service=sshd auth=password pid=12345 ts=2026-03-29T14:23:01+0000
+[NOTICE] auth.login_success user=deploy src=198.51.100.7:50122 host=web-01 service=sshd auth=publickey key=SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk key_type=ED25519 pid=12349 ts=2026-03-29T14:23:05+0000
 [WARN]   auth.login_failure user=root src=203.0.113.50:39182 host=web-01 service=sshd auth=password pid=12347 ts=2026-03-29T14:23:01+0000
 [ALERT]  auth.brute_force_detected src=203.0.113.50 attempts=12 window=300s user=root host=web-01 pid=12347 ts=2026-03-29T14:23:01+0000
 [ALERT]  auth.brute_force_detected actor=alice target=root attempts=5 window=300s service=sudo host=web-01 pid=12348 ts=2026-03-29T14:23:01+0000
 [CRIT]   auth.login_after_failures user=root src=203.0.113.50:40112 failures=7 window=300s host=web-01 service=sshd auth=password pid=12360 ts=2026-03-29T14:24:10+0000
 ```
+
+On a public key login, `key=` is the fingerprint of the key sshd accepted and `key_type=` its type (`ED25519`, `RSA`, `ECDSA-SK`, `ED25519-CERT` for a certificate, ...). Several people sharing one account (`deploy`, `ubuntu`) each log in with their own key, so the fingerprint says who it was: `ssh-keygen -lf key.pub` prints the fingerprint of a public key to match it against. For a certificate it is the certificate key's own fingerprint. Both are left out when sshd's line names no key.
 
 The `actor=` / `target=` brute-force line is emitted when a local user (`alice`) repeatedly fails `sudo`/`su` authentication on the host. There is no `src=` because the attempt has no remote endpoint; ECS `user.name` carries the actor and `user.target.name` the elevation target. Per-event `auth.login_failure` alerts are **not** emitted for sudo/su. Only the brute-force aggregate fires, so a mistyped password does not page the operator. The journal entry from `pamsignal` is still written for every individual failure.
 
@@ -76,7 +79,7 @@ Discord
 
 | Headline | Event | Rows |
 |---|---|---|
-| ✅ Login success / ❌ Login failed | `login_success`, `login_failure` | Host, User, Source (remote logins only), Auth, PID, Time |
+| ✅ Login success / ❌ Login failed | `login_success`, `login_failure` | Host, User, Source (remote logins only), Auth, Key (public key logins), PID, Time |
 | 🔓 Session opened / 🔒 Session closed | `session_opened`, `session_closed` (sshd and other services) | Host, User, Actor (when known), Service, PID, Time |
 | 🔓 Console login / 🔒 Console logout | `session_opened`, `session_closed` (`login`) | Host, User, Service, PID, Time |
 | 🔑 Sudo to root (or Sudo used) / 🔒 Sudo ended | `session_opened`, `session_closed` (`sudo`) | Host, By (when known), Run as, PID, Time |
@@ -227,6 +230,16 @@ Sent as a `POST` request with `Content-Type: application/json`. Conforms to ECS 
 *(Note: The `labels` object is only included if you have defined `provider` or `service_name` in your `pamsignal.conf`)*
 
 `event.id` identifies the event. If the same event is sent twice, for example when a restart reads an old journal entry again, both copies carry the same `event.id`, so a receiver that stores it under a unique constraint can ignore the repeat. The ID is unique within one host's journal; a receiver that collects from several hosts should make the constraint `(host.hostname, event.id)`, because servers cloned from an image that already held journal files continue the same journal sequence. The ID is built from the event's position in the journal and says nothing about the event itself ([architecture](architecture.md#structured-journal-fields)).
+
+On a public key login (`pamsignal.auth_method` `publickey`), `pamsignal.ssh_key` names the key sshd accepted, so logins to a shared account such as `deploy` can be told apart by key:
+
+```json
+"pamsignal": {
+  "event_type": "LOGIN_SUCCESS",
+  "auth_method": "publickey",
+  "ssh_key": {"type": "ED25519", "fingerprint": "SHA256:Xh2V3x7Q8m0cJ9pQnTq3o4mY0c1x6l8aZr5KQyB2wGk"}
+}
+```
 
 **Session event** (no `source.*` because it's not a network event). `pamsignal.actor` is present only on `session_opened` when the actor is known (see [Chat text format](#chat-text-format)):
 
@@ -524,6 +537,8 @@ When the journal no longer holds the entry the forwarder stopped at (journald ro
 | `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Still sent in every payload |
 | `pamsignal.actor` | string | Session opened (when known) | Account that logged in to the session `sudo`/`su` ran from, usually who ran it (see the chat text format above for the `su` caveat). `user.name` stays the session's user. Absent when it equals `user.name` (an SSH login), for a console login (`LOGIN`), or when pam_unix logs no name |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive`, or `unknown` |
+| `pamsignal.ssh_key.type` | string | Login, public key, when sshd logged the key | Key type as sshd names it: `ED25519`, `RSA`, `ECDSA`, `ECDSA-SK`, `ED25519-SK`, or the same with `-CERT` for a certificate |
+| `pamsignal.ssh_key.fingerprint` | string | Same as `pamsignal.ssh_key.type` | `SHA256:` and 43 base64 characters (`MD5:` and hex with `FingerprintHash md5`), as printed by `ssh-keygen -lf` |
 | `pamsignal.attempts` | integer | Brute-force | Number of failed attempts that breached the threshold |
 | `pamsignal.failures` | integer | Login-after-failures | Length of the run of failed attempts that preceded the successful login |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Configured time window |
