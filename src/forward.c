@@ -160,6 +160,54 @@ static void common_fields(ps_field_get_t get, void *ctx, ps_pam_event_t *ev) {
         ev->source_ip[0] = '\0';
 }
 
+// A sudo event. The daemon wrote only what sudo_command_detail allowed; a
+// field the stated detail level does not carry is dropped anyway, so an
+// entry can never send more than its level.
+static ps_fwd_kind_t parse_sudo_entry(ps_field_get_t get, void *ctx,
+                                      ps_sudo_event_t kind,
+                                      ps_fwd_entry_t *out) {
+    ps_sudo_cmd_t *c = &out->sudo;
+    const ps_pam_event_t *ev = &out->ev;
+    out->sudo_kind = kind;
+    if (get(ctx, "USER_NAME", c->actor, sizeof(c->actor)) < 0 ||
+        c->actor[0] == '\0')
+        return PS_FWD_SKIP;
+    text_field(get, ctx, "USER_TARGET_NAME", c->target, sizeof(c->target));
+    text_field(get, ctx, "PROCESS_EXECUTABLE", c->program, sizeof(c->program));
+    text_field(get, ctx, "PAMSIGNAL_SUDO_TTY", c->tty, sizeof(c->tty));
+
+    char buf[PS_SECRET_RULES_MAX];
+    text_field(get, ctx, "PAMSIGNAL_SUDO_DETAIL", buf, sizeof(buf));
+    if (ps_sudo_detail_parse(buf, &c->detail) < 0 ||
+        c->detail == PS_SUDO_DETAIL_OFF)
+        c->detail = PS_SUDO_DETAIL_PROGRAM;
+    if (c->detail == PS_SUDO_DETAIL_REDACTED ||
+        c->detail == PS_SUDO_DETAIL_FULL) {
+        text_field(get, ctx, "PAMSIGNAL_SUDO_ARGS", c->args, sizeof(c->args));
+        text_field(get, ctx, "PAMSIGNAL_SUDO_CWD", c->cwd, sizeof(c->cwd));
+        text_field(get, ctx, "PAMSIGNAL_SUDO_ENV", c->env, sizeof(c->env));
+    }
+    text_field(get, ctx, "PAMSIGNAL_SUDO_TRUNCATED", buf, sizeof(buf));
+    c->truncated = strcmp(buf, "1") == 0;
+    text_field(get, ctx, "PAMSIGNAL_SUDO_REASON", buf, sizeof(buf));
+    c->reason = ps_sudo_reason_parse(buf);
+    text_field(get, ctx, "PAMSIGNAL_SECRET_RULES", buf, sizeof(buf));
+    c->secret_rules = ps_secret_rules_parse(buf) & PS_SECRET_ALL;
+    if (kind == PS_SUDO_EV_SECRET && c->secret_rules == 0)
+        return PS_FWD_SKIP;
+
+    long v;
+    if (parse_int_field(get, ctx, "PROCESS_USER_ID", 0, INT32_MAX, &v) == 0)
+        c->uid = (uid_t)v;
+    if (parse_int_field(get, ctx, "PROCESS_PID", 0, INT32_MAX, &v) == 0)
+        c->pid = (pid_t)v;
+    c->timestamp_usec = ev->timestamp_usec;
+    memcpy(c->hostname, ev->hostname, sizeof(c->hostname));
+    memcpy(c->event_id, ev->event_id, sizeof(c->event_id));
+    out->kind = PS_FWD_SUDO;
+    return out->kind;
+}
+
 ps_fwd_kind_t ps_forward_parse_entry(ps_field_get_t get, void *ctx,
                                      ps_fwd_entry_t *out) {
     memset(out, 0, sizeof(*out));
@@ -198,6 +246,10 @@ ps_fwd_kind_t ps_forward_parse_entry(ps_field_get_t get, void *ctx,
     if (parse_u64_field(get, ctx, "EVENT_SEQUENCE", &out->sequence) < 0)
         return PS_FWD_SKIP;
     out->have_sequence = 1;
+
+    ps_sudo_event_t sudo_kind;
+    if (ps_sudo_event_from_action(action, &sudo_kind) == 0)
+        return parse_sudo_entry(get, ctx, sudo_kind, out);
 
     char buf[64];
     text_field(get, ctx, "USER_NAME", ev->username, sizeof(ev->username));
@@ -605,7 +657,7 @@ static int deliver(ps_forwarder_t *f, ps_fwd_entry_t *e, int heartbeat_backlog,
                 now > entry_realtime ? (now - entry_realtime) / 1000000ULL : 0;
         }
 
-        char json[4096];
+        char json[PS_SUDO_JSON_MAX];
         if (ps_format_forward_json(&g_config, e, json, sizeof(json)) < 0) {
             sd_journal_print(LOG_WARNING,
                              "pamsignal-forward: cannot render event %s, "

@@ -6,6 +6,7 @@
 
 #include "config.h"
 #include "pam_event.h"
+#include "sudo_cmd.h"
 
 // Send alert for a PAM event (login success/fail, session open/close).
 void ps_notify_event(const ps_config_t *cfg, const ps_pam_event_t *event);
@@ -55,6 +56,19 @@ typedef struct {
 // Post a heartbeat to the custom webhook when webhook_heartbeat_post is set
 // and webhook_url is configured. Heartbeats never go to chat channels.
 void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb);
+
+// Webhook body size for a sudo event: a command line, directory and
+// variables escaped for JSON, plus the scaffolding.
+#define PS_SUDO_JSON_MAX 8192
+
+// Send a sudo event. sudo_command goes to the webhook only, never to chat.
+// sudo_denied, secret_on_command_line and sudo_log_forged also go to chat
+// when their notification type is enabled and chat_allowed is set (the
+// caller applies a per-actor cooldown). event_id is the event's ECS
+// event.id.
+void ps_notify_sudo(const ps_config_t *cfg, ps_sudo_event_t kind,
+                    const ps_sudo_cmd_t *cmd, const char *event_id,
+                    int chat_allowed);
 
 // --- Forwarder (webhook_delivery = journal) ---
 

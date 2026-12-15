@@ -58,6 +58,7 @@ void ps_config_defaults(ps_config_t *cfg) {
     cfg->alert_cooldown_sec = PS_DEFAULT_ALERT_COOLDOWN_SEC;
     cfg->webhook_heartbeat_sec = PS_DEFAULT_WEBHOOK_HEARTBEAT_SEC;
     cfg->enable_notification_type = PS_NOTIFY_ALL;
+    cfg->sudo_command_detail = PS_SUDO_DETAIL_PROGRAM;
 }
 
 // Locale-independent whitespace classifier. Avoids the ctype.h __ctype_b_loc
@@ -110,6 +111,9 @@ static int parse_notification_mask(const char *val, unsigned int *out) {
         {"session_close", PS_NOTIFY_SESSION_CLOSE},
         {"brute_force", PS_NOTIFY_BRUTE_FORCE},
         {"login_after_failures", PS_NOTIFY_LOGIN_AFTER_FAILURES},
+        {"sudo_denied", PS_NOTIFY_SUDO_DENIED},
+        {"secret_on_command_line", PS_NOTIFY_SECRET},
+        {"sudo_log_forged", PS_NOTIFY_SUDO_FORGED},
         {"all", PS_NOTIFY_ALL},
     };
 
@@ -309,7 +313,8 @@ typedef enum {
     CFG_NOTIFY_MASK,
     CFG_CIDR_LIST,
     CFG_MESSAGE_STYLE,
-    CFG_WEBHOOK_DELIVERY
+    CFG_WEBHOOK_DELIVERY,
+    CFG_SUDO_DETAIL
 } cfg_type_t;
 
 typedef struct {
@@ -337,6 +342,8 @@ typedef struct {
     { #name, CFG_MESSAGE_STYLE, offsetof(ps_config_t, name), 0, 0, 0 }
 #define CFG_DELIVERY(name) \
     { #name, CFG_WEBHOOK_DELIVERY, offsetof(ps_config_t, name), 0, 0, 0 }
+#define CFG_SUDO(name) \
+    { #name, CFG_SUDO_DETAIL, offsetof(ps_config_t, name), 0, 0, 0 }
 
 static const cfg_entry_t config_keys[] = {
     CFG_STR(telegram_bot_token),
@@ -365,6 +372,7 @@ static const cfg_entry_t config_keys[] = {
     CFG_CIDRS(trusted_sources),
     CFG_STYLE(message_style),
     CFG_DELIVERY(webhook_delivery),
+    CFG_SUDO(sudo_command_detail),
 };
 
 static const size_t config_keys_count =
@@ -819,6 +827,16 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
                             lineno, key);
                     errors++;
                 }
+            } else if (config_keys[i].type == CFG_SUDO_DETAIL) {
+                ps_sudo_detail_t *dst =
+                    (ps_sudo_detail_t *)((char *)cfg + config_keys[i].offset);
+                if (ps_sudo_detail_parse(val, dst) < 0) {
+                    cfg_log(LOG_ERR,
+                            "pamsignal: config:%d: %s must be 'off', "
+                            "'program', 'redacted' or 'full'",
+                            lineno, key);
+                    errors++;
+                }
             } else if (config_keys[i].type == CFG_CIDR_LIST) {
                 if (parse_trusted_sources(val, cfg) < 0) {
                     cfg_log(LOG_ERR,
@@ -838,7 +856,8 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
                         "pamsignal: config:%d: %s must be a comma-separated "
                         "list of login_success, login_failed, session_open, "
                         "session_close, brute_force, login_after_failures, "
-                        "or 'all'",
+                        "sudo_denied, secret_on_command_line, "
+                        "sudo_log_forged, or 'all'",
                         lineno, key);
                     errors++;
                 }
@@ -867,8 +886,8 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             "max_tracked_ips=%d alert_cooldown_sec=%d "
             "webhook_heartbeat_sec=%d webhook_heartbeat_post=%d "
             "success_after_fail_threshold=%d trusted_sources=%d "
-            "enable_notification_type=0x%02x message_style=%s "
-            "provider=%s service_name=%s",
+            "enable_notification_type=0x%03x message_style=%s "
+            "sudo_command_detail=%s provider=%s service_name=%s",
             cfg->telegram_bot_token[0] ? "on" : "off",
             cfg->slack_webhook_url[0] ? "on" : "off",
             cfg->teams_webhook_url[0] ? "on" : "off",
@@ -884,6 +903,7 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             cfg->trusted_sources_count, cfg->enable_notification_type,
             cfg->message_style == PS_MESSAGE_STYLE_PRETTY ? "pretty"
                                                           : "compact",
+            ps_sudo_detail_str(cfg->sudo_command_detail),
             cfg->provider[0] ? cfg->provider : "none",
             cfg->service_name[0] ? cfg->service_name : "none");
     return PS_OK;

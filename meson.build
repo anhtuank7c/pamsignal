@@ -88,6 +88,7 @@ srcs = [
   'src/journal_watch.c',
   'src/main.c',
   'src/notify.c',
+  'src/sudo_cmd.c',
   'src/utils.c'
 ]
 
@@ -173,9 +174,20 @@ if cmocka_dep.found()
   test('test_utils',
     executable('test_utils',
       'tests/test_utils.c',
+      'src/sudo_cmd.c',
       'src/utils.c',
       include_directories: inc,
       dependencies: [cmocka_dep, libsystemd_dep],
+    ),
+    protocol: 'exitcode',
+  )
+
+  test('test_sudo_cmd',
+    executable('test_sudo_cmd',
+      'tests/test_sudo_cmd.c',
+      'src/sudo_cmd.c',
+      include_directories: inc,
+      dependencies: [cmocka_dep],
     ),
     protocol: 'exitcode',
   )
@@ -184,6 +196,7 @@ if cmocka_dep.found()
     executable('test_config',
       'tests/test_config.c',
       'src/config.c',
+      'src/sudo_cmd.c',
       include_directories: inc,
       dependencies: [cmocka_dep, libsystemd_dep],
     ),
@@ -196,6 +209,7 @@ if cmocka_dep.found()
   test('test_notify',
     executable('test_notify',
       'tests/test_notify.c',
+      'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
       include_directories: inc,
@@ -211,6 +225,7 @@ if cmocka_dep.found()
     executable('test_journal_watch',
       'tests/test_journal_watch.c',
       'src/notify.c',
+      'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
       include_directories: inc,
@@ -225,6 +240,7 @@ if cmocka_dep.found()
       'src/forward.c',
       'src/notify.c',
       'src/init.c',
+      'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
       include_directories: inc,
@@ -240,6 +256,7 @@ if cmocka_dep.found()
   test('test_integration',
     executable('test_integration',
       'tests/test_integration.c',
+      'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
       include_directories: inc,
@@ -275,6 +292,7 @@ if not fuzz_opt.disabled()
     ]
     executable('fuzz_parse_message',
       'tests/fuzz_parse_message.c',
+      'src/sudo_cmd.c',
       'src/utils.c',
       include_directories: inc,
       c_args: fuzz_args,

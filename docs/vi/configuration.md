@@ -44,6 +44,10 @@ enable_notification_type = all
 # Chat message layout: compact (default) or pretty
 message_style = compact
 
+# How much of each sudo command leaves the host: off, program (default),
+# redacted or full
+sudo_command_detail = program
+
 # Telegram
 telegram_bot_token = <bot_token>
 telegram_chat_id = <chat_id>
@@ -151,9 +155,12 @@ Một địa chỉ đứng riêng nghĩa là đúng một host đó. Độ dài 
 | `session_close` | Một PAM session đóng lại |
 | `brute_force` | Ngưỡng brute-force từ xa (theo IP) hoặc nội bộ (theo actor sudo/su) bị vượt qua |
 | `login_after_failures` | Một lần đăng nhập thành công đến từ IP vừa có chuỗi thất bại gần đây (xem [Phát hiện đăng nhập thành công sau nhiều lần thất bại](#phát-hiện-đăng-nhập-thành-công-sau-nhiều-lần-thất-bại)) |
+| `sudo_denied` | sudo từ chối một lệnh: user không có trong sudoers, lệnh không được phép, hoặc không được phép trên host này (xem [Lệnh sudo](#lệnh-sudo)) |
+| `secret_on_command_line` | Có mật khẩu, token hoặc key nằm trên một dòng lệnh sudo |
+| `sudo_log_forged` | Một dòng log của sudo không đáng tin: ai đó đã viết chữ giả dạng các trường của nó |
 | `all` | Sentinel cho tất cả các loại ở trên (tương đương với việc bỏ qua key) |
 
-> **Nâng cấp khi đang dùng danh sách tường minh?** `login_after_failures` là một loại mới. Nếu config của bạn đã liệt kê các token cụ thể (ví dụ `login_success,brute_force`), hãy thêm `login_after_failures` để tiếp tục nhận cảnh báo này trên chat; với `all` hoặc khi bỏ qua key, bạn sẽ tự động nhận được.
+> **Nâng cấp khi đang dùng danh sách tường minh?** `login_after_failures`, `sudo_denied`, `secret_on_command_line` và `sudo_log_forged` là các loại mới hơn. Nếu config của bạn đã liệt kê các token cụ thể (ví dụ `login_success,brute_force`), hãy thêm chúng để nhận các cảnh báo này; với `all` hoặc khi bỏ qua key, bạn sẽ tự động nhận được.
 
 **Phạm vi áp dụng.** Bộ lọc này chỉ kiểm soát việc gửi cảnh báo qua chat (Telegram, Slack, Teams, WhatsApp, Discord, và custom webhook ở [chế độ gửi](#cách-gửi-webhook) `direct`; với `webhook_delivery = journal` webhook nhận mọi sự kiện). Nhật ký cục bộ qua `journalctl -t pamsignal` vẫn ghi lại mọi sự kiện bất kể cài đặt, nên log forensics luôn đầy đủ. Cơ chế chặn riêng theo từng sự kiện cho `LOGIN_FAILED` của sudo/su (chỉ cảnh báo brute-force tổng hợp mới được gửi) là độc lập và nằm bên dưới bộ lọc này.
 
@@ -169,6 +176,49 @@ enable_notification_type = brute_force
 # Tất cả (mặc định)
 enable_notification_type = all
 ```
+
+## Lệnh sudo
+
+sudo ghi log mọi lệnh nó chạy hoặc từ chối (`alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt install nginx`). PAMSignal đọc dòng đó và báo bốn loại sự kiện:
+
+| Sự kiện | Khi nào | Gửi đến đâu |
+|---------|---------|-------------|
+| `sudo_command` | sudo đã chạy một lệnh | Chỉ journal và webhook, không bao giờ lên chat |
+| `sudo_denied` | sudo từ chối: user không có trong sudoers, lệnh không được phép, hoặc không được phép trên host này | Chat, journal, webhook |
+| `secret_on_command_line` | Một quy tắc bí mật khớp với lệnh, các biến truyền cho sudo, hoặc thư mục làm việc | Chat, journal, webhook |
+| `sudo_log_forged` | Dòng log không đáng tin (xem bên dưới) | Chat, journal, webhook |
+
+| Key | Mặc định | Giá trị | Mô tả |
+|-----|----------|---------|-------|
+| `sudo_command_detail` | `program` | `off`, `program`, `redacted`, `full` | Bao nhiêu phần của mỗi lệnh được đưa ra khỏi host |
+
+- **`off`**: không có sự kiện `sudo_command`. Lệnh bị từ chối, bí mật và dòng giả mạo vẫn được báo.
+- **`program`** (mặc định): đường dẫn chương trình (`/usr/bin/apt`) và terminal. Không có tham số, không có thư mục làm việc, không có biến.
+- **`redacted`**: toàn bộ dòng lệnh, thư mục làm việc và các biến, trong đó mọi giá trị khớp quy tắc bí mật được thay bằng `[REDACTED]`.
+- **`full`**: mọi thứ sudo đã ghi, giữ nguyên.
+
+Bạn chọn mức và chịu trách nhiệm với những gì nó gửi đi. Cân nhắc những điểm sau trước khi nâng mức:
+
+- **Các quy tắc không bắt được mọi bí mật.** Mật khẩu truyền như một tham số thường (`htpasswd -b file alice s3cret`) hoặc token có định dạng mà quy tắc không biết sẽ đi qua `redacted` nguyên vẹn. `redacted` giảm rủi ro chứ không loại bỏ nó.
+- **Dù sao dòng đầy đủ vẫn nằm trên host.** sudo tự ghi nó vào journal, nên với `program` người điều tra vẫn đọc được chi tiết ngay trên host: `journalctl _COMM=sudo`.
+- **Chat không bao giờ nhận nhiều hơn tên chương trình**, bất kể mức nào. Tham số, thư mục và biến chỉ đi vào journal và webhook.
+
+**Quy tắc bí mật.** Chúng chạy trên mọi dòng sudo, bất kể mức nào, và báo quy tắc nào đã khớp, không bao giờ báo giá trị. `secret_on_command_line` nói "alice đã để mật khẩu trên dòng lệnh"; bản thân mật khẩu vẫn ở trong journal của host, nơi sudo đã ghi nó.
+
+| Quy tắc | Khớp với |
+|---------|----------|
+| `secret_option` | `--password=x`, `--token x`, `--api-key x`, `--client-secret x` và các option khác có tên giống bí mật; `mysql -px`; `sshpass -p x` |
+| `secret_variable` | Biến có tên giống bí mật: `MYSQL_PWD=x`, `PGPASSWORD=x`, `AWS_SECRET_ACCESS_KEY=x`, `GITHUB_TOKEN=x` |
+| `auth_header` | `Authorization: Bearer x`, `X-API-Key: x` |
+| `url_credential` | Mật khẩu trong URL: `https://user:pass@host` |
+| `user_password` | `curl -u user:pass` |
+| `known_token` | AWS access key ID (`AKIA...`), GitHub (`ghp_...`, `github_pat_...`), GitLab (`glpat-...`), Slack (`xoxb-...`), Stripe (`sk_live_...`) |
+
+**Dòng giả mạo.** sudo không escape ` ; ` bên trong thư mục làm việc, các biến hay tham số, nên bất kỳ ai được phép chạy sudo đều có thể viết chữ trông như có thêm trường. Chạy một lệnh từ thư mục tên `x ; USER=root ; COMMAND=/bin/true` làm dòng của sudo hiện ra hai lệnh, trong khi chỉ một lệnh thực sự chạy. sudo cũng cắt các dòng dài hơn khoảng 960 byte thành nhiều entry journal (`(command continued)`), nên một tên thư mục đủ dài có thể đẩy lệnh thật sang entry sau. PAMSignal ghép các mảnh lại trước khi đọc dòng, và báo `sudo_log_forged` thay cho một lệnh mỗi khi một trường xuất hiện nhiều hơn một lần hoặc sai thứ tự của sudo, hoặc khi một dòng dài hơn 16 KB có thể giấu lệnh ở phần chưa đọc tới. Một lệnh hợp lệ có tham số chứa ` ; USER=` hoặc ` ; COMMAND=` cũng bị báo là giả mạo. Hãy xem dòng đó trên host trước khi tin vào cách đọc nào.
+
+**Độ tin cậy.** Chỉ đọc các dòng do một binary sudo nằm dưới đường dẫn hệ thống ghi ra (`_EXE`). sudo thường thoát trước khi journald ghi nhận executable của nó, và luôn như vậy sau khi từ chối một lệnh; một dòng như thế được chấp nhận khi tiến trình của nó tên là `sudo`. Trong cả hai trường hợp, user ID mà kernel gắn vào dòng (`_UID`) phải đúng là tài khoản dòng đó nêu tên, hoặc là root: executable và tên tiến trình được đọc sau khi dòng đến, nên một chương trình có thể gửi một dòng rồi khởi chạy sudo để mượn chúng. Khi đó người viết ra một dòng chỉ có thể báo về chính mình.
+
+**Giới hạn.** Chỉ hỗ trợ định dạng log text mặc định của sudo: với `Defaults log_format=json`, hoặc khi sudo ghi log vào file riêng thay vì syslog, sẽ không có sự kiện sudo nào. Một lệnh bị từ chối được báo sau khi sudo thoát một hai giây, khi không thể còn mảnh nào của dòng đó đến nữa. Giới hạn tốc độ (rate limit) của journald có thể làm rơi các mảnh của một dòng dài khi log dồn dập; dòng đó khi ấy được đọc từ những mảnh đã đến.
 
 ## Kiểu hiển thị tin nhắn
 
@@ -250,7 +300,7 @@ webhook_client_key  = /etc/pamsignal/webhook-client.key
 webhook_ca_bundle   = /etc/pamsignal/internal-ca.pem
 ```
 
-*Bất kỳ pattern nào trong số này đều có thể kết hợp với `enable_notification_type` để thu hẹp loại sự kiện nào được gửi đến webhook. Xem [Bộ lọc loại thông báo](#bộ-lọc-loại-thông-báo) ở trên để biết danh sách đầy đủ các token (`login_success`, `login_failed`, `session_open`, `session_close`, `brute_force`, `login_after_failures`, `all`).*
+*Bất kỳ pattern nào trong số này đều có thể kết hợp với `enable_notification_type` để thu hẹp loại sự kiện nào được gửi đến webhook. Xem [Bộ lọc loại thông báo](#bộ-lọc-loại-thông-báo) ở trên để biết danh sách đầy đủ các token (`login_success`, `login_failed`, `session_open`, `session_close`, `brute_force`, `login_after_failures`, `sudo_denied`, `secret_on_command_line`, `sudo_log_forged`, `all`).*
 
 **Các kiểm tra xác thực được thực thi khi load config:**
 
@@ -347,6 +397,7 @@ pamsignal: /etc/pamsignal/pamsignal.conf: configuration OK
   alert channels: telegram slack
   trusted sources: 2
   message style: compact
+  sudo commands: program
 ```
 
 Các cảnh báo như `config:7: unknown key: fail_treshold` cũng được in ra nhưng không làm thay đổi mã thoát, nên hãy đọc output chứ đừng chỉ nhìn mã thoát.

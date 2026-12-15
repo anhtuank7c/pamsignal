@@ -43,6 +43,9 @@ Severity bracket is fixed-width (8 chars) so columns align in monospace renderin
 [ALERT]  auth.brute_force_detected src=203.0.113.50 attempts=12 window=300s user=root host=web-01 pid=12347 ts=2026-03-29T14:23:01+0000
 [ALERT]  auth.brute_force_detected actor=alice target=root attempts=5 window=300s service=sudo host=web-01 pid=12348 ts=2026-03-29T14:23:01+0000
 [CRIT]   auth.login_after_failures user=root src=203.0.113.50:40112 failures=7 window=300s host=web-01 service=sshd auth=password pid=12360 ts=2026-03-29T14:24:10+0000
+[ALERT]  auth.sudo_denied actor=bob target=root reason=not_in_sudoers program=/bin/bash host=web-01 pid=12371 ts=2026-03-29T14:25:02+0000
+[WARN]   auth.secret_on_command_line actor=alice target=root program=/usr/bin/mysql rules=secret_option host=web-01 pid=12375 ts=2026-03-29T14:25:40+0000
+[ALERT]  auth.sudo_log_forged actor=alice host=web-01 pid=12380 ts=2026-03-29T14:26:13+0000
 ```
 
 On a public key login, `key=` is the fingerprint of the key sshd accepted and `key_type=` its type (`ED25519`, `RSA`, `ECDSA-SK`, `ED25519-CERT` for a certificate, ...). Several people sharing one account (`deploy`, `ubuntu`) each log in with their own key, so the fingerprint says who it was: `ssh-keygen -lf key.pub` prints the fingerprint of a public key to match it against. For a certificate it is the certificate key's own fingerprint. Both are left out when sshd's line names no key.
@@ -50,6 +53,8 @@ On a public key login, `key=` is the fingerprint of the key sshd accepted and `k
 The `actor=` / `target=` brute-force line is emitted when a local user (`alice`) repeatedly fails `sudo`/`su` authentication on the host. There is no `src=` because the attempt has no remote endpoint; ECS `user.name` carries the actor and `user.target.name` the elevation target. Per-event `auth.login_failure` alerts are **not** emitted for sudo/su. Only the brute-force aggregate fires, so a mistyped password does not page the operator. The journal entry from `pamsignal` is still written for every individual failure.
 
 The `[CRIT]` line is the login-after-failures alert: a login **succeeded** from an IP that had just failed `failures` times, which is what a guessed password looks like. It is sent in addition to the normal `auth.login_success` line, and fires even for `trusted_sources`; repeats for the same IP are spaced by `alert_cooldown_sec`. See [Configuration → Login-after-failures detection](./configuration.md#login-after-failures-detection).
+
+The last three lines come from sudo's own log line, not from PAM (see [Configuration → sudo commands](./configuration.md#sudo-commands)). `actor=` is the account that typed `sudo`, `target=` the account it ran as, and `program=` the program only: chat text never carries arguments, the working directory or variables, whatever `sudo_command_detail` says. `reason=` is `not_in_sudoers`, `command_not_allowed` or `not_allowed_on_host`. `rules=` names the secret rules that matched, never the value. `sudo_log_forged` carries only the actor, since nothing else on the line can be trusted. A command sudo ran (`sudo_command`) goes to the journal and the webhook only.
 
 *(Note: Custom context tags like `provider=aws service_name=web-api` will be appended automatically if configured in `pamsignal.conf`)*
 
@@ -87,6 +92,9 @@ Discord
 | 🚨 Brute force detected | `brute_force_detected` (remote) | Host, Source, User, Attempts, Time |
 | 🚨 Brute force detected (local) | `brute_force_detected` (sudo/su) | Host, Actor, Target, Service, Attempts, Time |
 | 🔥 Login after failed attempts | `login_after_failures` | Host, User, Source, Failures, Auth, PID, Time |
+| 🚫 Sudo denied | `sudo_denied` | Host, By, Run as, Program, Reason, PID, Time |
+| 🔐 Secret on the command line | `secret_on_command_line` | Host, By, Run as, Program, Rules, PID, Time |
+| ⚠ Forged sudo log line | `sudo_log_forged` | Host, By, PID, Time |
 | 🔔 PAMSignal test alert | `pamsignal --test-alert` | Host, Time |
 
 A `sudo` or `su` session is not a login: someone already on the host is acting as another account, so its headline says that instead of "Session opened". "Sudo to root" and "Switched to root" are used when the target is `root`, "Sudo used" and "User switched" for any other account. **By** / **From** is the actor (see the `actor=` notes above) and **Run as** / **Switched to** is the session user. The closing alert of a plain `sudo <command>` arrives right after the command finishes; for `su -`, `sudo -i` or `sudo su` it marks the moment the root shell was left. Only the pretty style changes: the compact line, the event names and the webhook JSON stay the same for every service.
@@ -318,6 +326,41 @@ On a public key login (`pamsignal.auth_method` `publickey`), `pamsignal.ssh_key`
 }
 ```
 
+**sudo command** (`sudo_command`, here with `sudo_command_detail = redacted`): `user.name` is the account that typed `sudo`, `user.target.name` the account it ran as, `process.pid` and `process.user.id` the sudo process and its user. At the default `program` level `process.command_line`, `process.working_directory` and `pamsignal.sudo.env` are absent and only `process.executable` names the command. `pamsignal.secret_rules` lists the rules that matched, also at `program`:
+
+```json
+{
+  "@timestamp": "2026-03-29T14:25:40+0000",
+  "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f60",
+    "action": "sudo_command",
+    "category": ["process"],
+    "kind": "event",
+    "outcome": "success",
+    "severity": 3,
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "user": {"name": "alice", "target": {"name": "root"}},
+  "service": {"name": "sudo"},
+  "process": {
+    "pid": 12375,
+    "user": {"id": "1001"},
+    "executable": "/usr/bin/mysql",
+    "command_line": "/usr/bin/mysql -u root -p[REDACTED] shop",
+    "working_directory": "/home/alice"
+  },
+  "pamsignal": {
+    "event_type": "SUDO_COMMAND",
+    "sudo": {"detail": "redacted", "tty": "pts/0"},
+    "secret_rules": ["secret_option"]
+  }
+}
+```
+
+The same line also gives a `secret_on_command_line` event (`event.kind=alert`, severity 5, `event.id` ending in `-sec`) with the same fields. `sudo_denied` adds `pamsignal.reason` and has `event.outcome=failure`, severity 8. `sudo_log_forged` has only `user.name`, `process.pid`, `process.user.id` and `pamsignal.sudo.detail`. When a field was longer than PAMSignal keeps (1024 bytes of arguments, 256 of directory or variables) or the line was longer than 16 KB, `pamsignal.sudo.truncated` is `true`.
+
 **Login after failures**: a remote login that succeeded right after a run of failures, `event.kind=alert`, `event.outcome=success`, severity 9. No `process.user.id`:
 
 ```json
@@ -459,6 +502,10 @@ mTLS combines additively with `webhook_auth_header`. Operators with receivers li
 | `login_failure` (sudo/su) | `LOGIN_FAILED` | Failed sudo/su attempt, **journal-only** (no per-event chat alert; tracked toward the brute-force threshold) | 5 (warning) | `login_failed` (suppression is independent and still applies) |
 | `brute_force_detected` | `BRUTE_FORCE_DETECTED` | Failed attempts from one IP **or** from one local actor (sudo/su) exceeded the threshold within the window | 8 (alert) | `brute_force` |
 | `login_after_failures` | `LOGIN_AFTER_FAILURES` | A login succeeds from an IP with at least `success_after_fail_threshold` recent failures: a likely guessed password | 9 (critical) | `login_after_failures` |
+| `sudo_command` | `SUDO_COMMAND` | sudo ran a command. **Webhook only**, never chat; none with `sudo_command_detail = off` | 3 (info) | none (not a chat alert) |
+| `sudo_denied` | `SUDO_DENIED` | sudo refused a command | 8 (alert) | `sudo_denied` |
+| `secret_on_command_line` | `SECRET_ON_COMMAND_LINE` | A secret rule matched a sudo command line | 5 (warning) | `secret_on_command_line` |
+| `sudo_log_forged` | `SUDO_LOG_FORGED` | A sudo log line cannot be trusted: a field appears twice | 8 (alert) | `sudo_log_forged` |
 
 The last column is the token to list in `enable_notification_type` to receive that category as a chat alert. The default (`all`, or the key omitted) enables every category. The filter gates chat dispatch and, in the default `direct` delivery mode, the custom webhook; `journalctl -t pamsignal` records every event regardless. With `webhook_delivery = journal` the webhook receives every event in this table, including the sudo/su failures that never alert in chat. See [Configuration → Notification-type filter](./configuration.md#notification-type-filter) for the full reference.
 
@@ -517,23 +564,26 @@ When the journal no longer holds the entry the forwarder stopped at (journald ro
 | Path | Type | Present in | Description |
 |---|---|---|---|
 | `@timestamp` | string | All | ISO 8601 with timezone offset |
-| `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force) or `-laf` (login after failures). Matches the `EVENT_ID` journal field |
+| `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force) or `-laf` (login after failures), `secret_on_command_line` in `-sec`. Matches the `EVENT_ID` journal field |
 | `event.sequence` | integer | Journal mode: all except heartbeat and `delivery_gap` | Number of the event in its stream (`pamsignal.stream`), from 1. Matches the `EVENT_SEQUENCE` journal field |
 | `event.action` | string | All | One of the values in the table above, `test_alert`, `heartbeat`, or `delivery_gap` |
-| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat and `delivery_gap` only `"process"` |
-| `event.kind` | string | All | `"event"` for observations and the test alert, `"alert"` for brute-force and login-after-failures, `"state"` for the heartbeat and `delivery_gap` |
+| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat and `delivery_gap` only `"process"`. sudo events: `["process"]` for `sudo_command` and `secret_on_command_line`, `["authentication","intrusion_detection"]` for `sudo_denied`, `["process","intrusion_detection"]` for `sudo_log_forged` |
+| `event.kind` | string | All | `"event"` for observations, `sudo_command` and the test alert, `"alert"` for brute-force, login-after-failures and the other sudo events, `"state"` for the heartbeat and `delivery_gap` |
 | `event.outcome` | string | All except heartbeat and `delivery_gap` | `"success"`, `"failure"`, or `"unknown"` (brute-force) |
 | `event.severity` | integer | All except heartbeat and `delivery_gap` | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | All | Always `"pamsignal"` |
 | `event.dataset` | string | All | Always `"pamsignal.events"` |
 | `host.hostname` | string | All | Server hostname |
 | `user.name` | string | All except test alert, heartbeat and `delivery_gap` | Username from the PAM message; for local brute-force, the actor |
-| `user.target.name` | string | Local brute-force | The account the actor tried to become |
-| `service.name` | string | Login, session, local brute-force, login-after-failures | PAM service: `sshd`, `sudo`, `su`, `login`, `other` |
+| `user.target.name` | string | Local brute-force, sudo events except `sudo_log_forged` | The account the actor tried to become, or the account sudo ran the command as |
+| `service.name` | string | Login, session, local brute-force, login-after-failures, sudo events | PAM service: `sshd`, `sudo`, `su`, `login`, `other`; always `sudo` for sudo events |
 | `source.ip` | string | Login + remote brute-force + login-after-failures | Remote IP (validated via `inet_pton`); empty string when the log line had none (e.g. a local `login` failure) |
 | `source.port` | integer | Login + Login-after-failures | Remote port (0 when unknown) |
 | `process.pid` | integer | All except test alert, heartbeat and `delivery_gap` | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
-| `process.user.id` | string | Login/Session | UID of the PAM-handled process |
+| `process.user.id` | string | Login, session, sudo events | UID of the PAM-handled process; for sudo events, the user who ran sudo |
+| `process.executable` | string | sudo events except `sudo_log_forged` | The program sudo ran or refused, as sudo resolved it (`/usr/bin/apt`) |
+| `process.command_line` | string | sudo events, `sudo_command_detail` `redacted` or `full` | The program and its arguments, with matched secrets replaced by `[REDACTED]` at `redacted` |
+| `process.working_directory` | string | Same as `process.command_line` | sudo's `PWD=` |
 | `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Still sent in every payload |
 | `pamsignal.actor` | string | Session opened (when known) | Account that logged in to the session `sudo`/`su` ran from, usually who ran it (see the chat text format above for the `su` caveat). `user.name` stays the session's user. Absent when it equals `user.name` (an SSH login), for a console login (`LOGIN`), or when pam_unix logs no name |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive`, or `unknown` |
@@ -548,7 +598,12 @@ When the journal no longer holds the entry the forwarder stopped at (journald ro
 | `pamsignal.heartbeat_sec` | integer | Heartbeat | Interval in force, so the receiver knows when to expect the next heartbeat |
 | `pamsignal.forwarder.backlog` | integer | Heartbeat, journal mode | Entries waiting behind this heartbeat when it was sent, counted up to 10000 |
 | `pamsignal.forwarder.oldest_age_sec` | integer | Heartbeat, journal mode | Seconds since this heartbeat was written; how far behind the forwarder is |
-| `pamsignal.reason` | string | `delivery_gap` | `cursor_vacuumed` or `cursor_unreadable` |
+| `pamsignal.reason` | string | `delivery_gap`, `sudo_denied` | `delivery_gap`: `cursor_vacuumed` or `cursor_unreadable`. `sudo_denied`: `not_in_sudoers`, `command_not_allowed` or `not_allowed_on_host` |
+| `pamsignal.sudo.detail` | string | sudo events | The `sudo_command_detail` level the event was written at (`off` is sent as `program`) |
+| `pamsignal.sudo.tty` | string | sudo events, when sudo logged one | Terminal (`pts/0`); absent for sudo run without one (cron, `ssh host sudo ...`) |
+| `pamsignal.sudo.env` | string | Same as `process.command_line`, when variables were given | Variables given on the sudo command line (`sudo VAR=value cmd`) |
+| `pamsignal.sudo.truncated` | boolean | sudo events, when something was cut | `true` when a field was longer than PAMSignal keeps, or the line longer than 16 KB |
+| `pamsignal.secret_rules` | array&lt;string&gt; | sudo events, when a rule matched | Names of the secret rules that matched (`secret_option`, `secret_variable`, `auth_header`, `url_credential`, `user_password`, `known_token`); never the value |
 | `pamsignal.after` | string | `delivery_gap`, when known | ISO 8601 time of the last delivered entry |
 | `pamsignal.until` | string | `delivery_gap`, when known | ISO 8601 time of the oldest entry still in the journal |
 | `labels.provider` | string | All, when set | The `provider` config value |

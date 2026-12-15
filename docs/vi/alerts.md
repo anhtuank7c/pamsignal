@@ -43,6 +43,9 @@ Dấu ngoặc severity có độ rộng cố định (8 ký tự) để các c�
 [ALERT]  auth.brute_force_detected src=203.0.113.50 attempts=12 window=300s user=root host=web-01 pid=12347 ts=2026-03-29T14:23:01+0000
 [ALERT]  auth.brute_force_detected actor=alice target=root attempts=5 window=300s service=sudo host=web-01 pid=12348 ts=2026-03-29T14:23:01+0000
 [CRIT]   auth.login_after_failures user=root src=203.0.113.50:40112 failures=7 window=300s host=web-01 service=sshd auth=password pid=12360 ts=2026-03-29T14:24:10+0000
+[ALERT]  auth.sudo_denied actor=bob target=root reason=not_in_sudoers program=/bin/bash host=web-01 pid=12371 ts=2026-03-29T14:25:02+0000
+[WARN]   auth.secret_on_command_line actor=alice target=root program=/usr/bin/mysql rules=secret_option host=web-01 pid=12375 ts=2026-03-29T14:25:40+0000
+[ALERT]  auth.sudo_log_forged actor=alice host=web-01 pid=12380 ts=2026-03-29T14:26:13+0000
 ```
 
 Với đăng nhập bằng public key, `key=` là fingerprint của key mà sshd đã chấp nhận và `key_type=` là loại key (`ED25519`, `RSA`, `ECDSA-SK`, `ED25519-CERT` với certificate, ...). Khi nhiều người dùng chung một tài khoản (`deploy`, `ubuntu`), mỗi người đăng nhập bằng key riêng của mình, nên fingerprint cho biết đó là ai: `ssh-keygen -lf key.pub` in ra fingerprint của một public key để đối chiếu. Với certificate, đây là fingerprint của chính key trong certificate. Hai trường này bị bỏ qua khi dòng log của sshd không nêu key.
@@ -50,6 +53,8 @@ Với đăng nhập bằng public key, `key=` là fingerprint của key mà sshd
 Dòng brute-force có `actor=` / `target=` được phát ra khi một user nội bộ (`alice`) liên tục thất bại khi xác thực qua `sudo`/`su` trên host. Không có `src=` vì thao tác không có remote endpoint; ECS `user.name` mang tên actor và `user.target.name` là mục tiêu leo thang quyền. Cảnh báo `auth.login_failure` theo từng sự kiện **không** được phát cho sudo/su. Chỉ có cảnh báo brute-force tổng hợp mới được gửi, để một lần gõ sai mật khẩu không làm phiền operator. Tuy nhiên, bản ghi journal từ `pamsignal` vẫn được ghi cho mỗi lần thất bại riêng lẻ.
 
 Dòng `[CRIT]` là cảnh báo login-after-failures: một lần đăng nhập đã **thành công** từ một IP vừa thất bại `failures` lần, đúng với hình ảnh của một mật khẩu bị đoán trúng. Cảnh báo này được gửi thêm bên cạnh dòng `auth.login_success` thông thường, và vẫn bắn kể cả với `trusted_sources`; các lần lặp lại cho cùng một IP được giãn cách theo `alert_cooldown_sec`. Xem [Configuration → Phát hiện đăng nhập thành công sau nhiều lần thất bại](./configuration.md#phát-hiện-đăng-nhập-thành-công-sau-nhiều-lần-thất-bại).
+
+Ba dòng cuối đến từ chính dòng log của sudo, không phải từ PAM (xem [Configuration → Lệnh sudo](./configuration.md#lệnh-sudo)). `actor=` là tài khoản đã gõ `sudo`, `target=` là tài khoản lệnh chạy dưới quyền, và `program=` chỉ là tên chương trình: chat text không bao giờ mang tham số, thư mục làm việc hay biến, bất kể `sudo_command_detail` đặt gì. `reason=` là `not_in_sudoers`, `command_not_allowed` hoặc `not_allowed_on_host`. `rules=` nêu tên các quy tắc bí mật đã khớp, không bao giờ nêu giá trị. `sudo_log_forged` chỉ mang actor, vì không còn gì khác trên dòng đó đáng tin. Một lệnh sudo đã chạy (`sudo_command`) chỉ đi vào journal và webhook.
 
 *(Lưu ý: Các tag context tùy chỉnh như `provider=aws service_name=web-api` sẽ tự động được thêm vào nếu được cấu hình trong `pamsignal.conf`)*
 
@@ -87,6 +92,9 @@ Discord
 | 🚨 Brute force detected | `brute_force_detected` (từ xa) | Host, Source, User, Attempts, Time |
 | 🚨 Brute force detected (local) | `brute_force_detected` (sudo/su) | Host, Actor, Target, Service, Attempts, Time |
 | 🔥 Login after failed attempts | `login_after_failures` | Host, User, Source, Failures, Auth, PID, Time |
+| 🚫 Sudo denied | `sudo_denied` | Host, By, Run as, Program, Reason, PID, Time |
+| 🔐 Secret on the command line | `secret_on_command_line` | Host, By, Run as, Program, Rules, PID, Time |
+| ⚠ Forged sudo log line | `sudo_log_forged` | Host, By, PID, Time |
 | 🔔 PAMSignal test alert | `pamsignal --test-alert` | Host, Time |
 
 Một session `sudo` hoặc `su` không phải là một lần đăng nhập: đó là một người đã ở trên máy đang hành động dưới danh nghĩa một tài khoản khác, nên tiêu đề nói đúng điều đó thay vì "Session opened". "Sudo to root" và "Switched to root" được dùng khi tài khoản đích là `root`, "Sudo used" và "User switched" cho mọi tài khoản khác. **By** / **From** là actor (xem phần giải thích `actor=` phía trên), còn **Run as** / **Switched to** là user của session. Alert đóng của một lệnh `sudo <lệnh>` thông thường đến ngay sau khi lệnh chạy xong; với `su -`, `sudo -i` hoặc `sudo su` nó đánh dấu thời điểm người dùng rời khỏi shell root. Chỉ kiểu pretty thay đổi: dòng compact, tên sự kiện và JSON của webhook giữ nguyên cho mọi service.
@@ -318,6 +326,41 @@ Với đăng nhập bằng public key (`pamsignal.auth_method` là `publickey`),
 }
 ```
 
+**Lệnh sudo** (`sudo_command`, ở đây với `sudo_command_detail = redacted`): `user.name` là tài khoản đã gõ `sudo`, `user.target.name` là tài khoản lệnh chạy dưới quyền, `process.pid` và `process.user.id` là tiến trình sudo và user của nó. Ở mức mặc định `program` sẽ không có `process.command_line`, `process.working_directory` và `pamsignal.sudo.env`, chỉ `process.executable` nêu tên lệnh. `pamsignal.secret_rules` liệt kê các quy tắc đã khớp, kể cả ở mức `program`:
+
+```json
+{
+  "@timestamp": "2026-03-29T14:25:40+0000",
+  "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f60",
+    "action": "sudo_command",
+    "category": ["process"],
+    "kind": "event",
+    "outcome": "success",
+    "severity": 3,
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "user": {"name": "alice", "target": {"name": "root"}},
+  "service": {"name": "sudo"},
+  "process": {
+    "pid": 12375,
+    "user": {"id": "1001"},
+    "executable": "/usr/bin/mysql",
+    "command_line": "/usr/bin/mysql -u root -p[REDACTED] shop",
+    "working_directory": "/home/alice"
+  },
+  "pamsignal": {
+    "event_type": "SUDO_COMMAND",
+    "sudo": {"detail": "redacted", "tty": "pts/0"},
+    "secret_rules": ["secret_option"]
+  }
+}
+```
+
+Cùng dòng đó còn sinh ra một sự kiện `secret_on_command_line` (`event.kind=alert`, severity 5, `event.id` kết thúc bằng `-sec`) với cùng các trường. `sudo_denied` thêm `pamsignal.reason` và có `event.outcome=failure`, severity 8. `sudo_log_forged` chỉ có `user.name`, `process.pid`, `process.user.id` và `pamsignal.sudo.detail`. Khi một trường dài hơn mức PAMSignal giữ lại (1024 byte tham số, 256 byte thư mục hoặc biến) hoặc dòng dài hơn 16 KB, `pamsignal.sudo.truncated` là `true`.
+
 **Đăng nhập sau nhiều lần thất bại**: một lần đăng nhập từ xa thành công ngay sau một chuỗi thất bại, `event.kind=alert`, `event.outcome=success`, severity 9. Không có `process.user.id`:
 
 ```json
@@ -459,6 +502,10 @@ mTLS kết hợp cộng thêm với `webhook_auth_header`. Các operator có rec
 | `login_failure` (sudo/su) | `LOGIN_FAILED` | Thao tác sudo/su thất bại, **chỉ ghi journal** (không gửi cảnh báo chat theo từng sự kiện; được tính vào ngưỡng brute-force) | 5 (warning) | `login_failed` (chặn lọc riêng vẫn được áp dụng) |
 | `brute_force_detected` | `BRUTE_FORCE_DETECTED` | Số lần thất bại từ một IP **hoặc** từ một actor nội bộ (sudo/su) vượt ngưỡng trong cửa sổ thời gian | 8 (alert) | `brute_force` |
 | `login_after_failures` | `LOGIN_AFTER_FAILURES` | Một lần đăng nhập thành công từ IP có ít nhất `success_after_fail_threshold` lần thất bại gần đây: nhiều khả năng mật khẩu đã bị đoán trúng | 9 (critical) | `login_after_failures` |
+| `sudo_command` | `SUDO_COMMAND` | sudo đã chạy một lệnh. **Chỉ gửi webhook**, không bao giờ lên chat; không có khi `sudo_command_detail = off` | 3 (info) | không có (không phải cảnh báo chat) |
+| `sudo_denied` | `SUDO_DENIED` | sudo từ chối một lệnh | 8 (alert) | `sudo_denied` |
+| `secret_on_command_line` | `SECRET_ON_COMMAND_LINE` | Một quy tắc bí mật khớp với dòng lệnh sudo | 5 (warning) | `secret_on_command_line` |
+| `sudo_log_forged` | `SUDO_LOG_FORGED` | Một dòng log của sudo không đáng tin: một trường xuất hiện hai lần | 8 (alert) | `sudo_log_forged` |
 
 Cột cuối cùng là token cần liệt kê trong `enable_notification_type` để nhận loại sự kiện đó dưới dạng cảnh báo chat. Mặc định (`all`, hoặc bỏ qua key) bật mọi loại. Bộ lọc kiểm soát việc gửi chat và, ở chế độ gửi mặc định `direct`, cả custom webhook; `journalctl -t pamsignal` ghi lại mọi sự kiện bất kể cài đặt. Với `webhook_delivery = journal`, webhook nhận mọi sự kiện trong bảng này, kể cả những lần sudo/su thất bại vốn không bao giờ báo qua chat. Xem [Configuration → Bộ lọc loại thông báo](./configuration.md#bộ-lọc-loại-thông-báo) để biết tham chiếu đầy đủ.
 
@@ -517,23 +564,26 @@ Khi journal không còn giữ entry mà forwarder đã dừng lại (journald đ
 | Đường dẫn | Kiểu | Có mặt trong | Mô tả |
 |---|---|---|---|
 | `@timestamp` | string | Tất cả | ISO 8601 với timezone offset |
-| `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại). Trùng với trường journal `EVENT_ID` |
+| `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại), `secret_on_command_line` kết thúc bằng `-sec`. Trùng với trường journal `EVENT_ID` |
 | `event.sequence` | integer | Chế độ journal: tất cả trừ heartbeat và `delivery_gap` | Số thứ tự của sự kiện trong stream của nó (`pamsignal.stream`), bắt đầu từ 1. Trùng với trường journal `EVENT_SEQUENCE` |
 | `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, `test_alert`, `heartbeat`, hoặc `delivery_gap` |
-| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat và `delivery_gap` chỉ có `"process"` |
-| `event.kind` | string | Tất cả | `"event"` cho quan sát và test alert, `"alert"` cho brute-force và login-after-failures, `"state"` cho heartbeat và `delivery_gap` |
+| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat và `delivery_gap` chỉ có `"process"`. Sự kiện sudo: `["process"]` cho `sudo_command` và `secret_on_command_line`, `["authentication","intrusion_detection"]` cho `sudo_denied`, `["process","intrusion_detection"]` cho `sudo_log_forged` |
+| `event.kind` | string | Tất cả | `"event"` cho quan sát, `sudo_command` và test alert, `"alert"` cho brute-force, login-after-failures và các sự kiện sudo còn lại, `"state"` cho heartbeat và `delivery_gap` |
 | `event.outcome` | string | Tất cả trừ heartbeat và `delivery_gap` | `"success"`, `"failure"` hoặc `"unknown"` (brute-force) |
 | `event.severity` | integer | Tất cả trừ heartbeat và `delivery_gap` | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | Tất cả | Luôn là `"pamsignal"` |
 | `event.dataset` | string | Tất cả | Luôn là `"pamsignal.events"` |
 | `host.hostname` | string | Tất cả | Hostname của server |
 | `user.name` | string | Tất cả trừ test alert, heartbeat và `delivery_gap` | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
-| `user.target.name` | string | Brute-force nội bộ | Tài khoản mà actor cố leo thang lên |
-| `service.name` | string | Login, session, brute-force nội bộ, login-after-failures | PAM service: `sshd`, `sudo`, `su`, `login`, `other` |
+| `user.target.name` | string | Brute-force nội bộ, sự kiện sudo trừ `sudo_log_forged` | Tài khoản mà actor cố leo thang lên, hoặc tài khoản sudo dùng để chạy lệnh |
+| `service.name` | string | Login, session, brute-force nội bộ, login-after-failures, sự kiện sudo | PAM service: `sshd`, `sudo`, `su`, `login`, `other`; luôn là `sudo` với sự kiện sudo |
 | `source.ip` | string | Login + brute-force từ xa + login-after-failures | Remote IP (được xác thực qua `inet_pton`); chuỗi rỗng khi dòng log không có IP (ví dụ `login` nội bộ thất bại) |
 | `source.port` | integer | Login + Login-after-failures | Remote port (0 khi không rõ) |
 | `process.pid` | integer | Tất cả trừ test alert, heartbeat và `delivery_gap` | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
-| `process.user.id` | string | Login/Session | UID của tiến trình được PAM xử lý |
+| `process.user.id` | string | Login, session, sự kiện sudo | UID của tiến trình được PAM xử lý; với sự kiện sudo là user đã chạy sudo |
+| `process.executable` | string | Sự kiện sudo trừ `sudo_log_forged` | Chương trình sudo đã chạy hoặc từ chối, theo đường dẫn sudo đã phân giải (`/usr/bin/apt`) |
+| `process.command_line` | string | Sự kiện sudo, `sudo_command_detail` là `redacted` hoặc `full` | Chương trình và tham số, với bí mật khớp quy tắc được thay bằng `[REDACTED]` ở mức `redacted` |
+| `process.working_directory` | string | Giống `process.command_line` | `PWD=` của sudo |
 | `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Vẫn được gửi trong mọi payload |
 | `pamsignal.actor` | string | Session opened (nếu có) | Tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó, thường là người đã chạy lệnh (xem lưu ý về `su` ở phần định dạng văn bản chat phía trên). `user.name` vẫn là user của session. Không có mặt khi trùng với `user.name` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), hoặc khi pam_unix không ghi tên |
 | `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive` hoặc `unknown` |
@@ -548,7 +598,12 @@ Khi journal không còn giữ entry mà forwarder đã dừng lại (journald đ
 | `pamsignal.heartbeat_sec` | integer | Heartbeat | Khoảng thời gian đang áp dụng, để receiver biết khi nào chờ heartbeat tiếp theo |
 | `pamsignal.forwarder.backlog` | integer | Heartbeat, chế độ journal | Số entry đang chờ phía sau heartbeat này lúc nó được gửi, đếm tới 10000 |
 | `pamsignal.forwarder.oldest_age_sec` | integer | Heartbeat, chế độ journal | Số giây kể từ khi heartbeat này được ghi; forwarder đang chậm bao xa |
-| `pamsignal.reason` | string | `delivery_gap` | `cursor_vacuumed` hoặc `cursor_unreadable` |
+| `pamsignal.reason` | string | `delivery_gap`, `sudo_denied` | `delivery_gap`: `cursor_vacuumed` hoặc `cursor_unreadable`. `sudo_denied`: `not_in_sudoers`, `command_not_allowed` hoặc `not_allowed_on_host` |
+| `pamsignal.sudo.detail` | string | Sự kiện sudo | Mức `sudo_command_detail` lúc ghi sự kiện (`off` được gửi là `program`) |
+| `pamsignal.sudo.tty` | string | Sự kiện sudo, khi sudo có ghi | Terminal (`pts/0`); không có khi sudo chạy không có terminal (cron, `ssh host sudo ...`) |
+| `pamsignal.sudo.env` | string | Giống `process.command_line`, khi có truyền biến | Các biến truyền trên dòng lệnh sudo (`sudo VAR=value cmd`) |
+| `pamsignal.sudo.truncated` | boolean | Sự kiện sudo, khi có phần bị cắt | `true` khi một trường dài hơn mức PAMSignal giữ lại, hoặc dòng dài hơn 16 KB |
+| `pamsignal.secret_rules` | array&lt;string&gt; | Sự kiện sudo, khi có quy tắc khớp | Tên các quy tắc bí mật đã khớp (`secret_option`, `secret_variable`, `auth_header`, `url_credential`, `user_password`, `known_token`); không bao giờ là giá trị |
 | `pamsignal.after` | string | `delivery_gap`, khi biết | Thời điểm ISO 8601 của entry cuối cùng đã gửi xong |
 | `pamsignal.until` | string | `delivery_gap`, khi biết | Thời điểm ISO 8601 của entry cũ nhất còn trong journal |
 | `labels.provider` | string | Tất cả, khi được đặt | Giá trị config `provider` |

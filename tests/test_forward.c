@@ -821,6 +821,131 @@ static void test_json_ssh_key(void **state) {
     assert_null(strstr(buf, "ssh_key"));
 }
 
+static void test_sudo_entry(void **state) {
+    (void)state;
+    const char *kv[] = {"EVENT_ACTION",
+                        "sudo_command",
+                        "EVENT_ID",
+                        EVID,
+                        "PAMSIGNAL_STREAM",
+                        STREAM,
+                        "EVENT_SEQUENCE",
+                        "7",
+                        "PAMSIGNAL_TIMESTAMP_USEC",
+                        "1774794181000000",
+                        "HOST_HOSTNAME",
+                        "web1",
+                        "USER_NAME",
+                        "alice",
+                        "USER_TARGET_NAME",
+                        "root",
+                        "PROCESS_PID",
+                        "4242",
+                        "PROCESS_USER_ID",
+                        "1000",
+                        "PROCESS_EXECUTABLE",
+                        "/usr/bin/apt",
+                        "PAMSIGNAL_SUDO_DETAIL",
+                        "redacted",
+                        "PAMSIGNAL_SUDO_TTY",
+                        "pts/0",
+                        "PAMSIGNAL_SUDO_ARGS",
+                        "install nginx",
+                        "PAMSIGNAL_SUDO_CWD",
+                        "/home/alice",
+                        "PAMSIGNAL_SUDO_ENV",
+                        "",
+                        "PAMSIGNAL_SUDO_TRUNCATED",
+                        "0",
+                        "PAMSIGNAL_SUDO_REASON",
+                        "",
+                        "PAMSIGNAL_SECRET_RULES",
+                        "",
+                        NULL};
+    ps_fwd_entry_t e;
+    assert_int_equal(parse(kv, &e), PS_FWD_SUDO);
+    assert_int_equal(e.sudo_kind, PS_SUDO_EV_COMMAND);
+    assert_string_equal(e.sudo.actor, "alice");
+    assert_string_equal(e.sudo.target, "root");
+    assert_int_equal(e.sudo.pid, 4242);
+    assert_int_equal(e.sudo.uid, 1000);
+    assert_string_equal(e.sudo.args, "install nginx");
+
+    ps_config_t cfg;
+    ps_config_defaults(&cfg);
+    cfg.sudo_command_detail = PS_SUDO_DETAIL_REDACTED;
+    char buf[PS_SUDO_JSON_MAX];
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(strstr(buf, "\"event\":{\"sequence\":7,\"id\":\"" EVID
+                                "\",\"action\":\"sudo_command\""));
+    assert_non_null(strstr(buf, "\"pamsignal\":{\"stream\":\"" STREAM
+                                "\",\"event_type\":\"SUDO_COMMAND\""));
+    assert_non_null(strstr(buf,
+                           "\"command_line\":\"/usr/bin/apt install "
+                           "nginx\",\"working_directory\":\"/home/alice\""));
+    assert_null(strstr(buf, "\"env\""));
+
+    // The entry was written at a higher level than the config now allows:
+    // the current level wins.
+    cfg.sudo_command_detail = PS_SUDO_DETAIL_PROGRAM;
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_null(strstr(buf, "install"));
+    assert_null(strstr(buf, "/home/alice"));
+    assert_non_null(strstr(buf, "\"detail\":\"program\""));
+    kv[23] = "full";
+    kv[27] = "--password=hunter2 x";
+    assert_int_equal(parse(kv, &e), PS_FWD_SUDO);
+    cfg.sudo_command_detail = PS_SUDO_DETAIL_REDACTED;
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_null(strstr(buf, "hunter2"));
+    assert_non_null(strstr(buf, "--password=[REDACTED] x"));
+    assert_non_null(strstr(buf, "\"detail\":\"redacted\""));
+    kv[27] = "install nginx";
+
+    // At program detail the arguments are dropped even if the entry has
+    // them.
+    kv[23] = "program";
+    assert_int_equal(parse(kv, &e), PS_FWD_SUDO);
+    assert_string_equal(e.sudo.args, "");
+    assert_string_equal(e.sudo.cwd, "");
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_null(strstr(buf, "install"));
+    assert_null(strstr(buf, "command_line"));
+    assert_non_null(strstr(buf, "\"executable\":\"/usr/bin/apt\""));
+
+    // An unknown level counts as program.
+    kv[23] = "everything";
+    assert_int_equal(parse(kv, &e), PS_FWD_SUDO);
+    assert_int_equal(e.sudo.detail, PS_SUDO_DETAIL_PROGRAM);
+    assert_string_equal(e.sudo.args, "");
+
+    // A secret event needs its rules; unknown rule names are ignored.
+    kv[1] = "secret_on_command_line";
+    kv[37] = "bogus";
+    assert_int_equal(parse(kv, &e), PS_FWD_SKIP);
+    kv[37] = "secret_option,bogus,known_token";
+    assert_int_equal(parse(kv, &e), PS_FWD_SUDO);
+    assert_int_equal(e.sudo.secret_rules,
+                     PS_SECRET_OPTION | PS_SECRET_KNOWN_TOKEN);
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(
+        strstr(buf, "\"secret_rules\":[\"secret_option\",\"known_token\"]"));
+
+    // A denial carries its reason.
+    kv[1] = "sudo_denied";
+    kv[35] = "not_in_sudoers";
+    kv[37] = "";
+    assert_int_equal(parse(kv, &e), PS_FWD_SUDO);
+    assert_int_equal(e.sudo.reason, PS_SUDO_REASON_NOT_IN_SUDOERS);
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(strstr(buf, "\"reason\":\"not_in_sudoers\""));
+    assert_non_null(strstr(buf, "\"outcome\":\"failure\""));
+
+    // No actor: skipped.
+    kv[13] = "";
+    assert_int_equal(parse(kv, &e), PS_FWD_SKIP);
+}
+
 static void test_json_each_kind_renders(void **state) {
     (void)state;
     ps_config_t cfg;
@@ -1122,6 +1247,7 @@ int main(void) {
         cmocka_unit_test(test_parse_invalid_source_ip_dropped),
         cmocka_unit_test(test_json_event_has_sequence_and_stream),
         cmocka_unit_test(test_json_ssh_key),
+        cmocka_unit_test(test_sudo_entry),
         cmocka_unit_test(test_json_each_kind_renders),
         cmocka_unit_test(test_json_heartbeat_backlog),
         cmocka_unit_test(test_json_gap),
