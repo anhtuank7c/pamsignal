@@ -2000,6 +2000,26 @@ static void test_curl_argv_async_retries(void **state) {
     assert_ptr_equal(argv[argc - 1], body);
 }
 
+// The response body never reaches the child's stdout, which is the
+// daemon's stdout and, under systemd, the journal.
+static void test_curl_argv_drops_response_body(void **state) {
+    (void)state;
+    char *argv[PS_CURL_ARGV_MAX];
+    char fdpath[] = "/dev/fd/9";
+    char body[] = "{}";
+    const ps_curl_mode_t modes[] = {PS_CURL_ASYNC, PS_CURL_TEST,
+                                    PS_CURL_FORWARD};
+
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        int argc = ps_curl_argv(argv, modes[m], fdpath, body);
+        assert_true(argc < PS_CURL_ARGV_MAX);
+        int i = argv_has(argv, "-o");
+        assert_true(i > 0);
+        assert_string_equal(argv[i + 1], "/dev/null");
+        assert_int_equal(argv_has(argv, "--output"), -1);
+    }
+}
+
 // --test-alert reports at once and the forwarder retries on its own: no
 // curl retries in either.
 static void test_curl_argv_sync_modes_do_not_retry(void **state) {
@@ -2470,6 +2490,7 @@ int main(void) {
         cmocka_unit_test(test_keep_fd_at_clears_cloexec_in_place),
         cmocka_unit_test(test_keep_fd_at_dups_to_target),
         cmocka_unit_test(test_curl_argv_async_retries),
+        cmocka_unit_test(test_curl_argv_drops_response_body),
         cmocka_unit_test(test_curl_argv_sync_modes_do_not_retry),
         cmocka_unit_test(test_curl_lifetime_alarm_survives_exec),
         // json_escape

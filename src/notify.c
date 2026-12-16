@@ -295,19 +295,20 @@ static int ps_curl_argv(char **argv, ps_curl_mode_t mode, char *fdpath,
     argv[argc++] = "curl";
     argv[argc++] = "-s";
     argv[argc++] = "-S";
+    // Drop the response body in every mode. The child inherits the
+    // daemon's stdout, which systemd sends to the journal, so a body would
+    // land there as an unstructured entry (or on the operator's terminal
+    // under --test-alert). Errors still reach stderr through -S.
+    argv[argc++] = "-o";
+    argv[argc++] = "/dev/null";
     if (mode == PS_CURL_TEST) {
         // --test-alert: make an HTTP error status (bad token, revoked
-        // webhook) a non-zero exit, and keep the response body off the
-        // operator's terminal.
+        // webhook) a non-zero exit.
         argv[argc++] = "-f";
-        argv[argc++] = "-o";
-        argv[argc++] = "/dev/null";
     } else if (mode == PS_CURL_FORWARD) {
-        // Forwarder: drop the body, write the response headers (status
-        // line, Retry-After) to stdout for ps_parse_http_headers. It
-        // retries on its own, with the journal as the queue.
-        argv[argc++] = "-o";
-        argv[argc++] = "/dev/null";
+        // Forwarder: write the response headers (status line, Retry-After)
+        // to stdout for ps_parse_http_headers. It retries on its own, with
+        // the journal as the queue.
         argv[argc++] = "-D";
         argv[argc++] = "-";
     } else {
