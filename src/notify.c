@@ -921,6 +921,160 @@ static void format_login_after_failures_json(const ps_config_t *cfg,
              window, labels_json);
 }
 
+// --- Fail2Ban ---
+
+// ",\"banned_at\":\"...\"" style fragment for a realtime stamp, or nothing
+// when the time is unknown (0).
+static void format_time_field(const char *name, uint64_t usec, char *buf,
+                              size_t len) {
+    buf[0] = '\0';
+    if (usec == 0)
+        return;
+    char timebuf[32];
+    ps_format_timestamp(usec, timebuf, sizeof(timebuf));
+    int n = snprintf(buf, len, ",\"%s\":\"%s\"", name, timebuf);
+    if (n < 0 || (size_t)n >= len)
+        buf[0] = '\0';
+}
+
+static void format_f2b_json(const ps_config_t *cfg, const ps_f2b_event_t *ev,
+                            const char *event_id, const char *hostname,
+                            uint64_t timestamp_usec, char *buf, size_t len) {
+    char timebuf[32];
+    char esc_host[512], esc_jail[2 * PS_F2B_JAIL_MAX],
+        esc_ip[2 * PS_F2B_IP_MAX];
+    char labels_json[320];
+    char id_json[PS_EVENT_ID_MAX + 8];
+    ps_format_timestamp(timestamp_usec, timebuf, sizeof(timebuf));
+    json_escape(hostname ? hostname : "", esc_host, sizeof(esc_host));
+    json_escape(ev->jail, esc_jail, sizeof(esc_jail));
+    json_escape(ev->ip, esc_ip, sizeof(esc_ip));
+    format_labels_json(cfg, labels_json, sizeof(labels_json));
+    format_event_id_json(event_id, id_json, sizeof(id_json));
+
+    // failures and bantime_sec only when the action reported them;
+    // bantime_sec -1 is a permanent ban.
+    char extra[96] = "";
+    if (ev->action == PS_F2B_BAN) {
+        size_t pos = 0;
+        int n = 0;
+        if (ev->failures >= 0)
+            n = snprintf(extra, sizeof(extra), ",\"failures\":%d",
+                         ev->failures);
+        if (n > 0)
+            pos = (size_t)n;
+        if (ev->bantime_sec != PS_F2B_BANTIME_UNKNOWN && pos < sizeof(extra))
+            snprintf(extra + pos, sizeof(extra) - pos, ",\"bantime_sec\":%lld",
+                     ev->bantime_sec);
+        pos = strlen(extra);
+        if (pos < sizeof(extra))
+            snprintf(extra + pos, sizeof(extra) - pos, ",\"restored\":%s",
+                     ev->restored ? "true" : "false");
+    }
+
+    int ban = ev->action == PS_F2B_BAN;
+    int n = snprintf(
+        buf, len,
+        "{\"@timestamp\":\"%s\","
+        "\"event\":{%s\"action\":\"%s\","
+        "\"category\":[\"network\",\"intrusion_detection\"],"
+        "\"kind\":\"event\",\"outcome\":\"unknown\",\"severity\":3,"
+        "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
+        "\"host\":{\"hostname\":\"%s\"},"
+        "\"source\":{\"ip\":\"%s\"},"
+        "\"pamsignal\":{\"event_type\":\"%s\","
+        "\"fail2ban\":{\"jail\":\"%s\"%s}}%s}",
+        timebuf, id_json, ban ? "ip_banned" : "ip_unbanned", esc_host, esc_ip,
+        ban ? "IP_BANNED" : "IP_UNBANNED", esc_jail, extra, labels_json);
+    if (n < 0 || (size_t)n >= len)
+        buf[0] = '\0';
+}
+
+// "2026-03-29T14:23:01+0000", or "unknown" for 0.
+static void format_time_or_unknown(uint64_t usec, char *buf, size_t len) {
+    if (usec == 0)
+        snprintf(buf, len, "unknown");
+    else
+        ps_format_timestamp(usec, buf, len);
+}
+
+static void format_banned_login_text(const ps_config_t *cfg,
+                                     const ps_pam_event_t *event,
+                                     const ps_f2b_ban_info_t *ban, char *buf,
+                                     size_t len) {
+    char timebuf[32], banned[32], ended[48];
+    char context[256];
+    ps_format_timestamp(event->timestamp_usec, timebuf, sizeof(timebuf));
+    format_time_or_unknown(ban->banned_usec, banned, sizeof(banned));
+    if (ban->still_banned)
+        snprintf(ended, sizeof(ended), "active");
+    else
+        format_time_or_unknown(ban->ended_usec, ended, sizeof(ended));
+    format_context_text(cfg, context, sizeof(context));
+    char key[PS_SSH_KEY_FP_MAX + PS_SSH_KEY_TYPE_MAX + 24] = "";
+    if (event->ssh_key_fingerprint[0])
+        snprintf(key, sizeof(key), " key=%s key_type=%s",
+                 event->ssh_key_fingerprint, event->ssh_key_type);
+
+    snprintf(buf, len,
+             "[CRIT]   auth.login_from_banned_ip user=%s src=%s:%d jail=%s "
+             "banned=%s ban_end=%s host=%s service=%s auth=%s%s pid=%d "
+             "ts=%s%s",
+             event->username, event->source_ip, event->port, ban->jail, banned,
+             ended, event->hostname, ps_service_str(event->service),
+             ps_auth_method_str(event->auth_method), key, (int)event->pid,
+             timebuf, context);
+}
+
+static void format_banned_login_json(const ps_config_t *cfg,
+                                     const char *event_id,
+                                     const ps_pam_event_t *event,
+                                     const ps_f2b_ban_info_t *ban,
+                                     int window_sec, char *buf, size_t len) {
+    char timebuf[32];
+    char esc_user[128], esc_host[512], esc_jail[2 * PS_F2B_JAIL_MAX];
+    char labels_json[320];
+    char id_json[PS_EVENT_ID_MAX + 8];
+    char banned_json[64], ended_json[64];
+    char key_json[2 * (PS_SSH_KEY_FP_MAX + PS_SSH_KEY_TYPE_MAX) + 64] = "";
+    ps_format_timestamp(event->timestamp_usec, timebuf, sizeof(timebuf));
+    json_escape(event->username, esc_user, sizeof(esc_user));
+    json_escape(event->hostname, esc_host, sizeof(esc_host));
+    json_escape(ban->jail, esc_jail, sizeof(esc_jail));
+    format_labels_json(cfg, labels_json, sizeof(labels_json));
+    format_event_id_json(event_id, id_json, sizeof(id_json));
+    format_time_field("banned_at", ban->banned_usec, banned_json,
+                      sizeof(banned_json));
+    format_time_field("ended_at", ban->still_banned ? 0 : ban->ended_usec,
+                      ended_json, sizeof(ended_json));
+    format_ssh_key_json(event, key_json, sizeof(key_json));
+
+    int n = snprintf(
+        buf, len,
+        "{\"@timestamp\":\"%s\","
+        "\"event\":{%s\"action\":\"login_from_banned_ip\","
+        "\"category\":[\"authentication\",\"intrusion_detection\"],"
+        "\"kind\":\"alert\",\"outcome\":\"success\","
+        "\"severity\":9,\"module\":\"pamsignal\","
+        "\"dataset\":\"pamsignal.events\"},"
+        "\"host\":{\"hostname\":\"%s\"},"
+        "\"user\":{\"name\":\"%s\"},"
+        "\"service\":{\"name\":\"%s\"},"
+        "\"source\":{\"ip\":\"%s\",\"port\":%d},"
+        "\"process\":{\"pid\":%d},"
+        "\"pamsignal\":{\"event_type\":\"LOGIN_FROM_BANNED_IP\","
+        "\"auth_method\":\"%s\"%s,"
+        "\"fail2ban\":{\"jail\":\"%s\"%s,\"still_banned\":%s%s,"
+        "\"window_sec\":%d}}%s}",
+        timebuf, id_json, esc_host, esc_user, ps_service_str(event->service),
+        event->source_ip, event->port, (int)event->pid,
+        ps_auth_method_str(event->auth_method), key_json, esc_jail, banned_json,
+        ban->still_banned ? "true" : "false", ended_json, window_sec,
+        labels_json);
+    if (n < 0 || (size_t)n >= len)
+        buf[0] = '\0';
+}
+
 // ECS JSON for a heartbeat. event.kind "state" marks it as a report on the
 // daemon itself, not an authentication event.
 static void format_heartbeat_json(const ps_config_t *cfg,
@@ -1360,6 +1514,47 @@ static void build_pretty_login_after_failures(const ps_config_t *cfg,
     pretty_add(m, "Failures", "%d in %ds", failures, window);
     pretty_add(m, "Auth", "%s (%s)", ps_auth_method_str(event->auth_method),
                ps_service_str(event->service));
+    pretty_add(m, "PID", "%d", (int)event->pid);
+    pretty_add_common(m, cfg, event->timestamp_usec);
+}
+
+// Short pretty time: "2026-03-29 14:23 +0000".
+static void pretty_time(uint64_t usec, char *buf, size_t len) {
+    char timebuf[32];
+    ps_format_timestamp(usec, timebuf, sizeof(timebuf));
+    if (strlen(timebuf) == 24 && timebuf[10] == 'T')
+        snprintf(buf, len, "%.10s %.5s %s", timebuf, timebuf + 11,
+                 timebuf + 19);
+    else
+        snprintf(buf, len, "%s", timebuf);
+}
+
+static void build_pretty_banned_login(const ps_config_t *cfg,
+                                      const ps_pam_event_t *event,
+                                      const ps_f2b_ban_info_t *ban,
+                                      ps_pretty_msg_t *m) {
+    memset(m, 0, sizeof(*m));
+    m->emoji = "\xF0\x9F\x9A\xA8"; // rotating light
+    m->title = "Login from a banned IP";
+    m->note = ban->still_banned ? "Fail2Ban still bans this address"
+                                : "Fail2Ban banned this address before";
+    pretty_add(m, "Host", "%s", event->hostname);
+    pretty_add(m, "User", "%s", event->username);
+    pretty_add(m, "Source", "%s:%d", event->source_ip, event->port);
+    char banned[40] = "unknown", ended[40] = "";
+    if (ban->banned_usec)
+        pretty_time(ban->banned_usec, banned, sizeof(banned));
+    if (ban->still_banned)
+        pretty_add(m, "Ban", "%s since %s, still active", ban->jail, banned);
+    else {
+        pretty_time(ban->ended_usec, ended, sizeof(ended));
+        pretty_add(m, "Ban", "%s, %s to %s", ban->jail, banned, ended);
+    }
+    pretty_add(m, "Auth", "%s (%s)", ps_auth_method_str(event->auth_method),
+               ps_service_str(event->service));
+    if (event->ssh_key_fingerprint[0])
+        pretty_add(m, "Key", "%s %s", event->ssh_key_type,
+                   event->ssh_key_fingerprint);
     pretty_add(m, "PID", "%d", (int)event->pid);
     pretty_add_common(m, cfg, event->timestamp_usec);
 }
@@ -2180,6 +2375,51 @@ void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb) {
     post_alert(&cc, json);
 }
 
+void ps_notify_fail2ban(const ps_config_t *cfg, const ps_f2b_event_t *ev,
+                        const char *event_id, const char *hostname,
+                        uint64_t timestamp_usec) {
+    if (!cfg || !ev || !webhook_direct(cfg))
+        return;
+    char json[2048];
+    format_f2b_json(cfg, ev, event_id, hostname, timestamp_usec, json,
+                    sizeof(json));
+    if (json[0] == '\0')
+        return;
+    curl_config_t cc = webhook_curl_config(cfg);
+    post_alert(&cc, json);
+}
+
+void ps_notify_banned_ip_login(const ps_config_t *cfg, const char *event_id,
+                               const ps_pam_event_t *event,
+                               const ps_f2b_ban_info_t *ban, int window_sec,
+                               int chat_allowed) {
+    if (!cfg || !event || !ban ||
+        (cfg->enable_notification_type & PS_NOTIFY_BANNED_IP_LOGIN) == 0)
+        return;
+    if (chat_allowed) {
+        char text[1024];
+        format_banned_login_text(cfg, event, ban, text, sizeof(text));
+        ps_pretty_msg_t pretty;
+        const ps_pretty_msg_t *pretty_ptr = NULL;
+        if (use_pretty(cfg)) {
+            build_pretty_banned_login(cfg, event, ban, &pretty);
+            pretty_ptr = &pretty;
+        }
+        dispatch_chat(cfg, text, pretty_ptr);
+    }
+    if (webhook_direct(cfg)) {
+        // Larger than the other login alerts: the ban object and the SSH
+        // key both ride along.
+        char json[4096];
+        format_banned_login_json(cfg, event_id, event, ban, window_sec, json,
+                                 sizeof(json));
+        if (json[0] == '\0')
+            return;
+        curl_config_t cc = webhook_curl_config(cfg);
+        post_alert(&cc, json);
+    }
+}
+
 static unsigned int sudo_notify_bit(ps_sudo_event_t kind) {
     switch (kind) {
     case PS_SUDO_EV_DENIED:
@@ -2484,6 +2724,14 @@ int ps_format_forward_json(const ps_config_t *cfg, const ps_fwd_entry_t *e,
         format_sudo_json(cfg, e->sudo_kind, &sudo, ev->event_id, buf, len);
         break;
     }
+    case PS_FWD_FAIL2BAN:
+        format_f2b_json(cfg, &e->f2b, ev->event_id, ev->hostname,
+                        ev->timestamp_usec, buf, len);
+        break;
+    case PS_FWD_BANNED_LOGIN:
+        format_banned_login_json(cfg, ev->event_id, ev, &e->ban, e->window_sec,
+                                 buf, len);
+        break;
     case PS_FWD_SKIP:
     default:
         return -1;

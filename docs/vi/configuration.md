@@ -35,6 +35,10 @@ service_name = web-api
 # Login-after-failures detection (0 = disabled)
 success_after_fail_threshold = 3
 
+# Flag a login from an IP Fail2Ban banned, up to this long after the ban
+# ends (needs the pamsignal Fail2Ban action; 0 = off)
+banned_ip_window_sec = 86400
+
 # Trusted sources (default: empty)
 trusted_sources = 10.0.0.0/8, 203.0.113.7
 
@@ -115,6 +119,38 @@ Một lần đăng nhập thành công từ một IP vừa thất bại nhiều 
 
 Một người gõ sai mật khẩu của chính mình ba lần rồi mới gõ đúng cũng sẽ kích hoạt cảnh báo này. Hãy nâng ngưỡng lên nếu chuyện đó thường xảy ra trên host của bạn.
 
+## Fail2Ban
+
+| Key | Mặc định | Khoảng giá trị | Mô tả |
+|-----|---------|-------|-------------|
+| `banned_ip_window_sec` | `86400` | 0 - 2592000 | Khoảng thời gian sau khi một lần ban của Fail2Ban kết thúc mà một lần đăng nhập thành công từ IP đó vẫn bị gắn cờ (0 = tắt) |
+
+PAMSignal đọc các lần ban mà [Fail2Ban](https://github.com/fail2ban/fail2ban) thực hiện thông qua một action đi kèm PAMSignal, `/etc/fail2ban/action.d/pamsignal.conf`. Action này không chặn gì cả, nên hãy thêm nó cạnh action thực sự chặn, trong từng jail bạn muốn được báo cáo:
+
+```ini
+# /etc/fail2ban/jail.d/pamsignal.local
+[sshd]
+action = %(action_)s
+         pamsignal
+```
+
+Sau đó chạy `sudo systemctl reload fail2ban`. Từ lúc đó, Fail2Ban ghi một entry journal cho mỗi lần ban và unban, và PAMSignal:
+
+- **Báo mỗi lần ban và unban** dưới dạng `ip_banned` và `ip_unbanned`, vào journal và tới custom webhook. Chúng không bao giờ được gửi lên chat: một server public ban địa chỉ suốt cả ngày, và Fail2Ban làm đúng việc của nó thì không cần ai phải để ý.
+- **Gắn cờ một lần đăng nhập từ IP đã bị ban.** Một lần đăng nhập thành công từ một IP mà Fail2Ban vẫn đang ban, hoặc có lần ban kết thúc cách đây không quá `banned_ip_window_sec`, sẽ phát cảnh báo `[CRIT]` `login_from_banned_ip` (severity 9), bên cạnh sự kiện `login_success` thông thường. Hoặc lần ban đó không bao phủ con đường mà lần đăng nhập đi vào, hoặc kẻ tấn công đã quay lại sau lần ban với một mật khẩu đúng.
+
+Chi tiết:
+
+- **Khi khởi động lại.** Lúc khởi động, PAMSignal đọc lại từ journal các entry của action trong 30 ngày gần nhất (cộng thêm `banned_ip_window_sec`), từ mới nhất trở về trước, nên các lần ban diễn ra trước khi nó chạy vẫn được tính. Nó dừng sau 16384 entry hoặc 4096 IP. Khi Fail2Ban khởi động lại, nó unban mọi IP lúc dừng và ban lại chúng lúc chạy; lần ban thứ hai đó mang `restored: true`.
+- **Ai có thể ghi các entry này.** Fail2Ban chạy các action của nó bằng root, và PAMSignal chỉ đọc các entry do root ghi (`_UID=0`, do journald ghi nhận và bên ghi không thể tự chọn). Một entry mang identifier của action nhưng đến từ bất kỳ user nào khác đều bị bỏ qua.
+- **Không bị `trusted_sources` tắt tiếng**, giống login-after-failures. Các cảnh báo chat lặp lại cho cùng một IP được giãn cách theo `alert_cooldown_sec`; journal và webhook vẫn nhận mọi lần. Muốn tắt, hãy đặt `banned_ip_window_sec = 0` hoặc bỏ `login_from_banned_ip` khỏi `enable_notification_type`.
+- **Chỉ áp dụng cho đăng nhập từ xa.** Cơ chế này đánh key theo source IP.
+- **Một lần ban thủ công** (`fail2ban-client set sshd banip ...`) báo `failures: 0`. Lần ban cho cả một dải IP không được theo dõi.
+- **Server bận rộn.** PAMSignal nhớ 4096 IP. Nếu có nhiều IP hơn thế bị ban trong khoảng `banned_ip_window_sec`, IP có lần ban kết thúc sớm nhất bị loại ra và một cảnh báo được ghi vào log. Với `webhook_delivery = direct`, mỗi phút chỉ gửi tối đa 30 lần ban và unban lên webhook, để một lần Fail2Ban khởi động lại với hàng trăm lần ban không lấn át các cảnh báo khác; phần còn lại vẫn nằm trong journal, và `webhook_delivery = journal` gửi đủ từng cái.
+- **Entry bị bỏ qua đều được ghi log.** Một entry mang identifier của action nhưng đến từ user khác root, hoặc từ root nhưng thiếu hay sai định dạng action, jail hoặc IP, sẽ bị bỏ qua kèm một cảnh báo, tối đa mỗi phút một lần. Tên jail gồm 1 đến 63 ký tự là chữ cái, chữ số, `-`, `_` hoặc `.`.
+
+Nếu jail không có action này, không có gì thay đổi: không có sự kiện ban và không có `login_from_banned_ip`. Các gói deb và rpm cài sẵn file action (không bắt buộc phải có Fail2Ban); `meson install` đặt nó vào `<sysconfdir>/fail2ban/action.d/`. Chiều ngược lại, Fail2Ban ban các IP mà PAMSignal gắn cờ brute force, được mô tả trong [Tích hợp Fail2ban](examples/fail2ban.md).
+
 ## Thẻ ngữ cảnh
 
 | Key | Mặc định | Mô tả |
@@ -158,9 +194,10 @@ Một địa chỉ đứng riêng nghĩa là đúng một host đó. Độ dài 
 | `sudo_denied` | sudo từ chối một lệnh: user không có trong sudoers, lệnh không được phép, hoặc không được phép trên host này (xem [Lệnh sudo](#lệnh-sudo)) |
 | `secret_on_command_line` | Có mật khẩu, token hoặc key nằm trên một dòng lệnh sudo |
 | `sudo_log_forged` | Một dòng log của sudo không đáng tin: ai đó đã viết chữ giả dạng các trường của nó |
+| `login_from_banned_ip` | Một lần đăng nhập thành công từ IP mà Fail2Ban đã ban (xem [Fail2Ban](#fail2ban)) |
 | `all` | Sentinel cho tất cả các loại ở trên (tương đương với việc bỏ qua key) |
 
-> **Nâng cấp khi đang dùng danh sách tường minh?** `login_after_failures`, `sudo_denied`, `secret_on_command_line` và `sudo_log_forged` là các loại mới hơn. Nếu config của bạn đã liệt kê các token cụ thể (ví dụ `login_success,brute_force`), hãy thêm chúng để nhận các cảnh báo này; với `all` hoặc khi bỏ qua key, bạn sẽ tự động nhận được.
+> **Nâng cấp khi đang dùng danh sách tường minh?** `login_after_failures`, `sudo_denied`, `secret_on_command_line`, `sudo_log_forged` và `login_from_banned_ip` là các loại mới hơn. Nếu config của bạn đã liệt kê các token cụ thể (ví dụ `login_success,brute_force`), hãy thêm chúng để nhận các cảnh báo này; với `all` hoặc khi bỏ qua key, bạn sẽ tự động nhận được.
 
 **Phạm vi áp dụng.** Bộ lọc này chỉ kiểm soát việc gửi cảnh báo qua chat (Telegram, Slack, Teams, WhatsApp, Discord, và custom webhook ở [chế độ gửi](#cách-gửi-webhook) `direct`; với `webhook_delivery = journal` webhook nhận mọi sự kiện). Nhật ký cục bộ qua `journalctl -t pamsignal` vẫn ghi lại mọi sự kiện bất kể cài đặt, nên log forensics luôn đầy đủ. Cơ chế chặn riêng theo từng sự kiện cho `LOGIN_FAILED` của sudo/su (chỉ cảnh báo brute-force tổng hợp mới được gửi) là độc lập và nằm bên dưới bộ lọc này.
 

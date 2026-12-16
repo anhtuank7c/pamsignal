@@ -52,6 +52,7 @@ cfg_log(int priority, const char *fmt, ...) {
 void ps_config_defaults(ps_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->success_after_fail_threshold = PS_DEFAULT_SUCCESS_AFTER_FAIL_THRESHOLD;
+    cfg->banned_ip_window_sec = PS_DEFAULT_BANNED_IP_WINDOW_SEC;
     cfg->fail_threshold = PS_DEFAULT_FAIL_THRESHOLD;
     cfg->fail_window_sec = PS_DEFAULT_FAIL_WINDOW_SEC;
     cfg->max_tracked_ips = PS_DEFAULT_MAX_TRACKED_IPS;
@@ -114,6 +115,7 @@ static int parse_notification_mask(const char *val, unsigned int *out) {
         {"sudo_denied", PS_NOTIFY_SUDO_DENIED},
         {"secret_on_command_line", PS_NOTIFY_SECRET},
         {"sudo_log_forged", PS_NOTIFY_SUDO_FORGED},
+        {"login_from_banned_ip", PS_NOTIFY_BANNED_IP_LOGIN},
         {"all", PS_NOTIFY_ALL},
     };
 
@@ -368,6 +370,7 @@ static const cfg_entry_t config_keys[] = {
     CFG_INT(webhook_heartbeat_sec, 0, 86400),
     CFG_INT(webhook_heartbeat_post, 0, 1),
     CFG_INT(success_after_fail_threshold, 0, 10000),
+    CFG_INT(banned_ip_window_sec, 0, PS_MAX_BANNED_IP_WINDOW_SEC),
     CFG_NOTIFY(enable_notification_type),
     CFG_CIDRS(trusted_sources),
     CFG_STYLE(message_style),
@@ -857,7 +860,7 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
                         "list of login_success, login_failed, session_open, "
                         "session_close, brute_force, login_after_failures, "
                         "sudo_denied, secret_on_command_line, "
-                        "sudo_log_forged, or 'all'",
+                        "sudo_log_forged, login_from_banned_ip, or 'all'",
                         lineno, key);
                     errors++;
                 }
@@ -885,7 +888,8 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             "fail_window_sec=%d "
             "max_tracked_ips=%d alert_cooldown_sec=%d "
             "webhook_heartbeat_sec=%d webhook_heartbeat_post=%d "
-            "success_after_fail_threshold=%d trusted_sources=%d "
+            "success_after_fail_threshold=%d banned_ip_window_sec=%d "
+            "trusted_sources=%d "
             "enable_notification_type=0x%03x message_style=%s "
             "sudo_command_detail=%s provider=%s service_name=%s",
             cfg->telegram_bot_token[0] ? "on" : "off",
@@ -900,7 +904,8 @@ int ps_config_load(const char *path, ps_config_t *cfg) {
             cfg->fail_threshold, cfg->fail_window_sec, cfg->max_tracked_ips,
             cfg->alert_cooldown_sec, cfg->webhook_heartbeat_sec,
             cfg->webhook_heartbeat_post, cfg->success_after_fail_threshold,
-            cfg->trusted_sources_count, cfg->enable_notification_type,
+            cfg->banned_ip_window_sec, cfg->trusted_sources_count,
+            cfg->enable_notification_type,
             cfg->message_style == PS_MESSAGE_STYLE_PRETTY ? "pretty"
                                                           : "compact",
             ps_sudo_detail_str(cfg->sudo_command_detail),

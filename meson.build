@@ -83,6 +83,7 @@ inc = include_directories('include', '.')
 
 srcs = [
   'src/config.c',
+  'src/fail2ban.c',
   'src/forward.c',
   'src/init.c',
   'src/journal_watch.c',
@@ -143,6 +144,13 @@ install_data('pamsignal.conf.example',
   rename: 'pamsignal.conf'
 )
 
+# Fail2Ban action that records bans and unbans in the journal for the
+# daemon to read. Fail2Ban only uses it once a jail names it in its action
+# list, so installing it changes nothing on its own.
+install_data('fail2ban/action.d/pamsignal.conf',
+  install_dir: get_option('sysconfdir') / 'fail2ban' / 'action.d',
+)
+
 # Section-8 man page: substitute the project version into the .TH line so
 # `man pamsignal` shows the same version as `pamsignal --version` would. The
 # debhelper compress hook (deb) and brp-compress (rpm) gzip the installed
@@ -192,6 +200,16 @@ if cmocka_dep.found()
     protocol: 'exitcode',
   )
 
+  test('test_fail2ban',
+    executable('test_fail2ban',
+      'tests/test_fail2ban.c',
+      'src/fail2ban.c',
+      include_directories: inc,
+      dependencies: [cmocka_dep],
+    ),
+    protocol: 'exitcode',
+  )
+
   test('test_config',
     executable('test_config',
       'tests/test_config.c',
@@ -209,6 +227,7 @@ if cmocka_dep.found()
   test('test_notify',
     executable('test_notify',
       'tests/test_notify.c',
+      'src/fail2ban.c',
       'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
@@ -225,6 +244,7 @@ if cmocka_dep.found()
     executable('test_journal_watch',
       'tests/test_journal_watch.c',
       'src/notify.c',
+      'src/fail2ban.c',
       'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
@@ -240,6 +260,7 @@ if cmocka_dep.found()
       'src/forward.c',
       'src/notify.c',
       'src/init.c',
+      'src/fail2ban.c',
       'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',
@@ -256,6 +277,7 @@ if cmocka_dep.found()
   test('test_integration',
     executable('test_integration',
       'tests/test_integration.c',
+      'src/fail2ban.c',
       'src/sudo_cmd.c',
       'src/utils.c',
       'src/config.c',

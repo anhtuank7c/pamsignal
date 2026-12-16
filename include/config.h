@@ -18,6 +18,12 @@
 // password. 0 disables the detection.
 #define PS_DEFAULT_SUCCESS_AFTER_FAIL_THRESHOLD 3
 
+// Default for login-from-banned-IP detection: a successful login from an IP
+// that Fail2Ban banned, or whose ban ended at most this long ago, is
+// flagged. 0 disables the detection.
+#define PS_DEFAULT_BANNED_IP_WINDOW_SEC 86400
+#define PS_MAX_BANNED_IP_WINDOW_SEC     2592000
+
 // Upper bound on trusted_sources entries. Fixed-size so ps_config_t stays a
 // plain value type that SIGHUP reload can swap with a struct assignment.
 #define PS_MAX_TRUSTED_SOURCES 32
@@ -36,11 +42,13 @@
 #define PS_NOTIFY_SUDO_DENIED          0x40u
 #define PS_NOTIFY_SECRET               0x80u
 #define PS_NOTIFY_SUDO_FORGED          0x100u
-#define PS_NOTIFY_ALL                                         \
-    (PS_NOTIFY_LOGIN_SUCCESS | PS_NOTIFY_LOGIN_FAILED |       \
-     PS_NOTIFY_SESSION_OPEN | PS_NOTIFY_SESSION_CLOSE |       \
-     PS_NOTIFY_BRUTE_FORCE | PS_NOTIFY_LOGIN_AFTER_FAILURES | \
-     PS_NOTIFY_SUDO_DENIED | PS_NOTIFY_SECRET | PS_NOTIFY_SUDO_FORGED)
+#define PS_NOTIFY_BANNED_IP_LOGIN      0x200u
+#define PS_NOTIFY_ALL                                                   \
+    (PS_NOTIFY_LOGIN_SUCCESS | PS_NOTIFY_LOGIN_FAILED |                 \
+     PS_NOTIFY_SESSION_OPEN | PS_NOTIFY_SESSION_CLOSE |                 \
+     PS_NOTIFY_BRUTE_FORCE | PS_NOTIFY_LOGIN_AFTER_FAILURES |           \
+     PS_NOTIFY_SUDO_DENIED | PS_NOTIFY_SECRET | PS_NOTIFY_SUDO_FORGED | \
+     PS_NOTIFY_BANNED_IP_LOGIN)
 
 // How chat alerts are laid out. Compact is the one-line key=value text;
 // pretty is a multi-line message with bold labels and monospace values in
@@ -91,6 +99,9 @@ typedef struct {
     // Login-after-failures detection: failures from one IP inside
     // fail_window_sec that make a following successful login suspicious.
     int success_after_fail_threshold; // 0..10000 (0 = disabled)
+    // Login-from-banned-IP detection: how long after a Fail2Ban ban ends a
+    // successful login from that IP is still flagged.
+    int banned_ip_window_sec; // 0..PS_MAX_BANNED_IP_WINDOW_SEC (0 = off)
 
     // Sources whose routine login events never reach chat (office, VPN,
     // bastion). Brute-force and login-after-failures alerts still fire.

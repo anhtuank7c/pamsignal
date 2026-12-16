@@ -33,13 +33,14 @@ journalctl -t pamsignal -f
 
 ## Project Structure
 
-- `src/`: 8 C modules (main, config, init, journal_watch, notify, forward, sudo_cmd, utils)
+- `src/`: 9 C modules (main, config, init, journal_watch, notify, forward, sudo_cmd, fail2ban, utils)
 - `include/`: corresponding headers
 - `docs/`: architecture, configuration, alerts, development, deployment guides
 - `docs/vi/`: Vietnamese mirror of all user-facing docs (see Documentation rule)
 - `meson.build`: build configuration
 - `pamsignal.service.in`, `pamsignal-forward.service.in`: systemd units (daemon; journal forwarder for `webhook_delivery = journal`)
 - `pamsignal.conf.example`: config template
+- `fail2ban/action.d/pamsignal.conf`: Fail2Ban action that reports bans to the daemon through the journal
 
 ## Code Conventions
 

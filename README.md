@@ -31,6 +31,7 @@ Prefer a multi-line message on your phone? Set `message_style = pretty`.
 - **sudo commands**: what each person ran with `sudo`, commands sudo refused, and passwords or tokens typed on a sudo command line (named by rule, the value stays on the host). You choose how much of a command leaves the host.
 - **Brute force**: repeated failures from one IP, or repeated wrong `sudo`/`su` passwords from one account.
 - **A guessed password**: a successful login right after a run of failures from the same IP. This is the alert you never want to miss.
+- **A login from a banned IP**: with the Fail2Ban action PAMSignal ships, a successful login from an IP that Fail2Ban banned, plus every ban and unban sent to your webhook.
 
 Every event is also written to the journal as structured fields (`journalctl -t pamsignal`), whatever you send to chat. Forged entries (for example `logger -t sshd`) are ignored.
 
@@ -114,7 +115,7 @@ Every key, with ranges and examples: [Configuration](./docs/configuration.md).
 ## Works with your stack
 
 - **Custom webhook**: alerts as ECS JSON for any SIEM or script, with optional bearer token and mTLS. Example receivers in [Node.js](./examples/nodejs-webhook/README.md) and [Python](./examples/python-webhook/README.md) store every event in SQLite and serve it through the same read-only API.
-- **Fail2ban**: ban brute-forcing IPs at the firewall using PAMSignal's detection: [guide](./examples/fail2ban/README.md).
+- **Fail2ban**: ban brute-forcing IPs at the firewall using PAMSignal's detection ([guide](./examples/fail2ban/README.md)), and let PAMSignal report Fail2Ban's bans and flag a login from a banned IP ([setup](./docs/configuration.md#fail2ban)).
 - **Grafana**: one dashboard for the whole fleet through Loki and Alloy: [Grafana from zero](./docs/grafana-getting-started.md).
 - **who-did-what**: a read-only report of who logged in, who became root and what they ran: [script](./examples/who-did-what/README.md).
 

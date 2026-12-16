@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "fail2ban.h"
 #include "init.h"
 #include "journal_watch.h"
 #include "notify.h"
@@ -498,6 +499,76 @@ static int ps_check_login_after_failures(const ps_pam_event_t *event) {
     return 0;
 }
 
+// --- Login from an IP Fail2Ban banned ---
+//
+// The Fail2Ban action pamsignal ships reports each ban and unban (see
+// ps_f2b_entry below and include/fail2ban.h); f2b_table remembers them. A
+// successful login from an IP that is still banned, or whose ban ended at
+// most banned_ip_window_sec ago, means the ban did not keep it out or the
+// attacker came back after it with a working password. Like
+// login_after_failures it ignores trusted_sources.
+
+static ps_f2b_table_t f2b_table;
+
+// Returns 1 if the login was flagged, 0 otherwise.
+static int ps_check_login_from_banned_ip(const ps_pam_event_t *event) {
+    if (g_config.banned_ip_window_sec <= 0 || event->source_ip[0] == '\0')
+        return 0;
+    uint64_t window_usec = (uint64_t)g_config.banned_ip_window_sec * 1000000ULL;
+    ps_f2b_slot_t *s = ps_f2b_table_hit(&f2b_table, event->source_ip,
+                                        event->timestamp_usec, window_usec);
+    if (!s)
+        return 0;
+
+    ps_f2b_ban_info_t ban;
+    ps_f2b_ban_info(s, event->timestamp_usec, &ban);
+    char port_str[16], pid_str[32], window_str[16];
+    char banned_str[24], ended_str[24];
+    char event_id[PS_EVENT_ID_MAX];
+    ps_entry_stamp_t st;
+    snprintf(port_str, sizeof(port_str), "%d", event->port);
+    snprintf(pid_str, sizeof(pid_str), "%d", (int)event->pid);
+    snprintf(window_str, sizeof(window_str), "%d",
+             g_config.banned_ip_window_sec);
+    snprintf(banned_str, sizeof(banned_str), "%" PRIu64, ban.banned_usec);
+    snprintf(ended_str, sizeof(ended_str), "%" PRIu64, ban.ended_usec);
+    ps_derived_event_id(event->event_id, "-ban", event_id, sizeof(event_id));
+    ps_entry_stamp(&st, event->timestamp_usec);
+
+    sd_journal_send(
+        "MESSAGE=pamsignal: LOGIN_FROM_BANNED_IP ip=%s user=%s jail=%s "
+        "still_banned=%d auth=%s",
+        event->source_ip, event->username, ban.jail, ban.still_banned,
+        ps_auth_method_str(event->auth_method), "PRIORITY=%d", LOG_CRIT,
+        "SYSLOG_IDENTIFIER=pamsignal", "EVENT_ACTION=login_from_banned_ip",
+        "EVENT_CATEGORY=authentication,intrusion_detection", "EVENT_KIND=alert",
+        "EVENT_OUTCOME=success", "EVENT_SEVERITY=9", "EVENT_MODULE=pamsignal",
+        "USER_NAME=%s", event->username, "SOURCE_IP=%s", event->source_ip,
+        "SOURCE_PORT=%s", port_str, "SERVICE_NAME=%s",
+        ps_service_str(event->service), "HOST_HOSTNAME=%s", event->hostname,
+        "PROCESS_PID=%s", pid_str, "PAMSIGNAL_AUTH_METHOD=%s",
+        ps_auth_method_str(event->auth_method), "PAMSIGNAL_SSH_KEY_TYPE=%s",
+        event->ssh_key_type, "PAMSIGNAL_SSH_KEY_FINGERPRINT=%s",
+        event->ssh_key_fingerprint, "PAMSIGNAL_FAIL2BAN_JAIL=%s", ban.jail,
+        "PAMSIGNAL_FAIL2BAN_BANNED_USEC=%s", banned_str,
+        "PAMSIGNAL_FAIL2BAN_STILL_BANNED=%d", ban.still_banned,
+        "PAMSIGNAL_FAIL2BAN_ENDED_USEC=%s", ended_str,
+        "PAMSIGNAL_BANNED_IP_WINDOW_SEC=%s", window_str, "EVENT_ID=%s",
+        event_id, "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s",
+        ps_stream_id(), "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
+
+    // Per-IP chat cooldown; the journal and the webhook get every one.
+    uint64_t cooldown_usec = (uint64_t)g_config.alert_cooldown_sec * 1000000ULL;
+    int chat_allowed = g_config.alert_cooldown_sec <= 0 || s->alert_usec == 0 ||
+                       event->timestamp_usec < s->alert_usec ||
+                       event->timestamp_usec - s->alert_usec >= cooldown_usec;
+    if (chat_allowed)
+        s->alert_usec = event->timestamp_usec;
+    ps_notify_banned_ip_login(&g_config, event_id, event, &ban,
+                              g_config.banned_ip_window_sec, chat_allowed);
+    return 1;
+}
+
 // Fan a parsed, already-journaled event out to chat alerts and the trackers.
 static void ps_dispatch_event(const ps_pam_event_t *event) {
     // For sudo/su LOGIN_FAILED, suppress the per-event chat alert: a single
@@ -519,8 +590,10 @@ static void ps_dispatch_event(const ps_pam_event_t *event) {
 
     if (event->type == PS_EVENT_LOGIN_FAILED)
         ps_track_failed_login(event);
-    else if (event->type == PS_EVENT_LOGIN_SUCCESS)
+    else if (event->type == PS_EVENT_LOGIN_SUCCESS) {
         ps_check_login_after_failures(event);
+        ps_check_login_from_banned_ip(event);
+    }
 }
 
 // --- Journal cursors ---
@@ -1359,6 +1432,249 @@ static int ps_sudo_entry(sd_journal *j) {
     return 1;
 }
 
+// --- Fail2Ban bans ---
+//
+// The pamsignal action for Fail2Ban (include/fail2ban.h) writes one entry
+// per ban and unban. Fail2Ban runs as root, so only an entry with _UID=0 is
+// read; anyone else writing that identifier is ignored. A ban becomes an
+// ip_banned entry (journal and webhook, never chat) and is remembered for
+// ps_check_login_from_banned_ip.
+
+// Like ps_entry_field, but fails instead of cutting a value that does not
+// fit, or that holds a NUL.
+static int ps_entry_field_exact(void *ctx, const char *name, char *buf,
+                                size_t size) {
+    sd_journal *j = ctx;
+    const void *data;
+    size_t length;
+    if (!buf || size == 0)
+        return -1;
+    buf[0] = '\0';
+    if (sd_journal_get_data(j, name, &data, &length) != 0)
+        return -1;
+    const char *val = ps_field_value(data, length);
+    if (!val)
+        return -1;
+    size_t vlen = length - (size_t)(val - (const char *)data);
+    if (vlen >= size || memchr(val, '\0', vlen))
+        return -1;
+    memcpy(buf, val, vlen);
+    buf[vlen] = '\0';
+    return 0;
+}
+
+// Whether the current entry carries the action's identifier, and whether
+// root wrote it: 0 not the action's, 1 the action's from root, -1 the
+// action's identifier from anyone else.
+static int ps_entry_fail2ban(sd_journal *j) {
+    char ident[32];
+    if (ps_entry_field(j, "SYSLOG_IDENTIFIER", ident, sizeof(ident)) != 0 ||
+        strcmp(ident, PS_F2B_IDENTIFIER) != 0)
+        return 0;
+    long uid;
+    if (ps_entry_long(j, "_UID", &uid) != 0 || uid != 0)
+        return -1;
+    return 1;
+}
+
+static void ps_log_f2b(const ps_f2b_event_t *ev, const char *hostname,
+                       uint64_t ts_usec, const char *event_id) {
+    char failures[16] = "", bantime[24] = "";
+    if (ev->failures >= 0)
+        snprintf(failures, sizeof(failures), "%d", ev->failures);
+    if (ev->bantime_sec != PS_F2B_BANTIME_UNKNOWN)
+        snprintf(bantime, sizeof(bantime), "%lld", ev->bantime_sec);
+    int ban = ev->action == PS_F2B_BAN;
+    ps_entry_stamp_t st;
+    ps_entry_stamp(&st, ts_usec);
+    sd_journal_send(
+        "MESSAGE=pamsignal: %s ip=%s jail=%s%s%s%s%s%s",
+        ban ? "IP_BANNED" : "IP_UNBANNED", ev->ip, ev->jail,
+        failures[0] ? " failures=" : "", failures,
+        bantime[0] ? " bantime=" : "", bantime,
+        ev->restored ? " restored=1" : "", "PRIORITY=%d", LOG_NOTICE,
+        "SYSLOG_IDENTIFIER=pamsignal", "EVENT_ACTION=%s",
+        ban ? "ip_banned" : "ip_unbanned",
+        "EVENT_CATEGORY=network,intrusion_detection", "EVENT_KIND=event",
+        "EVENT_OUTCOME=unknown", "EVENT_SEVERITY=3", "EVENT_MODULE=pamsignal",
+        "SOURCE_IP=%s", ev->ip, "HOST_HOSTNAME=%s", hostname,
+        "PAMSIGNAL_FAIL2BAN_JAIL=%s", ev->jail,
+        "PAMSIGNAL_FAIL2BAN_FAILURES=%s", failures,
+        "PAMSIGNAL_FAIL2BAN_BANTIME_SEC=%s", bantime,
+        "PAMSIGNAL_FAIL2BAN_RESTORED=%d", ev->restored, "EVENT_ID=%s", event_id,
+        "EVENT_SEQUENCE=%s", st.seq, "PAMSIGNAL_STREAM=%s", ps_stream_id(),
+        "PAMSIGNAL_TIMESTAMP_USEC=%s", st.ts, NULL);
+}
+
+// At most this many ip_banned / ip_unbanned webhooks a minute in direct
+// mode. A Fail2Ban restart unbans and bans again every IP at once, and each
+// webhook is a curl child; without a budget a few hundred bans would fill
+// the RLIMIT_NPROC cap and drop the alerts that follow. The journal keeps
+// every event, and webhook_delivery = journal sends every one in order.
+#define PS_F2B_POSTS_PER_MIN 30
+#define PS_F2B_MINUTE_USEC   (60ULL * 1000000ULL)
+
+typedef struct {
+    uint64_t start; // monotonic usec, 0 before the first post
+    int count;
+} ps_f2b_budget_t;
+
+static ps_f2b_budget_t f2b_budget;
+
+// Whether one more post fits in the current minute.
+static int ps_f2b_post_allowed(ps_f2b_budget_t *b, uint64_t now) {
+    if (b->start == 0 || now < b->start ||
+        now - b->start >= PS_F2B_MINUTE_USEC) {
+        b->start = now ? now : 1;
+        b->count = 0;
+    }
+    if (b->count >= PS_F2B_POSTS_PER_MIN)
+        return 0;
+    b->count++;
+    return 1;
+}
+
+// Once a minute per cause, so a stream of bad entries cannot flood the
+// journal.
+static int ps_f2b_may_warn(uint64_t *last, uint64_t now) {
+    if (*last != 0 && now >= *last && now - *last < PS_F2B_MINUTE_USEC)
+        return 0;
+    *last = now ? now : 1;
+    return 1;
+}
+
+static uint64_t f2b_warn_forged, f2b_warn_bad, f2b_warn_evict, f2b_warn_budget;
+
+// Records an action entry in the table, and says so when a full table had
+// to drop an IP whose ban still counts for login_from_banned_ip.
+static void ps_f2b_note(const ps_f2b_event_t *ev, uint64_t ts) {
+    uint64_t end = 0;
+    if (ps_f2b_table_note(&f2b_table, ev, ts, &end) != PS_F2B_NOTE_EVICTED)
+        return;
+    uint64_t window = (uint64_t)g_config.banned_ip_window_sec * 1000000ULL;
+    if (window == 0 || (end < ts && ts - end > window))
+        return;
+    if (ps_f2b_may_warn(&f2b_warn_evict, ps_clock_usec(CLOCK_MONOTONIC)))
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: more than %d IPs banned by Fail2Ban "
+                         "within banned_ip_window_sec; the one whose ban "
+                         "ended first is no longer checked",
+                         PS_F2B_SLOTS);
+}
+
+// Handles the current entry when it comes from the Fail2Ban action.
+// Returns 1 when the entry was consumed, 0 when it is not the action's.
+static int ps_f2b_entry(sd_journal *j) {
+    int who = ps_entry_fail2ban(j);
+    if (who == 0)
+        return 0;
+    uint64_t mono = ps_clock_usec(CLOCK_MONOTONIC);
+    if (who < 0) {
+        long uid = -1;
+        if (ps_entry_long(j, "_UID", &uid) != 0)
+            uid = -1;
+        if (ps_f2b_may_warn(&f2b_warn_forged, mono))
+            sd_journal_print(LOG_WARNING,
+                             "pamsignal: ignored an entry with identifier "
+                             "%s from uid %ld; only root's are read",
+                             PS_F2B_IDENTIFIER, uid);
+        return 1;
+    }
+    ps_f2b_event_t ev;
+    uint64_t ts;
+    if (ps_f2b_parse(ps_entry_field_exact, j, &ev) < 0 ||
+        sd_journal_get_realtime_usec(j, &ts) < 0) {
+        if (ps_f2b_may_warn(&f2b_warn_bad, mono))
+            sd_journal_print(LOG_WARNING,
+                             "pamsignal: ignored a Fail2Ban action entry "
+                             "with a missing or malformed action, jail or "
+                             "IP (a jail name is 1 to 63 letters, digits, "
+                             "'-', '_' or '.'; an IP range is not tracked)");
+        return 1;
+    }
+    ps_f2b_note(&ev, ts);
+
+    char hostname[256] = "";
+    if (ps_entry_field(j, "_HOSTNAME", hostname, sizeof(hostname)) == 0) {
+        for (char *c = hostname; *c; c++) {
+            if (*c < 0x20 || *c == 0x7f)
+                *c = '?';
+        }
+    }
+    char event_id[PS_EVENT_ID_MAX];
+    ps_entry_event_id(j, event_id, sizeof(event_id));
+    ps_log_f2b(&ev, hostname, ts, event_id);
+
+    if (g_config.webhook_url[0] == '\0' ||
+        g_config.webhook_delivery != PS_WEBHOOK_DIRECT)
+        return 1;
+    if (ps_f2b_post_allowed(&f2b_budget, mono))
+        ps_notify_fail2ban(&g_config, &ev, event_id, hostname, ts);
+    else if (ps_f2b_may_warn(&f2b_warn_budget, mono))
+        sd_journal_print(LOG_WARNING,
+                         "pamsignal: more than %d Fail2Ban bans and unbans "
+                         "in a minute; the rest of this minute's are in the "
+                         "journal but not posted to the webhook "
+                         "(webhook_delivery = journal sends every one)",
+                         PS_F2B_POSTS_PER_MIN);
+    return 1;
+}
+
+// How far back ps_f2b_seed reads, on top of banned_ip_window_sec: long
+// enough for the bans Fail2Ban keeps by default (bantime 10 minutes, with
+// bantime.increment up to a week) to still be active.
+#define PS_F2B_SEED_USEC (30ULL * 86400ULL * 1000000ULL)
+
+// Most entries ps_f2b_seed reads, so a host with a long ban history still
+// starts quickly.
+#define PS_F2B_SEED_MAX (4u * PS_F2B_SLOTS)
+
+// Fills f2b_table from the action's entries already in the journal, so a
+// restart of pamsignal does not forget the bans that came before it. It
+// reads newest first and stops once the table is full, so the bans kept
+// are the most recent ones; the table does not depend on the order
+// entries are read in.
+static void ps_f2b_seed(void) {
+    sd_journal *j = NULL;
+    if (sd_journal_open(&j, SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM) < 0)
+        return;
+    if (sd_journal_add_match(j, "SYSLOG_IDENTIFIER=" PS_F2B_IDENTIFIER, 0) <
+            0 ||
+        sd_journal_add_match(j, "_UID=0", 0) < 0 ||
+        sd_journal_seek_tail(j) < 0) {
+        sd_journal_close(j);
+        return;
+    }
+    uint64_t now = ps_clock_usec(CLOCK_REALTIME);
+    uint64_t back =
+        PS_F2B_SEED_USEC + (uint64_t)g_config.banned_ip_window_sec * 1000000ULL;
+    uint64_t cutoff = now > back ? now - back : 0;
+    unsigned count = 0, seen = 0, ips = 0;
+    while (seen < PS_F2B_SEED_MAX && ips < (unsigned)PS_F2B_SLOTS &&
+           sd_journal_previous(j) > 0) {
+        ps_f2b_event_t ev;
+        uint64_t ts;
+        if (sd_journal_get_realtime_usec(j, &ts) < 0)
+            continue;
+        if (ts < cutoff)
+            break;
+        seen++;
+        if (ps_entry_fail2ban(j) != 1 ||
+            ps_f2b_parse(ps_entry_field_exact, j, &ev) < 0)
+            continue;
+        if (ps_f2b_table_note(&f2b_table, &ev, ts, NULL) ==
+            PS_F2B_NOTE_INSERTED)
+            ips++;
+        count++;
+    }
+    sd_journal_close(j);
+    if (count > 0)
+        sd_journal_print(LOG_INFO,
+                         "pamsignal: read %u Fail2Ban ban entries (%u IPs) "
+                         "from the journal",
+                         count, ips);
+}
+
 static void ps_process_entry(sd_journal *j) {
     int stale = ps_entry_is_stale(j);
     if (stale == PS_STALE_OTHER_RUN) {
@@ -1370,7 +1686,7 @@ static void ps_process_entry(sd_journal *j) {
         return;
     }
 
-    if (ps_sudo_entry(j))
+    if (ps_f2b_entry(j) || ps_sudo_entry(j))
         return;
 
     ps_pam_event_t event;
@@ -1450,8 +1766,9 @@ static void ps_daemon_entry(sd_journal *j, void *ctx) {
     (IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_DELETE_SELF | \
      IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW)
 
-static const char *const ps_auth_identifiers[] = {"sshd", "sshd-session",
-                                                  "sudo", "su", "login"};
+// PS_F2B_IDENTIFIER: the pamsignal action for Fail2Ban (see ps_f2b_entry).
+static const char *const ps_auth_identifiers[] = {
+    "sshd", "sshd-session", "sudo", "su", "login", PS_F2B_IDENTIFIER};
 // Both ssh.service (Debian/Ubuntu) and sshd.service (Fedora/RHEL).
 static const char *const ps_auth_units[] = {"sshd.service", "ssh.service"};
 
@@ -1699,11 +2016,14 @@ static void ps_source_drain(ps_journal_watch_t *w, ps_source_t *s,
         // Only entries from a trusted executable enter the ring, so forged
         // entries cannot push real ones out of it. fn rejects them anyway.
         // A sudo entry without _EXE (a refused command, see ps_sudo_entry)
-        // is still checked against and moves the flush mark: that only
-        // compares journal timestamps, which no writer chooses.
+        // and an entry from the Fail2Ban action (written by root through
+        // logger, which exits before journald reads its _EXE) are still
+        // checked against and move the flush mark: that only compares
+        // journal timestamps, which no writer chooses.
         ps_entry_key_t key;
         int trusted = ps_entry_exe_trusted(s->j);
-        if ((trusted || ps_entry_sudo_without_exe(s->j)) &&
+        if ((trusted || ps_entry_sudo_without_exe(s->j) ||
+             ps_entry_fail2ban(s->j) == 1) &&
             ps_entry_key(s->j, &key) == 0) {
             key.dev = s->dev;
             key.ino = s->ino;
@@ -2077,6 +2397,9 @@ int ps_journal_watch_init(ps_journal_watch_t **w) {
         return PS_ERR_JOURNAL;
     }
 
+    // Bans from before this start, for login_from_banned_ip. Read before
+    // the sources open, so a ban written meanwhile is seen live instead.
+    ps_f2b_seed();
     ps_watch_scan(*w, 1, ps_daemon_entry, NULL);
     if ((*w)->source_count == 0)
         sd_journal_print(LOG_WARNING,

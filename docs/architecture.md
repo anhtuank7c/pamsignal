@@ -20,7 +20,7 @@ The numbers follow one authentication event:
 
 1. An SSH client, or a local user running `sudo` / `su` / `login`, tries to authenticate.
 2. The PAM service writes a log line to journald, which stamps it with trusted metadata (`_EXE`, `_PID`, `_UID`, `_HOSTNAME`).
-3. The daemon wakes on an inotify event and reads the entry from the journal file it was written to, keeping only the syslog identifiers sshd, sshd-session, sudo, su and login, plus anything from `ssh.service` / `sshd.service`.
+3. The daemon wakes on an inotify event and reads the entry from the journal file it was written to, keeping only the syslog identifiers sshd, sshd-session, sudo, su and login, plus anything from `ssh.service` / `sshd.service` and the entries of the [Fail2Ban action](configuration.md#fail2ban) (`pamsignal-fail2ban`).
 4. `utils.c` parses the message into a structured event.
 5. `journal_watch.c` writes the structured event back to the journal (see [Structured journal fields](#structured-journal-fields)).
 6. `notify.c` decides whether the event should alert and formats it.
@@ -33,9 +33,10 @@ The numbers follow one authentication event:
 | `main.c` | CLI parsing (`--check-config`, `--test-alert`, ...), refusing root, journal access check, startup order, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_NPROC` cap on curl children |
 | `init.c` | Signal handlers (atomic flags), automatic reaping of curl children, PID file |
 | `config.c` | INI parser, validation, `trusted_sources`, SIGHUP reload into a temporary struct |
-| `journal_watch.c` | Journal reading (one reader per active journal file), startup gate, event loop, `_EXE` spoof check, structured journal output, brute-force and login-after-failures tracking |
+| `journal_watch.c` | Journal reading (one reader per active journal file), startup gate, event loop, `_EXE` spoof check, structured journal output, brute-force, login-after-failures and banned-IP tracking |
 | `utils.c` | Anchored PAM message parsers, IP validation (`inet_pton`), log sanitization |
 | `sudo_cmd.c` | sudo's own command line: parser, forged-line check, joining lines sudo split, secret rules, detail levels |
+| `fail2ban.c` | The Fail2Ban action's entries: parser, jail and IP checks, the table of recent bans behind `login_from_banned_ip` |
 | `notify.c` | Notification-type filter and cooldown, chat text (compact / pretty), ECS JSON, memfd-backed curl config, fork+exec dispatch |
 
 ### Event flow
@@ -45,6 +46,8 @@ The numbers follow one authentication event:
 The journal record is always written before any alert is attempted. An entry that matches no PAM pattern, or whose `_EXE` is missing or is not a trusted binary, is dropped. Trusted means a path under `/usr/`, `/bin/`, `/sbin/`, `/lib/`, `/lib64/` or `/opt/` whose basename is `sshd`, `sshd-session`, `sudo`, `su`, `login` or `systemd-logind`. A per-event chat alert is skipped for sudo/su failures (those alert only as brute force) and for sources in `trusted_sources`; the brute-force and login-after-failures trackers still see every event.
 
 sudo's own command line (`alice : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=...`) takes a separate path through `sudo_cmd.c`, before the PAM parsers. sudo splits a line longer than about 960 bytes into several entries, the later ones starting `(command continued)`, and the first piece alone can look like a complete, harmless line. The pieces are therefore joined per sudo process (four lines at a time, up to 16 KB each), and a line is parsed once it is complete: when the same process writes anything else, normally its pam_unix session line, or after a second without another piece. A piece that arrives after its line was handed on and carries fields is reported as `sudo_log_forged`. A refused command has no session line, so it is reported when that second has passed. A sudo entry must come from a trusted `sudo` binary or, since sudo usually exits before journald reads its executable, have no `_EXE` and a `_COMM` of `sudo`. Both are read from `/proc` after the line arrives, so a program could send a line and then exec sudo to borrow them; the line must therefore also name the account of the `_UID` the kernel attached to it, unless that is root (see [Configuration → sudo commands](configuration.md#sudo-commands)). sudo writes `TTY=`, `CHROOT=` (with `-R`) and `PWD=` before `USER=`; a line naming one user and one command with its fields out of that order is reported as `sudo_log_forged`. journald's rate limit can drop pieces of a split line during a burst of log traffic; the line is then read from the pieces that arrived, so a flood timed with a long sudo command can leave only its harmless-looking first piece.
+
+The [Fail2Ban action](configuration.md#fail2ban) writes its entries with `logger --journald`, which usually exits before journald reads its `/proc` entry, so there is no `_EXE` to check. Fail2Ban runs its actions as root, and only entries with `_UID=0` are read; any other writer of the `pamsignal-fail2ban` identifier is ignored. The jail must be 1 to 63 letters, digits, `-`, `_` or `.`, and the IP must parse with `inet_pton`; it is stored in its canonical form, so `2001:DB8::1` and `2001:db8::1` are one address, and an IPv4-mapped `::ffff:192.0.2.1` is `192.0.2.1`. Each ban and unban is recorded in a table of 4096 IPs, keeping the last ban and the last unban apart, so entries read out of order give the same answer; when the table is full the IP whose ban ended first is dropped (a permanent ban last), with a warning if that ban still counted for `banned_ip_window_sec`. At start the daemon reads the action's entries of the last 30 days, plus `banned_ip_window_sec`, back from the journal into that table, newest first, until 16384 entries or 4096 IPs. In direct mode `ip_banned` and `ip_unbanned` webhooks are limited to 30 a minute: each is a curl child, and a Fail2Ban restart bans every IP again at once.
 
 ### Lifecycle
 
@@ -128,6 +131,8 @@ Login and session entries use `PRIORITY=5` (notice). The detections pamsignal wr
 | sudo refused | 4 (warning) | `sudo_denied`, `authentication,intrusion_detection`, `alert`, `failure`, `8` | the sudo fields below |
 | Secret on a sudo command line | 4 (warning) | `secret_on_command_line`, `process`, `alert`, `unknown`, `5` | the sudo fields below |
 | Forged sudo line | 4 (warning) | `sudo_log_forged`, `process,intrusion_detection`, `alert`, `unknown`, `8` | the sudo fields below, all empty but `USER_NAME`, `PROCESS_PID`, `PROCESS_USER_ID` and `PAMSIGNAL_SUDO_DETAIL` |
+| Fail2Ban ban / unban | 5 (notice) | `ip_banned` or `ip_unbanned`, `network,intrusion_detection`, `event`, `unknown`, `3` | `SOURCE_IP`, `HOST_HOSTNAME`, `PAMSIGNAL_FAIL2BAN_JAIL`, `PAMSIGNAL_FAIL2BAN_FAILURES` and `PAMSIGNAL_FAIL2BAN_BANTIME_SEC` (empty when not reported; `-1` = permanent), `PAMSIGNAL_FAIL2BAN_RESTORED` |
+| Login from a banned IP | 2 (crit) | `login_from_banned_ip`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_AUTH_METHOD`, `PAMSIGNAL_SSH_KEY_TYPE`, `PAMSIGNAL_SSH_KEY_FINGERPRINT`, `PAMSIGNAL_FAIL2BAN_JAIL`, `PAMSIGNAL_FAIL2BAN_BANNED_USEC` (0 when unknown), `PAMSIGNAL_FAIL2BAN_STILL_BANNED` (`0` or `1`), `PAMSIGNAL_FAIL2BAN_ENDED_USEC` (0 while banned), `PAMSIGNAL_BANNED_IP_WINDOW_SEC` |
 
 In a detection, `PROCESS_PID` is the PID from the attempt that crossed the threshold (or the successful login), `PAMSIGNAL_ATTEMPTS` is the number of failures that crossed it, `PAMSIGNAL_FAILURES` is the length of the run before the successful login, and `PAMSIGNAL_WINDOW_SEC` is the configured `fail_window_sec`.
 
@@ -155,7 +160,7 @@ Every entry, login, session or detection, also carries identity fields, so a con
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `EVENT_ID` | `0102...0f10-0000000000001f3b` | Stable ID of the event, sent as ECS `event.id`. Built from the source PAM entry's journal sequence number ID and sequence number, so the same entry read twice gets the same ID. Detections add `-bf` (brute force) or `-laf` (login after failures) to the ID of the entry that triggered them. If the source position cannot be read the ID is random |
+| `EVENT_ID` | `0102...0f10-0000000000001f3b` | Stable ID of the event, sent as ECS `event.id`. Built from the source PAM entry's journal sequence number ID and sequence number, so the same entry read twice gets the same ID. Detections add `-bf` (brute force), `-laf` (login after failures) or `-ban` (login from a banned IP) to the ID of the entry that triggered them; a Fail2Ban ban or unban takes the ID of the action's entry. If the source position cannot be read the ID is random |
 | `PAMSIGNAL_STREAM` | `5f0c...9a21` | 32 hex digits, chosen at random each time the daemon starts (systemd's invocation ID if no random bytes are available) |
 | `EVENT_SEQUENCE` | `42` | 1, 2, 3, ... within the stream. A missing number means a lost entry; a new stream means the daemon restarted |
 | `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | When the source PAM entry was written, in microseconds since the epoch (the webhook's `@timestamp`). The entry's own `__REALTIME_TIMESTAMP` is a little later |
@@ -191,6 +196,10 @@ journalctl -t pamsignal EVENT_ACTION=brute_force_detected
 
 # Logins that succeeded right after a run of failures
 journalctl -t pamsignal EVENT_ACTION=login_after_failures
+
+# Fail2Ban bans, and logins from banned IPs
+journalctl -t pamsignal EVENT_ACTION=ip_banned
+journalctl -t pamsignal EVENT_ACTION=login_from_banned_ip
 
 # Commands alice ran with sudo, and the ones sudo refused
 journalctl -t pamsignal EVENT_ACTION=sudo_command USER_NAME=alice

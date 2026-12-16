@@ -572,6 +572,251 @@ static void test_parse_login_after_failures(void **state) {
     assert_int_equal(e.ev.auth_method, PS_AUTH_PUBLICKEY);
 }
 
+static void test_parse_fail2ban(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    ps_config_defaults(&cfg);
+    char buf[4096];
+    const char *ban[] = {"EVENT_ACTION",
+                         "ip_banned",
+                         "EVENT_ID",
+                         EVID,
+                         "PAMSIGNAL_STREAM",
+                         STREAM,
+                         "EVENT_SEQUENCE",
+                         "7",
+                         "PAMSIGNAL_TIMESTAMP_USEC",
+                         "1700000000000000",
+                         "HOST_HOSTNAME",
+                         "web-01",
+                         "SOURCE_IP",
+                         "2001:DB8::1",
+                         "PAMSIGNAL_FAIL2BAN_JAIL",
+                         "sshd",
+                         "PAMSIGNAL_FAIL2BAN_FAILURES",
+                         "5",
+                         "PAMSIGNAL_FAIL2BAN_BANTIME_SEC",
+                         "-1",
+                         "PAMSIGNAL_FAIL2BAN_RESTORED",
+                         "1",
+                         NULL};
+    ps_fwd_entry_t e;
+    assert_int_equal(parse(ban, &e), PS_FWD_FAIL2BAN);
+    assert_int_equal(e.f2b.action, PS_F2B_BAN);
+    assert_string_equal(e.f2b.ip, "2001:db8::1");
+    assert_string_equal(e.f2b.jail, "sshd");
+    assert_int_equal(e.f2b.failures, 5);
+    assert_int_equal(e.f2b.bantime_sec, -1);
+    assert_int_equal(e.f2b.restored, 1);
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(strstr(buf, "\"action\":\"ip_banned\""));
+    assert_non_null(strstr(buf, "\"source\":{\"ip\":\"2001:db8::1\"}"));
+    assert_non_null(strstr(buf, "\"fail2ban\":{\"jail\":\"sshd\","
+                                "\"failures\":5,\"bantime_sec\":-1,"
+                                "\"restored\":true}"));
+    assert_non_null(strstr(buf, "\"sequence\":7,"));
+
+    // The daemon writes empty fields for what Fail2Ban did not report.
+    const char *unknown[] = {"EVENT_ACTION",
+                             "ip_banned",
+                             "EVENT_ID",
+                             EVID,
+                             "PAMSIGNAL_STREAM",
+                             STREAM,
+                             "EVENT_SEQUENCE",
+                             "8",
+                             "PAMSIGNAL_TIMESTAMP_USEC",
+                             "1700000000000000",
+                             "SOURCE_IP",
+                             "203.0.113.7",
+                             "PAMSIGNAL_FAIL2BAN_JAIL",
+                             "sshd",
+                             "PAMSIGNAL_FAIL2BAN_FAILURES",
+                             "",
+                             "PAMSIGNAL_FAIL2BAN_BANTIME_SEC",
+                             "",
+                             "PAMSIGNAL_FAIL2BAN_RESTORED",
+                             "0",
+                             NULL};
+    assert_int_equal(parse(unknown, &e), PS_FWD_FAIL2BAN);
+    assert_int_equal(e.f2b.failures, -1);
+    assert_int_equal(e.f2b.bantime_sec, PS_F2B_BANTIME_UNKNOWN);
+    assert_int_equal(e.f2b.restored, 0);
+
+    const char *unban[] = {"EVENT_ACTION",
+                           "ip_unbanned",
+                           "EVENT_ID",
+                           EVID,
+                           "PAMSIGNAL_STREAM",
+                           STREAM,
+                           "EVENT_SEQUENCE",
+                           "9",
+                           "PAMSIGNAL_TIMESTAMP_USEC",
+                           "1700000000000000",
+                           "SOURCE_IP",
+                           "203.0.113.7",
+                           "PAMSIGNAL_FAIL2BAN_JAIL",
+                           "sshd",
+                           NULL};
+    assert_int_equal(parse(unban, &e), PS_FWD_FAIL2BAN);
+    assert_int_equal(e.f2b.action, PS_F2B_UNBAN);
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(strstr(buf, "\"action\":\"ip_unbanned\""));
+
+    // A bad jail or IP is skipped.
+    const char *bad_jail[] = {"EVENT_ACTION",
+                              "ip_banned",
+                              "EVENT_ID",
+                              EVID,
+                              "PAMSIGNAL_STREAM",
+                              STREAM,
+                              "EVENT_SEQUENCE",
+                              "3",
+                              "PAMSIGNAL_TIMESTAMP_USEC",
+                              "5",
+                              "SOURCE_IP",
+                              "203.0.113.7",
+                              "PAMSIGNAL_FAIL2BAN_JAIL",
+                              "ss\"hd",
+                              NULL};
+    assert_int_equal(parse(bad_jail, &e), PS_FWD_SKIP);
+    const char *no_ip[] = {"EVENT_ACTION",
+                           "ip_unbanned",
+                           "EVENT_ID",
+                           EVID,
+                           "PAMSIGNAL_STREAM",
+                           STREAM,
+                           "EVENT_SEQUENCE",
+                           "3",
+                           "PAMSIGNAL_TIMESTAMP_USEC",
+                           "5",
+                           "PAMSIGNAL_FAIL2BAN_JAIL",
+                           "sshd",
+                           NULL};
+    assert_int_equal(parse(no_ip, &e), PS_FWD_SKIP);
+}
+
+static void test_parse_banned_login(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    ps_config_defaults(&cfg);
+    char buf[4096];
+    const char *kv[] = {"EVENT_ACTION",
+                        "login_from_banned_ip",
+                        "EVENT_ID",
+                        EVID "-ban",
+                        "PAMSIGNAL_STREAM",
+                        STREAM,
+                        "EVENT_SEQUENCE",
+                        "13",
+                        "PAMSIGNAL_TIMESTAMP_USEC",
+                        "1700000000000000",
+                        "USER_NAME",
+                        "deploy",
+                        "SOURCE_IP",
+                        "198.51.100.4",
+                        "SOURCE_PORT",
+                        "4000",
+                        "SERVICE_NAME",
+                        "sshd",
+                        "PAMSIGNAL_AUTH_METHOD",
+                        "password",
+                        "PAMSIGNAL_SSH_KEY_TYPE",
+                        "",
+                        "PAMSIGNAL_SSH_KEY_FINGERPRINT",
+                        "",
+                        "PAMSIGNAL_FAIL2BAN_JAIL",
+                        "sshd",
+                        "PAMSIGNAL_FAIL2BAN_BANNED_USEC",
+                        "1699999000000000",
+                        "PAMSIGNAL_FAIL2BAN_STILL_BANNED",
+                        "0",
+                        "PAMSIGNAL_FAIL2BAN_ENDED_USEC",
+                        "1699999600000000",
+                        "PAMSIGNAL_BANNED_IP_WINDOW_SEC",
+                        "86400",
+                        NULL};
+    ps_fwd_entry_t e;
+    assert_int_equal(parse(kv, &e), PS_FWD_BANNED_LOGIN);
+    assert_string_equal(e.ban.jail, "sshd");
+    assert_int_equal(e.ban.still_banned, 0);
+    assert_true(e.ban.banned_usec == 1699999000000000ULL);
+    assert_true(e.ban.ended_usec == 1699999600000000ULL);
+    assert_int_equal(e.window_sec, 86400);
+    assert_int_equal(e.ev.type, PS_EVENT_LOGIN_SUCCESS);
+    assert_int_equal(ps_format_forward_json(&cfg, &e, buf, sizeof(buf)), 0);
+    assert_non_null(strstr(buf, "\"action\":\"login_from_banned_ip\""));
+    assert_non_null(strstr(buf, "\"severity\":9"));
+    assert_non_null(strstr(buf, "\"still_banned\":false,"
+                                "\"ended_at\":\"2023-11-14T22:06:40+0000\","
+                                "\"window_sec\":86400}"));
+    assert_null(strstr(buf, "\"ssh_key\""));
+}
+
+static void test_parse_banned_login_rejects(void **state) {
+    (void)state;
+    ps_fwd_entry_t e;
+    // STILL_BANNED must be 0 or 1.
+    const char *bad_still[] = {"EVENT_ACTION",
+                               "login_from_banned_ip",
+                               "EVENT_ID",
+                               EVID "-ban",
+                               "PAMSIGNAL_STREAM",
+                               STREAM,
+                               "EVENT_SEQUENCE",
+                               "3",
+                               "PAMSIGNAL_TIMESTAMP_USEC",
+                               "5",
+                               "SOURCE_IP",
+                               "198.51.100.4",
+                               "PAMSIGNAL_FAIL2BAN_JAIL",
+                               "sshd",
+                               "PAMSIGNAL_FAIL2BAN_STILL_BANNED",
+                               "2",
+                               "PAMSIGNAL_BANNED_IP_WINDOW_SEC",
+                               "60",
+                               NULL};
+    assert_int_equal(parse(bad_still, &e), PS_FWD_SKIP);
+    // The window is required.
+    const char *no_window[] = {"EVENT_ACTION",
+                               "login_from_banned_ip",
+                               "EVENT_ID",
+                               EVID "-ban",
+                               "PAMSIGNAL_STREAM",
+                               STREAM,
+                               "EVENT_SEQUENCE",
+                               "3",
+                               "PAMSIGNAL_TIMESTAMP_USEC",
+                               "5",
+                               "SOURCE_IP",
+                               "198.51.100.4",
+                               "PAMSIGNAL_FAIL2BAN_JAIL",
+                               "sshd",
+                               "PAMSIGNAL_FAIL2BAN_STILL_BANNED",
+                               "1",
+                               NULL};
+    assert_int_equal(parse(no_window, &e), PS_FWD_SKIP);
+    // So is a source IP.
+    const char *no_ip[] = {"EVENT_ACTION",
+                           "login_from_banned_ip",
+                           "EVENT_ID",
+                           EVID "-ban",
+                           "PAMSIGNAL_STREAM",
+                           STREAM,
+                           "EVENT_SEQUENCE",
+                           "3",
+                           "PAMSIGNAL_TIMESTAMP_USEC",
+                           "5",
+                           "PAMSIGNAL_FAIL2BAN_JAIL",
+                           "sshd",
+                           "PAMSIGNAL_FAIL2BAN_STILL_BANNED",
+                           "1",
+                           "PAMSIGNAL_BANNED_IP_WINDOW_SEC",
+                           "60",
+                           NULL};
+    assert_int_equal(parse(no_ip, &e), PS_FWD_SKIP);
+}
+
 static void test_parse_heartbeat(void **state) {
     (void)state;
     const char *kv[] = {"EVENT_ACTION",
@@ -1242,6 +1487,9 @@ int main(void) {
         cmocka_unit_test(test_parse_brute_local),
         cmocka_unit_test(test_parse_brute_bad_ip_without_target_skipped),
         cmocka_unit_test(test_parse_login_after_failures),
+        cmocka_unit_test(test_parse_fail2ban),
+        cmocka_unit_test(test_parse_banned_login),
+        cmocka_unit_test(test_parse_banned_login_rejects),
         cmocka_unit_test(test_parse_heartbeat),
         cmocka_unit_test(test_parse_skips_incomplete),
         cmocka_unit_test(test_parse_invalid_source_ip_dropped),

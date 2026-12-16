@@ -2250,6 +2250,221 @@ static void test_sudo_pretty(void **state) {
         assert_string_not_equal(m.rows[i].label, "Program");
 }
 
+// --- Fail2Ban ---
+
+static ps_f2b_event_t make_f2b_ban(void) {
+    ps_f2b_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.action = PS_F2B_BAN;
+    snprintf(ev.jail, sizeof(ev.jail), "sshd");
+    snprintf(ev.ip, sizeof(ev.ip), "203.0.113.7");
+    ev.failures = 5;
+    ev.bantime_sec = 600;
+    return ev;
+}
+
+static void test_f2b_json_ban(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_with_labels(&cfg, "aws", NULL);
+    ps_f2b_event_t ev = make_f2b_ban();
+    char buf[2048];
+    format_f2b_json(&cfg, &ev, "abc-ban", "web-01", 1700000000000000ULL, buf,
+                    sizeof(buf));
+    assert_string_equal(
+        buf, "{\"@timestamp\":\"2023-11-14T22:13:20+0000\","
+             "\"event\":{\"id\":\"abc-ban\",\"action\":\"ip_banned\","
+             "\"category\":[\"network\",\"intrusion_detection\"],"
+             "\"kind\":\"event\",\"outcome\":\"unknown\",\"severity\":3,"
+             "\"module\":\"pamsignal\",\"dataset\":\"pamsignal.events\"},"
+             "\"host\":{\"hostname\":\"web-01\"},"
+             "\"source\":{\"ip\":\"203.0.113.7\"},"
+             "\"pamsignal\":{\"event_type\":\"IP_BANNED\","
+             "\"fail2ban\":{\"jail\":\"sshd\",\"failures\":5,"
+             "\"bantime_sec\":600,\"restored\":false}},"
+             "\"labels\":{\"provider\":\"aws\"}}");
+
+    // Permanent, restored, failures unknown.
+    ev.failures = -1;
+    ev.bantime_sec = -1;
+    ev.restored = 1;
+    format_f2b_json(&cfg, &ev, NULL, "web-01", 1700000000000000ULL, buf,
+                    sizeof(buf));
+    assert_non_null(strstr(buf, "\"fail2ban\":{\"jail\":\"sshd\","
+                                "\"bantime_sec\":-1,\"restored\":true}}"));
+    assert_null(strstr(buf, "\"failures\""));
+    assert_null(strstr(buf, "\"id\""));
+
+    ev.bantime_sec = PS_F2B_BANTIME_UNKNOWN;
+    format_f2b_json(&cfg, &ev, NULL, "web-01", 1700000000000000ULL, buf,
+                    sizeof(buf));
+    assert_null(strstr(buf, "\"bantime_sec\""));
+}
+
+static void test_f2b_json_unban(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_f2b_event_t ev = make_f2b_ban();
+    ev.action = PS_F2B_UNBAN;
+    char buf[2048];
+    format_f2b_json(&cfg, &ev, NULL, "web\"01", 1700000000000000ULL, buf,
+                    sizeof(buf));
+    assert_non_null(strstr(buf, "\"action\":\"ip_unbanned\""));
+    assert_non_null(strstr(buf, "\"event_type\":\"IP_UNBANNED\""));
+    assert_non_null(strstr(buf, "\"fail2ban\":{\"jail\":\"sshd\"}}"));
+    assert_non_null(strstr(buf, "\"hostname\":\"web\\\"01\""));
+    assert_null(strstr(buf, "\"restored\""));
+    assert_int_equal(buf[strlen(buf) - 1], '}');
+
+    // Too small a buffer gives nothing rather than broken JSON.
+    format_f2b_json(&cfg, &ev, NULL, "web-01", 1700000000000000ULL, buf, 64);
+    assert_string_equal(buf, "");
+}
+
+static ps_f2b_ban_info_t make_ban_info(int still) {
+    ps_f2b_ban_info_t b;
+    memset(&b, 0, sizeof(b));
+    snprintf(b.jail, sizeof(b.jail), "sshd");
+    b.banned_usec = 1699999000000000ULL; // 2023-11-14T21:56:40+0000
+    b.still_banned = still;
+    b.ended_usec = still ? 0 : 1699999600000000ULL; // 22:06:40
+    return b;
+}
+
+static void test_banned_login_text(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_with_labels(&cfg, "aws", NULL);
+    ps_pam_event_t e = make_login_with_key();
+    ps_f2b_ban_info_t b = make_ban_info(1);
+    char buf[1024];
+    format_banned_login_text(&cfg, &e, &b, buf, sizeof(buf));
+    assert_string_equal(
+        buf, "[CRIT]   auth.login_from_banned_ip user=alice src=192.0.2.1:22 "
+             "jail=sshd banned=2023-11-14T21:56:40+0000 ban_end=active "
+             "host=webserver01 service=sshd auth=publickey key=" TEST_FP
+             " key_type=ED25519 pid=1234 ts=2023-11-14T22:13:20+0000 "
+             "provider=aws");
+
+    b = make_ban_info(0);
+    b.banned_usec = 0;
+    e = make_login_success();
+    format_banned_login_text(&cfg, &e, &b, buf, sizeof(buf));
+    assert_non_null(
+        strstr(buf, "banned=unknown ban_end=2023-11-14T22:06:40+0000 host="));
+    assert_null(strstr(buf, "key="));
+}
+
+static void test_banned_login_json(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_login_with_key();
+    ps_f2b_ban_info_t b = make_ban_info(1);
+    char buf[4096];
+    format_banned_login_json(&cfg, "abc", &e, &b, 86400, buf, sizeof(buf));
+    assert_non_null(strstr(buf, "\"event\":{\"id\":\"abc\","
+                                "\"action\":\"login_from_banned_ip\","
+                                "\"category\":[\"authentication\","
+                                "\"intrusion_detection\"],"
+                                "\"kind\":\"alert\",\"outcome\":\"success\","
+                                "\"severity\":9,"));
+    assert_non_null(
+        strstr(buf, "\"source\":{\"ip\":\"192.0.2.1\",\"port\":22}"));
+    assert_non_null(strstr(buf, "\"event_type\":\"LOGIN_FROM_BANNED_IP\""));
+    assert_non_null(strstr(buf, "\"ssh_key\":{\"type\":\"ED25519\","
+                                "\"fingerprint\":\"" TEST_FP "\"}"));
+    assert_non_null(strstr(buf, "\"fail2ban\":{\"jail\":\"sshd\","
+                                "\"banned_at\":\"2023-11-14T21:56:40+0000\","
+                                "\"still_banned\":true,"
+                                "\"window_sec\":86400}}}"));
+
+    b = make_ban_info(0);
+    b.banned_usec = 0;
+    e = make_login_success();
+    format_banned_login_json(&cfg, NULL, &e, &b, 3600, buf, sizeof(buf));
+    assert_non_null(strstr(buf, "\"fail2ban\":{\"jail\":\"sshd\","
+                                "\"still_banned\":false,"
+                                "\"ended_at\":\"2023-11-14T22:06:40+0000\","
+                                "\"window_sec\":3600}}}"));
+    assert_null(strstr(buf, "\"ssh_key\""));
+    assert_null(strstr(buf, "\"banned_at\""));
+}
+
+static void test_banned_login_json_worst_case(void **state) {
+    (void)state;
+    char quotes[64];
+    memset(quotes, '"', sizeof(quotes) - 1);
+    quotes[sizeof(quotes) - 1] = '\0';
+    ps_config_t cfg;
+    make_cfg_with_labels(&cfg, quotes, quotes);
+    ps_pam_event_t e = make_login_with_key();
+    memset(e.username, '"', sizeof(e.username) - 1);
+    memset(e.hostname, '"', sizeof(e.hostname) - 1);
+    memset(e.ssh_key_type, '"', sizeof(e.ssh_key_type) - 1);
+    memset(e.ssh_key_fingerprint, '"', sizeof(e.ssh_key_fingerprint) - 1);
+    memset(e.source_ip, '9', sizeof(e.source_ip) - 1);
+    e.port = 65535;
+    e.pid = 2147483647;
+    ps_f2b_ban_info_t b = make_ban_info(0);
+    memset(b.jail, 'j', sizeof(b.jail) - 1);
+    char id[PS_EVENT_ID_MAX];
+    memset(id, 'a', sizeof(id) - 1);
+    id[sizeof(id) - 1] = '\0';
+
+    char buf[4096];
+    format_banned_login_json(&cfg, id, &e, &b, PS_MAX_BANNED_IP_WINDOW_SEC, buf,
+                             sizeof(buf));
+    assert_true(strlen(buf) > 0);
+    assert_int_equal(buf[strlen(buf) - 1], '}');
+    assert_non_null(strstr(buf, "\"window_sec\":2592000}"));
+}
+
+static void test_banned_login_pretty(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_pam_event_t e = make_login_with_key();
+    ps_f2b_ban_info_t b = make_ban_info(1);
+    ps_pretty_msg_t m;
+    build_pretty_banned_login(&cfg, &e, &b, &m);
+    assert_string_equal(m.title, "Login from a banned IP");
+    assert_string_equal(m.note, "Fail2Ban still bans this address");
+    char buf[PS_CHAT_TEXT_MAX];
+    assert_int_equal(render_pretty(&m, PS_MARKUP_TELEGRAM, buf, sizeof(buf)),
+                     0);
+    assert_non_null(strstr(
+        buf, "<b>Ban:</b> <code>sshd since 2023-11-14 21:56 +0000, still "
+             "active</code>"));
+    assert_non_null(strstr(buf, "<b>Key:</b>"));
+
+    b = make_ban_info(0);
+    b.banned_usec = 0;
+    build_pretty_banned_login(&cfg, &e, &b, &m);
+    assert_string_equal(m.note, "Fail2Ban banned this address before");
+    assert_int_equal(render_pretty(&m, PS_MARKUP_TELEGRAM, buf, sizeof(buf)),
+                     0);
+    assert_non_null(strstr(
+        buf, "<b>Ban:</b> <code>sshd, unknown to 2023-11-14 22:06 +0000"));
+    assert_true(m.row_count <= PS_PRETTY_MAX_ROWS);
+}
+
+// Turned off, or no channel set: nothing is sent and nothing crashes.
+static void test_notify_fail2ban_no_channels(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    make_cfg_default(&cfg);
+    ps_f2b_event_t ev = make_f2b_ban();
+    ps_notify_fail2ban(&cfg, &ev, NULL, "web-01", 1700000000000000ULL);
+    ps_notify_fail2ban(&cfg, NULL, NULL, "web-01", 1700000000000000ULL);
+    ps_pam_event_t e = make_login_success();
+    ps_f2b_ban_info_t b = make_ban_info(1);
+    ps_notify_banned_ip_login(&cfg, NULL, &e, &b, 86400, 1);
+    cfg.enable_notification_type &= ~PS_NOTIFY_BANNED_IP_LOGIN;
+    ps_notify_banned_ip_login(&cfg, NULL, &e, &b, 86400, 1);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_keep_fd_at_clears_cloexec_in_place),
@@ -2306,6 +2521,13 @@ int main(void) {
         cmocka_unit_test(test_sudo_json_redacted_and_full),
         cmocka_unit_test(test_sudo_json_denied_and_forged),
         cmocka_unit_test(test_sudo_json_worst_case),
+        cmocka_unit_test(test_f2b_json_ban),
+        cmocka_unit_test(test_f2b_json_unban),
+        cmocka_unit_test(test_banned_login_text),
+        cmocka_unit_test(test_banned_login_json),
+        cmocka_unit_test(test_banned_login_json_worst_case),
+        cmocka_unit_test(test_banned_login_pretty),
+        cmocka_unit_test(test_notify_fail2ban_no_channels),
         cmocka_unit_test(test_sudo_text),
         cmocka_unit_test(test_sudo_pretty),
         cmocka_unit_test(test_pretty_sudo_session_rows),

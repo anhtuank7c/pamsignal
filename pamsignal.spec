@@ -104,6 +104,11 @@ fi
 %{_mandir}/man5/pamsignal.conf.5*
 %dir %attr(0750,root,pamsignal) %{_sysconfdir}/pamsignal
 %config(noreplace) %attr(0640,root,pamsignal) %{_sysconfdir}/pamsignal/pamsignal.conf
+# Fail2Ban action. The directories are co-owned so the file has a parent
+# when fail2ban is not installed; fail2ban is not required.
+%dir %{_sysconfdir}/fail2ban
+%dir %{_sysconfdir}/fail2ban/action.d
+%config(noreplace) %{_sysconfdir}/fail2ban/action.d/pamsignal.conf
 
 %changelog
 * Fri May 08 2026 Tuan Nguyen <anhtuank7c@hotmail.com> - 0.4.0-1

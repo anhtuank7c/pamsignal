@@ -1625,6 +1625,119 @@ static void test_sudo_chat_cooldown(void **state) {
     assert_true(ps_sudo_chat_allowed(PS_SUDO_EV_DENIED, "bob", "/bin/x", t));
 }
 
+// --- login_from_banned_ip ---
+
+#define F2B_SEC 1000000ULL
+
+static void f2b_note(ps_f2b_action_t action, const char *ip, long long bantime,
+                     uint64_t ts) {
+    ps_f2b_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.action = action;
+    snprintf(ev.jail, sizeof(ev.jail), "sshd");
+    assert_int_equal(ps_ip_normalize(ip, ev.ip, sizeof(ev.ip)), 0);
+    ev.failures = -1;
+    ev.bantime_sec = bantime;
+    ps_f2b_table_note(&f2b_table, &ev, ts, NULL);
+}
+
+static void test_banned_ip_login_flagged(void **state) {
+    (void)state;
+    setup_config(5, 300, 100, 60);
+    memset(&f2b_table, 0, sizeof(f2b_table));
+    const uint64_t t0 = 1700000000000000ULL;
+    f2b_note(PS_F2B_BAN, "203.0.113.7", 600, t0);
+
+    // During the ban.
+    ps_pam_event_t ok =
+        make_login_success("203.0.113.7", "alice", t0 + 60 * F2B_SEC);
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 1);
+    ps_f2b_slot_t *s =
+        ps_f2b_table_hit(&f2b_table, "203.0.113.7", t0 + 60 * F2B_SEC, 1);
+    assert_non_null(s);
+    assert_true(s->alert_usec == t0 + 60 * F2B_SEC);
+
+    // Inside the chat cooldown: still flagged, chat mark unchanged.
+    ok.timestamp_usec = t0 + 90 * F2B_SEC;
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 1);
+    assert_true(s->alert_usec == t0 + 60 * F2B_SEC);
+    ok.timestamp_usec = t0 + 120 * F2B_SEC;
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 1);
+    assert_true(s->alert_usec == t0 + 120 * F2B_SEC);
+
+    // A day after the ban ended is still flagged by default; past it, not.
+    ok.timestamp_usec = t0 + 600 * F2B_SEC + 86400ULL * F2B_SEC;
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 1);
+    ok.timestamp_usec += 1;
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 0);
+}
+
+static void test_banned_ip_login_not_flagged(void **state) {
+    (void)state;
+    setup_config(5, 300, 100, 60);
+    memset(&f2b_table, 0, sizeof(f2b_table));
+    const uint64_t t0 = 1700000000000000ULL;
+    f2b_note(PS_F2B_BAN, "203.0.113.7", -1, t0);
+
+    ps_pam_event_t other =
+        make_login_success("203.0.113.8", "alice", t0 + F2B_SEC);
+    assert_int_equal(ps_check_login_from_banned_ip(&other), 0);
+    ps_pam_event_t local = make_login_success("", "alice", t0 + F2B_SEC);
+    assert_int_equal(ps_check_login_from_banned_ip(&local), 0);
+
+    // Turned off.
+    g_config.banned_ip_window_sec = 0;
+    ps_pam_event_t ok =
+        make_login_success("203.0.113.7", "alice", t0 + F2B_SEC);
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 0);
+
+    // trusted_sources does not hide it.
+    setup_config(5, 300, 100, 60);
+    g_config.trusted_sources[0] =
+        (ps_cidr_t){.family = AF_INET, .addr = {203, 0, 113}, .prefix_len = 24};
+    g_config.trusted_sources_count = 1;
+    assert_int_equal(ps_config_ip_trusted(&g_config, "203.0.113.7"), 1);
+    assert_int_equal(ps_check_login_from_banned_ip(&ok), 1);
+}
+
+// ip_banned / ip_unbanned webhooks: 30 a minute, then a new minute.
+static void test_f2b_post_budget(void **state) {
+    (void)state;
+    ps_f2b_budget_t b = {0};
+    const uint64_t t0 = 5000000ULL;
+    for (int i = 0; i < PS_F2B_POSTS_PER_MIN; i++)
+        assert_int_equal(ps_f2b_post_allowed(&b, t0 + (uint64_t)i), 1);
+    assert_int_equal(ps_f2b_post_allowed(&b, t0 + 1000), 0);
+    assert_int_equal(ps_f2b_post_allowed(&b, t0 + PS_F2B_MINUTE_USEC - 1), 0);
+    assert_int_equal(ps_f2b_post_allowed(&b, t0 + PS_F2B_MINUTE_USEC), 1);
+    assert_int_equal(b.count, 1);
+    // A clock that went back starts a new minute instead of blocking.
+    assert_int_equal(ps_f2b_post_allowed(&b, t0 - 1), 1);
+    assert_int_equal(b.count, 1);
+}
+
+static void test_f2b_may_warn(void **state) {
+    (void)state;
+    uint64_t last = 0;
+    const uint64_t t0 = 7000000ULL;
+    assert_int_equal(ps_f2b_may_warn(&last, t0), 1);
+    assert_int_equal(ps_f2b_may_warn(&last, t0 + 1), 0);
+    assert_int_equal(ps_f2b_may_warn(&last, t0 + PS_F2B_MINUTE_USEC - 1), 0);
+    assert_int_equal(ps_f2b_may_warn(&last, t0 + PS_F2B_MINUTE_USEC), 1);
+    // A clock that went back does not silence it.
+    assert_int_equal(ps_f2b_may_warn(&last, t0), 1);
+}
+
+// Entries from the action are trusted by _UID, which journald sets.
+static void test_f2b_identifier_is_auth_source(void **state) {
+    (void)state;
+    int found = 0;
+    for (size_t i = 0;
+         i < sizeof(ps_auth_identifiers) / sizeof(ps_auth_identifiers[0]); i++)
+        found |= strcmp(ps_auth_identifiers[i], PS_F2B_IDENTIFIER) == 0;
+    assert_true(found);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_init_zero_capacity_rejected, teardown),
@@ -1677,6 +1790,11 @@ int main(void) {
             test_after_failures_chat_alert_respects_cooldown, teardown),
         cmocka_unit_test_teardown(test_dispatch_trusted_source_still_tracked,
                                   teardown),
+        cmocka_unit_test(test_banned_ip_login_flagged),
+        cmocka_unit_test(test_banned_ip_login_not_flagged),
+        cmocka_unit_test(test_f2b_identifier_is_auth_source),
+        cmocka_unit_test(test_f2b_post_budget),
+        cmocka_unit_test(test_f2b_may_warn),
         cmocka_unit_test(test_sudo_chat_cooldown),
         cmocka_unit_test(test_uid_may_name),
         cmocka_unit_test(test_trusted_exe_accepts_canonical_paths),

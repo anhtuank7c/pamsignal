@@ -346,6 +346,12 @@ static int run_check_config(void) {
                                                              : "compact");
     printf("  sudo commands: %s\n",
            ps_sudo_detail_str(g_config.sudo_command_detail));
+    if (g_config.banned_ip_window_sec > 0)
+        printf("  logins from Fail2Ban-banned IPs: flagged up to %d s after "
+               "the ban ends\n",
+               g_config.banned_ip_window_sec);
+    else
+        printf("  logins from Fail2Ban-banned IPs: off\n");
     return 0;
 }
 
