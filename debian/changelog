@@ -1,3 +1,15 @@
+pamsignal (0.10.0-1) unstable; urgency=medium
+
+  * New: the SSH key behind a public key login (type and fingerprint)
+    in the journal, chat alerts and webhook.
+  * New: sudo commands. sudo_command, sudo_denied,
+    secret_on_command_line and sudo_log_forged events; the new key
+    sudo_command_detail (off, program, redacted, full) sets how much
+    of a command leaves the host. Secrets are reported by rule, never
+    by value.
+
+ -- Tuan Nguyen <anhtuank7c@hotmail.com>  Wed, 16 Dec 2026 09:00:00 +0000
+
 pamsignal (0.9.1-1) unstable; urgency=medium
 
   * Fix: postinst failed (",: not found") because a comment named the
