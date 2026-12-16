@@ -40,8 +40,8 @@ Hai trục:
 
 | Phiên bản | Được hỗ trợ |
 |---------|-----------|
-| `0.10.x` | Có (hiện tại: `0.10.0`) |
-| `< 0.10` | Không (nâng cấp lên `0.10.x`) |
+| `0.11.x` | Có (hiện tại: `0.11.0`) |
+| `< 0.11` | Không (nâng cấp lên `0.11.x`) |
 
 Đường cài đặt được khuyến nghị là repository apt hoặc dnf đã được ký, được ghi lại trong [`README.md`](README.md#1-cài-đặt); `apt upgrade` / `dnf upgrade` giữ bạn trên dòng được hỗ trợ một cách tự động.
 

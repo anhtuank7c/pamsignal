@@ -486,7 +486,7 @@ Cùng dòng đó còn sinh ra một sự kiện `secret_on_command_line` (`event
   "host": {"hostname": "web-01"},
   "pamsignal": {
     "event_type": "HEARTBEAT",
-    "version": "0.10.0",
+    "version": "0.11.0",
     "stream": "5f0c3e2a9b8d4c1e8f7a6b5c4d3e9a21",
     "last_sequence": 42,
     "heartbeat_sec": 300
