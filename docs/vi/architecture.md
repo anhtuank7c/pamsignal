@@ -168,7 +168,7 @@ Daemon cũng ghi một entry heartbeat (`PRIORITY=6`, info) ngay sau khi khởi 
 |-------|---------|-------------|
 | `EVENT_ACTION`, `EVENT_CATEGORY`, `EVENT_KIND`, `EVENT_MODULE` | `heartbeat`, `process`, `state`, `pamsignal` | Giá trị cố định |
 | `HOST_HOSTNAME` | `web-01` | Tên máy lúc ghi heartbeat |
-| `PAMSIGNAL_VERSION` | `0.9.1` | Version của daemon |
+| `PAMSIGNAL_VERSION` | `0.10.0` | Version của daemon |
 | `PAMSIGNAL_STREAM` | `5f0c...9a21` | Cùng stream ID với các sự kiện của lần khởi động này |
 | `PAMSIGNAL_LAST_SEQUENCE` | `42` | `EVENT_SEQUENCE` cuối cùng đã cấp trong stream, 0 khi chưa có sự kiện nào. Bên tiêu thụ nhận được ít sự kiện hơn số này là đã mất phần còn lại, kể cả ở cuối stream, nơi không còn sự kiện nào sau đó để lộ ra khoảng trống |
 | `PAMSIGNAL_HEARTBEAT_SEC` | `300` | Khoảng thời gian đang áp dụng, để bên tiêu thụ biết khi nào chờ heartbeat tiếp theo |

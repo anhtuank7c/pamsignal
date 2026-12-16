@@ -1,5 +1,5 @@
 Name:           pamsignal
-Version:        0.9.1
+Version:        0.10.0
 Release:        1%{?dist}
 Summary:        Real-time PAM login monitor with multi-channel alerts
 
