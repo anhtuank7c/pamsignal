@@ -1,24 +1,24 @@
 Architectures: amd64
 Codename: stable
 Components: main
-Date: Mon, 14 Dec 2026 08:55:43 +0000
+Date: Wed, 16 Dec 2026 04:07:14 +0000
 Description: pamsignal release apt repo
 Label: pamsignal
 Origin: pamsignal
 Suite: stable
 MD5Sum:
- c0f41dcb5620354178595d805427f57b              182 Release
- 91ee775f9c14809c643fe9d2acaeaa8e            45402 main/binary-amd64/Packages
- 60704fe3fd2c0364ad206b92cde070d7            10171 main/binary-amd64/Packages.gz
+ 2228ea6aca194299a3e313b4584e5c15              182 Release
+ 95443c70eae490cc5fd48b266f6cf8a2            47693 main/binary-amd64/Packages
+ 54313c6d9bb1942db6f435c2f64fc772            10564 main/binary-amd64/Packages.gz
 SHA1:
- 0d7b06a14192cf879aec95396424dd074d278371              182 Release
- e74a17e493dacb6b68a7fc81182abaf3511b3e59            45402 main/binary-amd64/Packages
- 8e02477f7954af138429af4869aa22cf8b860285            10171 main/binary-amd64/Packages.gz
+ 6cfbaef2e398009e24763f20e2d9060ce104d3e9              182 Release
+ 7642fe24eee12489486497304fd7a410ac60a9c5            47693 main/binary-amd64/Packages
+ 3e07b50a9c12b488215169708168cdcde3d78dfb            10564 main/binary-amd64/Packages.gz
 SHA256:
- 6dd78f7b0bb31072fc1b01fe94398e766f9233675b59faaca16f153c1f24dc91              182 Release
- f956867dd83b9753cb781b1bb54996b8901f22b5c84a5d0440b6c68ac3d53235            45402 main/binary-amd64/Packages
- 76772660091cfdc8ba6cdc670767bb8f9c9a4d7bded7f6a63f77189ca2c579db            10171 main/binary-amd64/Packages.gz
+ 0f63621d5f8e3c5ca950c9e91fe62b721aa53dc4b94c3793a12b049c9b247381              182 Release
+ fc5f5691fc554bdf57e8fbdc109a72fa5bb2783242cdbe13b5563ffc75d007f5            47693 main/binary-amd64/Packages
+ dd632a80c23745503fd049b7571bde4621029a78bafadb25b2b20be485ec9d1c            10564 main/binary-amd64/Packages.gz
 SHA512:
- 40eb6fe2177df36b49b96dbcc46ab393b5c39bd3ba6571f68faa3a647c77ce88fd1c5a4d43a117e6941d4d41cd8ae9a4200bdd5031ec5b03ce076a56134def8d              182 Release
- e66b8838b699d91487d13fd6f680805a7376139f89f407751e5ea341546ac9a96a765b380b56061953d9ea39756e4753a5ca875f9a2927b5e21b0c0ce18e56b7            45402 main/binary-amd64/Packages
- c08b2c8caaf22fe6cfdd256b662b843732ae87068f7aa9efbc3bdd8df54d1b84eef26fbd7e2e204c06648bd6dbedfc086f6f9f7315c0140495299eb2b6e35235            10171 main/binary-amd64/Packages.gz
+ 95363195f44b6a4057db0b85e7c42c12709b0aaa189e4c9054c2a22ac6b8663fcdfb92abf0c2ee54fd74d69c93565145d7d989957507f3991eb6916f3a4a5c45              182 Release
+ 62c91dd7a8fd05f8c34eee42075fc3d9a73e47ea64dfb858029a9eecb98478f5fe02ffdb30fd605816b1686800f3fabe5df449fd7dacbab50131d129e610a1f7            47693 main/binary-amd64/Packages
+ e6eb13576f5829f01415f50714ada1d6bf6e9edc79ee219d579c39fc2472b44e8d842a76b49a45e4f01d48cc9fa14f6e36b853f3f839e4d3ca122f522a5fd851            10564 main/binary-amd64/Packages.gz
