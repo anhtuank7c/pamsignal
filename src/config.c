@@ -43,6 +43,10 @@ cfg_log(int priority, const char *fmt, ...) {
 
     if (log_to_stderr && priority <= LOG_WARNING) {
         va_start(ap, fmt);
+        // ap is initialised by the va_start directly above; the analyzer
+        // keeps the state from the va_end before it and reports a false
+        // positive (it does the same with a va_copy).
+        // NOLINTNEXTLINE(clang-analyzer-valist.Uninitialized)
         vfprintf(stderr, fmt, ap);
         va_end(ap);
         fputc('\n', stderr);
@@ -328,6 +332,9 @@ typedef struct {
     int max;
 } cfg_entry_t;
 
+// clang-format releases disagree on how to lay out a braced initializer in
+// a macro body (14 moves #name to column 0), so these stay hand-formatted.
+// clang-format off
 #define CFG_STR(name)                                   \
     {                                                   \
         #name, CFG_STRING, offsetof(ps_config_t, name), \
@@ -346,6 +353,7 @@ typedef struct {
     { #name, CFG_WEBHOOK_DELIVERY, offsetof(ps_config_t, name), 0, 0, 0 }
 #define CFG_SUDO(name) \
     { #name, CFG_SUDO_DETAIL, offsetof(ps_config_t, name), 0, 0, 0 }
+// clang-format on
 
 static const cfg_entry_t config_keys[] = {
     CFG_STR(telegram_bot_token),
