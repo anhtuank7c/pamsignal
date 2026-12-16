@@ -295,6 +295,40 @@ sudo fail2ban-client set pamsignal unbanip 203.0.113.99
 
 ---
 
+## Bước 7 (tùy chọn): Để PAMSignal báo cáo các lần cấm của Fail2ban
+
+Cho đến giờ tín hiệu chỉ đi một chiều: PAMSignal phát hiện, Fail2ban cấm. PAMSignal cũng có thể đọc ngược lại các lần cấm của Fail2ban, thông qua một action mà nó cài vào `/etc/fail2ban/action.d/pamsignal.conf` (nếu cài từ mã nguồn, hãy chép nó từ `fail2ban/action.d/pamsignal.conf` trong repository). Khi đó bạn nhận được:
+
+- mỗi lần cấm và gỡ cấm dưới dạng một sự kiện `ip_banned` / `ip_unbanned` trong journal và trên webhook của bạn (không bao giờ lên chat);
+- một cảnh báo `[CRIT]` `login_from_banned_ip` khi có người đăng nhập thành công từ một IP mà Fail2ban đã cấm, trong lúc đang bị cấm hoặc trong vòng `banned_ip_window_sec` (mặc định một ngày) sau đó.
+
+Action này không chặn gì cả, nên hãy liệt kê nó sau action thực sự chặn. Với jail `pamsignal` trong hướng dẫn này và jail `sshd` có sẵn:
+
+```bash
+sudo tee /etc/fail2ban/jail.d/pamsignal-report.local >/dev/null <<'CONF'
+[pamsignal]
+action = %(action_)s
+         pamsignal
+
+[sshd]
+action = %(action_)s
+         pamsignal
+CONF
+sudo systemctl reload fail2ban
+```
+
+Bỏ khối `[sshd]` đi nếu jail đó không được bật trên host của bạn. Kiểm tra rằng các lần cấm đã đến:
+
+```bash
+sudo fail2ban-client set pamsignal banip 198.51.100.7
+journalctl -t pamsignal EVENT_ACTION=ip_banned -n 1
+sudo fail2ban-client set pamsignal unbanip 198.51.100.7
+```
+
+Xem [Configuration → Fail2Ban](../configuration.md#fail2ban) để biết chi tiết: PAMSignal tin vào những gì, chuyện gì xảy ra khi khởi động lại, và cách tắt tính năng này.
+
+---
+
 ## Tinh chỉnh
 
 Sau khi tích hợp hoạt động, bạn có thể muốn điều chỉnh hành vi. Sửa `/etc/fail2ban/jail.d/pamsignal.conf` và chạy `sudo systemctl reload fail2ban` sau mỗi thay đổi.
@@ -401,7 +435,7 @@ graph TD
     style netfilter fill:#4a4e69,stroke:#22223b,color:#fff
 ```
 
-Hai daemon hoàn toàn độc lập với nhau: PAMSignal không biết Fail2ban tồn tại, và Fail2ban không biết PAMSignal tồn tại. Chúng giao tiếp qua structured journal: bền bỉ, an toàn cho nhiều reader đồng thời, và là event log chuẩn tắc trên Linux có systemd. Nếu bạn gỡ cài đặt Fail2ban vào ngày mai, PAMSignal vẫn hoạt động bình thường.
+Hai daemon hoàn toàn độc lập với nhau: Fail2ban chỉ đọc các entry của PAMSignal, còn PAMSignal chỉ đọc các entry của action Fail2ban của chính nó nếu bạn đã thêm action đó ([Bước 7](#bước-7-tùy-chọn-để-pamsignal-báo-cáo-các-lần-cấm-của-fail2ban)). Chúng giao tiếp qua structured journal: bền bỉ, an toàn cho nhiều reader đồng thời, và là event log chuẩn tắc trên Linux có systemd. Nếu bạn gỡ cài đặt Fail2ban vào ngày mai, PAMSignal vẫn hoạt động bình thường.
 
 ### Tại sao ta không cấm sự kiện brute-force từ actor nội bộ
 

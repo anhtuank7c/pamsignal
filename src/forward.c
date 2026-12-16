@@ -208,6 +208,44 @@ static ps_fwd_kind_t parse_sudo_entry(ps_field_get_t get, void *ctx,
     return out->kind;
 }
 
+// ip_banned / ip_unbanned. The IP and jail must pass the daemon's checks
+// again; failures and bantime are optional.
+static ps_fwd_kind_t parse_fail2ban_entry(ps_field_get_t get, void *ctx,
+                                          const char *action,
+                                          ps_fwd_entry_t *out) {
+    ps_f2b_event_t *f = &out->f2b;
+    memset(f, 0, sizeof(*f));
+    f->action = strcmp(action, "ip_banned") == 0 ? PS_F2B_BAN : PS_F2B_UNBAN;
+    f->failures = -1;
+    f->bantime_sec = PS_F2B_BANTIME_UNKNOWN;
+    if (!out->ev.source_ip[0] ||
+        ps_ip_normalize(out->ev.source_ip, f->ip, sizeof(f->ip)) < 0)
+        return PS_FWD_SKIP;
+    if (get(ctx, "PAMSIGNAL_FAIL2BAN_JAIL", f->jail, sizeof(f->jail)) < 0 ||
+        !ps_f2b_jail_valid(f->jail))
+        return PS_FWD_SKIP;
+    if (f->action == PS_F2B_BAN) {
+        long v;
+        if (parse_int_field(get, ctx, "PAMSIGNAL_FAIL2BAN_FAILURES", 0,
+                            INT32_MAX, &v) == 0)
+            f->failures = (int)v;
+        char buf[32];
+        if (get(ctx, "PAMSIGNAL_FAIL2BAN_BANTIME_SEC", buf, sizeof(buf)) == 0 &&
+            buf[0]) {
+            char *end = NULL;
+            errno = 0;
+            long long b = strtoll(buf, &end, 10);
+            if (errno != ERANGE && *end == '\0' && b >= -1 && b <= 3153600000LL)
+                f->bantime_sec = b;
+        }
+        if (parse_int_field(get, ctx, "PAMSIGNAL_FAIL2BAN_RESTORED", 0, 1,
+                            &v) == 0)
+            f->restored = (int)v;
+    }
+    out->kind = PS_FWD_FAIL2BAN;
+    return out->kind;
+}
+
 ps_fwd_kind_t ps_forward_parse_entry(ps_field_get_t get, void *ctx,
                                      ps_fwd_entry_t *out) {
     memset(out, 0, sizeof(*out));
@@ -297,6 +335,45 @@ ps_fwd_kind_t ps_forward_parse_entry(ps_field_get_t get, void *ctx,
                 sizeof(ev->target_username)) < 0)
             return PS_FWD_SKIP;
         out->kind = PS_FWD_BRUTE_LOCAL;
+        return out->kind;
+    }
+
+    if (strcmp(action, "ip_banned") == 0 || strcmp(action, "ip_unbanned") == 0)
+        return parse_fail2ban_entry(get, ctx, action, out);
+
+    if (strcmp(action, "login_from_banned_ip") == 0) {
+        if (!ev->source_ip[0])
+            return PS_FWD_SKIP;
+        if (get(ctx, "PAMSIGNAL_FAIL2BAN_JAIL", out->ban.jail,
+                sizeof(out->ban.jail)) < 0 ||
+            !ps_f2b_jail_valid(out->ban.jail))
+            return PS_FWD_SKIP;
+        if (parse_int_field(get, ctx, "PAMSIGNAL_FAIL2BAN_STILL_BANNED", 0, 1,
+                            &v) < 0)
+            return PS_FWD_SKIP;
+        out->ban.still_banned = (int)v;
+        // Times are optional: 0 or absent is unknown.
+        if (parse_u64_field(get, ctx, "PAMSIGNAL_FAIL2BAN_BANNED_USEC",
+                            &out->ban.banned_usec) < 0)
+            out->ban.banned_usec = 0;
+        if (out->ban.still_banned ||
+            parse_u64_field(get, ctx, "PAMSIGNAL_FAIL2BAN_ENDED_USEC",
+                            &out->ban.ended_usec) < 0)
+            out->ban.ended_usec = 0;
+        if (parse_int_field(get, ctx, "PAMSIGNAL_BANNED_IP_WINDOW_SEC", 0,
+                            INT32_MAX, &v) < 0)
+            return PS_FWD_SKIP;
+        out->window_sec = (int)v;
+        text_field(get, ctx, "PAMSIGNAL_SSH_KEY_TYPE", ev->ssh_key_type,
+                   sizeof(ev->ssh_key_type));
+        text_field(get, ctx, "PAMSIGNAL_SSH_KEY_FINGERPRINT",
+                   ev->ssh_key_fingerprint, sizeof(ev->ssh_key_fingerprint));
+        if (!ps_ssh_key_valid(ev->ssh_key_type, ev->ssh_key_fingerprint)) {
+            ev->ssh_key_type[0] = '\0';
+            ev->ssh_key_fingerprint[0] = '\0';
+        }
+        ev->type = PS_EVENT_LOGIN_SUCCESS;
+        out->kind = PS_FWD_BANNED_LOGIN;
         return out->kind;
     }
 
@@ -1066,6 +1143,12 @@ static const char *kind_name(ps_fwd_kind_t kind) {
         return "heartbeat";
     case PS_FWD_GAP:
         return "delivery_gap";
+    case PS_FWD_SUDO:
+        return "sudo";
+    case PS_FWD_FAIL2BAN:
+        return "fail2ban";
+    case PS_FWD_BANNED_LOGIN:
+        return "login_from_banned_ip";
     case PS_FWD_SKIP:
     default:
         return "skip";

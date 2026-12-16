@@ -35,6 +35,10 @@ service_name = web-api
 # Login-after-failures detection (0 = disabled)
 success_after_fail_threshold = 3
 
+# Flag a login from an IP Fail2Ban banned, up to this long after the ban
+# ends (needs the pamsignal Fail2Ban action; 0 = off)
+banned_ip_window_sec = 86400
+
 # Trusted sources (default: empty)
 trusted_sources = 10.0.0.0/8, 203.0.113.7
 
@@ -115,6 +119,38 @@ A successful login from an IP that has just failed several times is the pattern 
 
 A person who mistypes their own password three times and then gets it right triggers it too. Raise the threshold if that is common on your hosts.
 
+## Fail2Ban
+
+| Key | Default | Range | Description |
+|-----|---------|-------|-------------|
+| `banned_ip_window_sec` | `86400` | 0 - 2592000 | How long after a Fail2Ban ban ends a successful login from that IP is still flagged (0 = off) |
+
+PAMSignal reads the bans [Fail2Ban](https://github.com/fail2ban/fail2ban) makes through an action it ships, `/etc/fail2ban/action.d/pamsignal.conf`. The action blocks nothing, so add it next to the action that does, in each jail you want reported:
+
+```ini
+# /etc/fail2ban/jail.d/pamsignal.local
+[sshd]
+action = %(action_)s
+         pamsignal
+```
+
+Then run `sudo systemctl reload fail2ban`. From then on, Fail2Ban writes one journal entry per ban and unban, and PAMSignal:
+
+- **Reports each ban and unban** as `ip_banned` and `ip_unbanned`, in the journal and to the custom webhook. They never go to chat: a public server bans addresses all day, and Fail2Ban doing its job needs nobody's attention.
+- **Flags a login from a banned IP.** A successful login from an IP that Fail2Ban still bans, or whose ban ended at most `banned_ip_window_sec` ago, raises a `[CRIT]` `login_from_banned_ip` alert (severity 9) on top of the normal `login_success` event. Either the ban did not cover the way the login came in, or the attacker came back after the ban with a working password.
+
+Details:
+
+- **Restarts.** At start, PAMSignal reads the action's entries of the last 30 days (plus `banned_ip_window_sec`) back from the journal, newest first, so bans made before it started still count. It stops after 16384 entries or 4096 IPs. A Fail2Ban restart unbans every IP on stop and bans it again on start; that second ban carries `restored: true`.
+- **Who can write these entries.** Fail2Ban runs its actions as root, and PAMSignal reads only entries written by root (`_UID=0`, which journald records and the writer cannot choose). An entry with the action's identifier from any other user is ignored.
+- **Not muted by `trusted_sources`**, like login-after-failures. Repeat chat alerts for the same IP are spaced by `alert_cooldown_sec`; the journal and the webhook get every one. To turn it off, set `banned_ip_window_sec = 0` or leave `login_from_banned_ip` out of `enable_notification_type`.
+- **Remote logins only.** It is keyed by source IP.
+- **A manual ban** (`fail2ban-client set sshd banip ...`) reports `failures: 0`. A ban of an IP range is not tracked.
+- **Busy hosts.** PAMSignal remembers 4096 IPs. With more banned within `banned_ip_window_sec`, the IP whose ban ended first is dropped and a warning is logged. With `webhook_delivery = direct`, at most 30 bans and unbans a minute are posted to the webhook, so a Fail2Ban restart with hundreds of bans cannot crowd out other alerts; the rest are in the journal, and `webhook_delivery = journal` delivers every one.
+- **Ignored entries are logged.** An entry with the action's identifier from a user other than root, or from root with a missing or malformed action, jail or IP, is ignored with a warning, at most once a minute. A jail name is 1 to 63 letters, digits, `-`, `_` or `.`.
+
+Without the action in a jail, nothing changes: no ban events and no `login_from_banned_ip`. The deb and rpm packages install the action file (Fail2Ban itself is not required); `meson install` puts it under `<sysconfdir>/fail2ban/action.d/`. The other direction, Fail2Ban banning the IPs PAMSignal flags as brute force, is described in [Fail2ban integration](../examples/fail2ban/README.md).
+
 ## Context tags
 
 | Key | Default | Description |
@@ -158,9 +194,10 @@ A bare address means that single host. The prefix length must be at least 1 (`0.
 | `sudo_denied` | sudo refuses a command: the user is not in sudoers, the command is not allowed, or not on this host (see [sudo commands](#sudo-commands)) |
 | `secret_on_command_line` | A password, token or key sits on a sudo command line |
 | `sudo_log_forged` | A sudo log line cannot be trusted: someone wrote text that imitates its fields |
+| `login_from_banned_ip` | A login succeeds from an IP Fail2Ban banned (see [Fail2Ban](#fail2ban)) |
 | `all` | Sentinel for every category above (equivalent to omitting the key) |
 
-> **Upgrading with an explicit list?** `login_after_failures`, `sudo_denied`, `secret_on_command_line` and `sudo_log_forged` are newer categories. If your config already names specific tokens (for example `login_success,brute_force`), add them to receive those alerts; with `all` or the key omitted you get them automatically.
+> **Upgrading with an explicit list?** `login_after_failures`, `sudo_denied`, `secret_on_command_line`, `sudo_log_forged` and `login_from_banned_ip` are newer categories. If your config already names specific tokens (for example `login_success,brute_force`), add them to receive those alerts; with `all` or the key omitted you get them automatically.
 
 **Scope.** This filter only gates chat dispatch (Telegram, Slack, Teams, WhatsApp, Discord, and the custom webhook in `direct` [delivery mode](#webhook-delivery); with `webhook_delivery = journal` the webhook receives every event). The local `journalctl -t pamsignal` trail records every event regardless, so the forensic log stays complete. The existing per-event suppression for sudo/su `LOGIN_FAILED` (only the brute-force alert fires) is independent and layered beneath this filter.
 

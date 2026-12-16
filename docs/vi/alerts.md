@@ -46,6 +46,7 @@ Dấu ngoặc severity có độ rộng cố định (8 ký tự) để các c�
 [ALERT]  auth.sudo_denied actor=bob target=root reason=not_in_sudoers program=/bin/bash host=web-01 pid=12371 ts=2026-03-29T14:25:02+0000
 [WARN]   auth.secret_on_command_line actor=alice target=root program=/usr/bin/mysql rules=secret_option host=web-01 pid=12375 ts=2026-03-29T14:25:40+0000
 [ALERT]  auth.sudo_log_forged actor=alice host=web-01 pid=12380 ts=2026-03-29T14:26:13+0000
+[CRIT]   auth.login_from_banned_ip user=deploy src=203.0.113.50:40150 jail=sshd banned=2026-03-29T14:20:02+0000 ban_end=active host=web-01 service=sshd auth=password pid=12390 ts=2026-03-29T14:27:30+0000
 ```
 
 Với đăng nhập bằng public key, `key=` là fingerprint của key mà sshd đã chấp nhận và `key_type=` là loại key (`ED25519`, `RSA`, `ECDSA-SK`, `ED25519-CERT` với certificate, ...). Khi nhiều người dùng chung một tài khoản (`deploy`, `ubuntu`), mỗi người đăng nhập bằng key riêng của mình, nên fingerprint cho biết đó là ai: `ssh-keygen -lf key.pub` in ra fingerprint của một public key để đối chiếu. Với certificate, đây là fingerprint của chính key trong certificate. Hai trường này bị bỏ qua khi dòng log của sshd không nêu key.
@@ -54,7 +55,9 @@ Dòng brute-force có `actor=` / `target=` được phát ra khi một user nộ
 
 Dòng `[CRIT]` là cảnh báo login-after-failures: một lần đăng nhập đã **thành công** từ một IP vừa thất bại `failures` lần, đúng với hình ảnh của một mật khẩu bị đoán trúng. Cảnh báo này được gửi thêm bên cạnh dòng `auth.login_success` thông thường, và vẫn bắn kể cả với `trusted_sources`; các lần lặp lại cho cùng một IP được giãn cách theo `alert_cooldown_sec`. Xem [Configuration → Phát hiện đăng nhập thành công sau nhiều lần thất bại](./configuration.md#phát-hiện-đăng-nhập-thành-công-sau-nhiều-lần-thất-bại).
 
-Ba dòng cuối đến từ chính dòng log của sudo, không phải từ PAM (xem [Configuration → Lệnh sudo](./configuration.md#lệnh-sudo)). `actor=` là tài khoản đã gõ `sudo`, `target=` là tài khoản lệnh chạy dưới quyền, và `program=` chỉ là tên chương trình: chat text không bao giờ mang tham số, thư mục làm việc hay biến, bất kể `sudo_command_detail` đặt gì. `reason=` là `not_in_sudoers`, `command_not_allowed` hoặc `not_allowed_on_host`. `rules=` nêu tên các quy tắc bí mật đã khớp, không bao giờ nêu giá trị. `sudo_log_forged` chỉ mang actor, vì không còn gì khác trên dòng đó đáng tin. Một lệnh sudo đã chạy (`sudo_command`) chỉ đi vào journal và webhook.
+Các dòng `auth.sudo_*` và `auth.secret_on_command_line` đến từ chính dòng log của sudo, không phải từ PAM (xem [Configuration → Lệnh sudo](./configuration.md#lệnh-sudo)). `actor=` là tài khoản đã gõ `sudo`, `target=` là tài khoản lệnh chạy dưới quyền, và `program=` chỉ là tên chương trình: chat text không bao giờ mang tham số, thư mục làm việc hay biến, bất kể `sudo_command_detail` đặt gì. `reason=` là `not_in_sudoers`, `command_not_allowed` hoặc `not_allowed_on_host`. `rules=` nêu tên các quy tắc bí mật đã khớp, không bao giờ nêu giá trị. `sudo_log_forged` chỉ mang actor, vì không còn gì khác trên dòng đó đáng tin. Một lệnh sudo đã chạy (`sudo_command`) chỉ đi vào journal và webhook.
+
+Dòng cuối là một lần đăng nhập từ IP mà [Fail2Ban](./configuration.md#fail2ban) đã ban. `jail=` là jail đã ban IP đó, `banned=` là lúc lần ban bắt đầu (`unknown` khi PAMSignal chỉ thấy lúc nó kết thúc) và `ban_end=` là `active` khi lần ban vẫn còn hiệu lực, nếu không thì là lúc nó kết thúc. Giống login-after-failures, cảnh báo này được gửi thêm bên cạnh `auth.login_success`, vẫn bắn với cả `trusted_sources`, và các lần lặp lại cho một IP được giãn cách theo `alert_cooldown_sec`. Bản thân các lần ban và unban (`ip_banned`, `ip_unbanned`) không bao giờ lên chat.
 
 *(Lưu ý: Các tag context tùy chỉnh như `provider=aws service_name=web-api` sẽ tự động được thêm vào nếu được cấu hình trong `pamsignal.conf`)*
 
@@ -95,6 +98,7 @@ Discord
 | 🚫 Sudo denied | `sudo_denied` | Host, By, Run as, Program, Reason, PID, Time |
 | 🔐 Secret on the command line | `secret_on_command_line` | Host, By, Run as, Program, Rules, PID, Time |
 | ⚠ Forged sudo log line | `sudo_log_forged` | Host, By, PID, Time |
+| 🚨 Login from a banned IP | `login_from_banned_ip` | Host, User, Source, Ban, Auth, Key (đăng nhập bằng public key), PID, Time |
 | 🔔 PAMSignal test alert | `pamsignal --test-alert` | Host, Time |
 
 Một session `sudo` hoặc `su` không phải là một lần đăng nhập: đó là một người đã ở trên máy đang hành động dưới danh nghĩa một tài khoản khác, nên tiêu đề nói đúng điều đó thay vì "Session opened". "Sudo to root" và "Switched to root" được dùng khi tài khoản đích là `root`, "Sudo used" và "User switched" cho mọi tài khoản khác. **By** / **From** là actor (xem phần giải thích `actor=` phía trên), còn **Run as** / **Switched to** là user của session. Alert đóng của một lệnh `sudo <lệnh>` thông thường đến ngay sau khi lệnh chạy xong; với `su -`, `sudo -i` hoặc `sudo su` nó đánh dấu thời điểm người dùng rời khỏi shell root. Chỉ kiểu pretty thay đổi: dòng compact, tên sự kiện và JSON của webhook giữ nguyên cho mọi service.
@@ -390,6 +394,63 @@ Cùng dòng đó còn sinh ra một sự kiện `secret_on_command_line` (`event
 }
 ```
 
+**Lần ban của Fail2Ban**: một IP bị ban bởi một jail có [action pamsignal](./configuration.md#fail2ban), `event.kind=event`, `event.outcome=unknown`, severity 3. Chỉ gửi webhook, không bao giờ lên chat. `failures` và `bantime_sec` bị bỏ qua khi Fail2Ban không báo chúng; `bantime_sec` là `-1` với lần ban vĩnh viễn, và `restored` là `true` khi Fail2Ban ban lại IP lúc nó khởi động. Với `webhook_delivery = direct`, mỗi phút chỉ gửi tối đa 30 lần ban và unban; phần còn lại vẫn nằm trong journal (xem [Cấu hình → Fail2Ban](./configuration.md#fail2ban)). Một lần unban (`ip_unbanned`, `IP_UNBANNED`) có cùng cấu trúc, với `pamsignal.fail2ban` chỉ có `jail`:
+
+```json
+{
+  "@timestamp": "2026-03-29T14:20:02+0000",
+  "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f80",
+    "action": "ip_banned",
+    "category": ["network", "intrusion_detection"],
+    "kind": "event",
+    "outcome": "unknown",
+    "severity": 3,
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "source": {"ip": "203.0.113.50"},
+  "pamsignal": {
+    "event_type": "IP_BANNED",
+    "fail2ban": {"jail": "sshd", "failures": 5, "bantime_sec": 600, "restored": false}
+  }
+}
+```
+
+**Đăng nhập từ IP đã bị ban**: một lần đăng nhập từ xa thành công từ một IP mà Fail2Ban vẫn đang ban, hoặc đã ban không quá `banned_ip_window_sec` trước đó, `event.kind=alert`, `event.outcome=success`, severity 9. `pamsignal.fail2ban.banned_at` bị bỏ qua khi PAMSignal chỉ thấy lúc lần ban kết thúc, còn `ended_at` bị bỏ qua khi lần ban vẫn còn hiệu lực. `pamsignal.ssh_key` được thêm vào với đăng nhập bằng public key:
+
+```json
+{
+  "@timestamp": "2026-03-29T14:27:30+0000",
+  "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001fa4-ban",
+    "action": "login_from_banned_ip",
+    "category": ["authentication", "intrusion_detection"],
+    "kind": "alert",
+    "outcome": "success",
+    "severity": 9,
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "user": {"name": "deploy"},
+  "service": {"name": "sshd"},
+  "source": {"ip": "203.0.113.50", "port": 40150},
+  "process": {"pid": 12390},
+  "pamsignal": {
+    "event_type": "LOGIN_FROM_BANNED_IP",
+    "auth_method": "password",
+    "fail2ban": {
+      "jail": "sshd",
+      "banned_at": "2026-03-29T14:20:02+0000",
+      "still_banned": true,
+      "window_sec": 86400
+    }
+  }
+}
+```
+
 **Test alert** (chỉ với `pamsignal --test-alert`; không phải một phát hiện):
 
 ```json
@@ -506,6 +567,9 @@ mTLS kết hợp cộng thêm với `webhook_auth_header`. Các operator có rec
 | `sudo_denied` | `SUDO_DENIED` | sudo từ chối một lệnh | 8 (alert) | `sudo_denied` |
 | `secret_on_command_line` | `SECRET_ON_COMMAND_LINE` | Một quy tắc bí mật khớp với dòng lệnh sudo | 5 (warning) | `secret_on_command_line` |
 | `sudo_log_forged` | `SUDO_LOG_FORGED` | Một dòng log của sudo không đáng tin: một trường xuất hiện hai lần | 8 (alert) | `sudo_log_forged` |
+| `ip_banned` | `IP_BANNED` | Fail2Ban ban một IP (cần [action pamsignal](./configuration.md#fail2ban)). **Chỉ gửi webhook**, không bao giờ lên chat | 3 (info) | không có (không phải cảnh báo chat) |
+| `ip_unbanned` | `IP_UNBANNED` | Fail2Ban gỡ một lần ban. **Chỉ gửi webhook**, không bao giờ lên chat | 3 (info) | không có (không phải cảnh báo chat) |
+| `login_from_banned_ip` | `LOGIN_FROM_BANNED_IP` | Một lần đăng nhập thành công từ một IP mà Fail2Ban vẫn đang ban, hoặc đã ban không quá `banned_ip_window_sec` trước đó | 9 (critical) | `login_from_banned_ip` |
 
 Cột cuối cùng là token cần liệt kê trong `enable_notification_type` để nhận loại sự kiện đó dưới dạng cảnh báo chat. Mặc định (`all`, hoặc bỏ qua key) bật mọi loại. Bộ lọc kiểm soát việc gửi chat và, ở chế độ gửi mặc định `direct`, cả custom webhook; `journalctl -t pamsignal` ghi lại mọi sự kiện bất kể cài đặt. Với `webhook_delivery = journal`, webhook nhận mọi sự kiện trong bảng này, kể cả những lần sudo/su thất bại vốn không bao giờ báo qua chat. Xem [Configuration → Bộ lọc loại thông báo](./configuration.md#bộ-lọc-loại-thông-báo) để biết tham chiếu đầy đủ.
 
@@ -564,34 +628,42 @@ Khi journal không còn giữ entry mà forwarder đã dừng lại (journald đ
 | Đường dẫn | Kiểu | Có mặt trong | Mô tả |
 |---|---|---|---|
 | `@timestamp` | string | Tất cả | ISO 8601 với timezone offset |
-| `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại), `secret_on_command_line` kết thúc bằng `-sec`. Trùng với trường journal `EVENT_ID` |
+| `event.id` | string | Tất cả trừ test alert | ID ổn định của sự kiện; cùng một sự kiện gửi hai lần có cùng ID. Các phát hiện kết thúc bằng `-bf` (brute force), `-laf` (đăng nhập sau nhiều lần thất bại) hoặc `-ban` (đăng nhập từ IP đã bị ban), `secret_on_command_line` kết thúc bằng `-sec`. Trùng với trường journal `EVENT_ID` |
 | `event.sequence` | integer | Chế độ journal: tất cả trừ heartbeat và `delivery_gap` | Số thứ tự của sự kiện trong stream của nó (`pamsignal.stream`), bắt đầu từ 1. Trùng với trường journal `EVENT_SEQUENCE` |
 | `event.action` | string | Tất cả | Một trong các giá trị trong bảng trên, `test_alert`, `heartbeat`, hoặc `delivery_gap` |
-| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat và `delivery_gap` chỉ có `"process"`. Sự kiện sudo: `["process"]` cho `sudo_command` và `secret_on_command_line`, `["authentication","intrusion_detection"]` cho `sudo_denied`, `["process","intrusion_detection"]` cho `sudo_log_forged` |
-| `event.kind` | string | Tất cả | `"event"` cho quan sát, `sudo_command` và test alert, `"alert"` cho brute-force, login-after-failures và các sự kiện sudo còn lại, `"state"` cho heartbeat và `delivery_gap` |
-| `event.outcome` | string | Tất cả trừ heartbeat và `delivery_gap` | `"success"`, `"failure"` hoặc `"unknown"` (brute-force) |
+| `event.category` | array&lt;string&gt; | Tất cả | `"authentication"` đứng đầu; session thêm `"session"`, brute-force và login-after-failures thêm `"intrusion_detection"`. Test alert chỉ có `"configuration"`, heartbeat và `delivery_gap` chỉ có `"process"`. Sự kiện sudo: `["process"]` cho `sudo_command` và `secret_on_command_line`, `["authentication","intrusion_detection"]` cho `sudo_denied`, `["process","intrusion_detection"]` cho `sudo_log_forged`. Fail2Ban: `["network","intrusion_detection"]` cho `ip_banned` và `ip_unbanned`, `["authentication","intrusion_detection"]` cho `login_from_banned_ip` |
+| `event.kind` | string | Tất cả | `"event"` cho quan sát, `sudo_command`, `ip_banned`, `ip_unbanned` và test alert, `"alert"` cho brute-force, login-after-failures, `login_from_banned_ip` và các sự kiện sudo còn lại, `"state"` cho heartbeat và `delivery_gap` |
+| `event.outcome` | string | Tất cả trừ heartbeat và `delivery_gap` | `"success"`, `"failure"` hoặc `"unknown"` (brute-force, `ip_banned`, `ip_unbanned`) |
 | `event.severity` | integer | Tất cả trừ heartbeat và `delivery_gap` | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | Tất cả | Luôn là `"pamsignal"` |
 | `event.dataset` | string | Tất cả | Luôn là `"pamsignal.events"` |
 | `host.hostname` | string | Tất cả | Hostname của server |
-| `user.name` | string | Tất cả trừ test alert, heartbeat và `delivery_gap` | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
+| `user.name` | string | Tất cả trừ test alert, heartbeat, `delivery_gap`, `ip_banned` và `ip_unbanned` | Tên người dùng từ thông điệp PAM; với brute-force nội bộ là actor |
 | `user.target.name` | string | Brute-force nội bộ, sự kiện sudo trừ `sudo_log_forged` | Tài khoản mà actor cố leo thang lên, hoặc tài khoản sudo dùng để chạy lệnh |
-| `service.name` | string | Login, session, brute-force nội bộ, login-after-failures, sự kiện sudo | PAM service: `sshd`, `sudo`, `su`, `login`, `other`; luôn là `sudo` với sự kiện sudo |
-| `source.ip` | string | Login + brute-force từ xa + login-after-failures | Remote IP (được xác thực qua `inet_pton`); chuỗi rỗng khi dòng log không có IP (ví dụ `login` nội bộ thất bại) |
-| `source.port` | integer | Login + Login-after-failures | Remote port (0 khi không rõ) |
-| `process.pid` | integer | Tất cả trừ test alert, heartbeat và `delivery_gap` | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
+| `service.name` | string | Login, session, brute-force nội bộ, login-after-failures, `login_from_banned_ip`, sự kiện sudo | PAM service: `sshd`, `sudo`, `su`, `login`, `other`; luôn là `sudo` với sự kiện sudo |
+| `source.ip` | string | Login, brute-force từ xa, login-after-failures, `ip_banned`, `ip_unbanned`, `login_from_banned_ip` | Remote IP (được xác thực qua `inet_pton`); chuỗi rỗng khi dòng log không có IP (ví dụ `login` nội bộ thất bại) |
+| `source.port` | integer | Login, login-after-failures, `login_from_banned_ip` | Remote port (0 khi không rõ) |
+| `process.pid` | integer | Tất cả trừ test alert, heartbeat, `delivery_gap`, `ip_banned` và `ip_unbanned` | Process ID: sshd session đang chạy cho `login_success`/`session_opened`, auth child (đã kết thúc) cho các trường hợp thất bại và brute-force |
 | `process.user.id` | string | Login, session, sự kiện sudo | UID của tiến trình được PAM xử lý; với sự kiện sudo là user đã chạy sudo |
 | `process.executable` | string | Sự kiện sudo trừ `sudo_log_forged` | Chương trình sudo đã chạy hoặc từ chối, theo đường dẫn sudo đã phân giải (`/usr/bin/apt`) |
 | `process.command_line` | string | Sự kiện sudo, `sudo_command_detail` là `redacted` hoặc `full` | Chương trình và tham số, với bí mật khớp quy tắc được thay bằng `[REDACTED]` ở mức `redacted` |
 | `process.working_directory` | string | Giống `process.command_line` | `PWD=` của sudo |
 | `pamsignal.event_type` | string | Tất cả | Tên sự kiện viết hoa (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Vẫn được gửi trong mọi payload |
 | `pamsignal.actor` | string | Session opened (nếu có) | Tài khoản đã đăng nhập vào phiên mà `sudo`/`su` chạy từ đó, thường là người đã chạy lệnh (xem lưu ý về `su` ở phần định dạng văn bản chat phía trên). `user.name` vẫn là user của session. Không có mặt khi trùng với `user.name` (một lần đăng nhập SSH), với đăng nhập console (`LOGIN`), hoặc khi pam_unix không ghi tên |
-| `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive` hoặc `unknown` |
-| `pamsignal.ssh_key.type` | string | Login bằng public key, khi sshd có ghi key | Loại key theo cách sshd gọi: `ED25519`, `RSA`, `ECDSA`, `ECDSA-SK`, `ED25519-SK`, hoặc các loại đó kèm `-CERT` với certificate |
+| `pamsignal.auth_method` | string | Login, login-after-failures, `login_from_banned_ip` | `password`, `publickey`, `keyboard-interactive` hoặc `unknown` |
+| `pamsignal.ssh_key.type` | string | Login và `login_from_banned_ip` bằng public key, khi sshd có ghi key | Loại key theo cách sshd gọi: `ED25519`, `RSA`, `ECDSA`, `ECDSA-SK`, `ED25519-SK`, hoặc các loại đó kèm `-CERT` với certificate |
 | `pamsignal.ssh_key.fingerprint` | string | Như `pamsignal.ssh_key.type` | `SHA256:` và 43 ký tự base64 (`MD5:` và hex khi đặt `FingerprintHash md5`), giống kết quả của `ssh-keygen -lf` |
 | `pamsignal.attempts` | integer | Brute-force | Số lần thất bại đã vượt ngưỡng |
 | `pamsignal.failures` | integer | Login-after-failures | Độ dài chuỗi lần thất bại xảy ra ngay trước lần đăng nhập thành công |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Cửa sổ thời gian đã cấu hình |
+| `pamsignal.fail2ban.jail` | string | `ip_banned`, `ip_unbanned`, `login_from_banned_ip` | Jail của Fail2Ban (chữ cái, chữ số, `-`, `_`, `.`) |
+| `pamsignal.fail2ban.failures` | integer | `ip_banned`, khi được báo | Số lần thất bại Fail2Ban đã đếm trước khi ban; 0 với một lệnh `fail2ban-client set <jail> banip` thủ công |
+| `pamsignal.fail2ban.bantime_sec` | integer | `ip_banned`, khi được báo | Thời lượng ban tính bằng giây, `-1` với lần ban vĩnh viễn |
+| `pamsignal.fail2ban.restored` | boolean | `ip_banned` | `true` khi Fail2Ban ban lại IP lúc nó khởi động |
+| `pamsignal.fail2ban.banned_at` | string | `login_from_banned_ip`, khi biết được | Thời điểm lần ban bắt đầu, theo ISO 8601 |
+| `pamsignal.fail2ban.still_banned` | boolean | `login_from_banned_ip` | `true` khi lần ban vẫn còn hiệu lực vào lúc đăng nhập |
+| `pamsignal.fail2ban.ended_at` | string | `login_from_banned_ip`, khi lần ban đã kết thúc | Thời điểm unban, hoặc lúc hết thời hạn ban, theo ISO 8601 |
+| `pamsignal.fail2ban.window_sec` | integer | `login_from_banned_ip` | Giá trị `banned_ip_window_sec` đang áp dụng |
 | `pamsignal.version` | string | Heartbeat | Version của daemon |
 | `pamsignal.stream` | string | Heartbeat; chế độ journal: tất cả trừ `delivery_gap` | ID ngẫu nhiên của lần khởi động daemon đã ghi sự kiện; giá trị mới nghĩa là daemon vừa restart |
 | `pamsignal.last_sequence` | integer | Heartbeat | `EVENT_SEQUENCE` cuối cùng trong journal đã cấp trong stream này, 0 khi chưa có sự kiện nào |

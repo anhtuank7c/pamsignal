@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #include "config.h"
+#include "fail2ban.h"
 #include "pam_event.h"
 #include "sudo_cmd.h"
 
@@ -69,6 +70,21 @@ void ps_notify_heartbeat(const ps_config_t *cfg, const ps_heartbeat_t *hb);
 void ps_notify_sudo(const ps_config_t *cfg, ps_sudo_event_t kind,
                     const ps_sudo_cmd_t *cmd, const char *event_id,
                     int chat_allowed);
+
+// Send a Fail2Ban ban or unban to the webhook. Never to chat: a busy
+// server bans many addresses a day. event_id is the event's ECS event.id.
+void ps_notify_fail2ban(const ps_config_t *cfg, const ps_f2b_event_t *ev,
+                        const char *event_id, const char *hostname,
+                        uint64_t timestamp_usec);
+
+// Send alert for a successful login from an IP that Fail2Ban banned. event
+// is the LOGIN_SUCCESS event, ban what is known about the ban. Chat gets it
+// when login_from_banned_ip is enabled and chat_allowed is set (the caller
+// applies a per-IP cooldown); the webhook gets every one.
+void ps_notify_banned_ip_login(const ps_config_t *cfg, const char *event_id,
+                               const ps_pam_event_t *event,
+                               const ps_f2b_ban_info_t *ban, int window_sec,
+                               int chat_allowed);
 
 // --- Forwarder (webhook_delivery = journal) ---
 

@@ -31,6 +31,7 @@ Muốn tin nhắn nhiều dòng dễ đọc trên điện thoại? Đặt `messa
 - **Lệnh sudo**: mỗi người đã chạy gì bằng `sudo`, các lệnh sudo từ chối, và mật khẩu hay token bị gõ trên dòng lệnh sudo (báo theo tên quy tắc, giá trị vẫn ở trên host). Bạn chọn bao nhiêu phần của lệnh được đưa ra khỏi host.
 - **Brute force**: nhiều lần thất bại từ một IP, hoặc một tài khoản gõ sai password `sudo`/`su` nhiều lần.
 - **Password bị đoán trúng**: một lần đăng nhập thành công ngay sau chuỗi thất bại từ cùng một IP. Đây là cảnh báo bạn không bao giờ muốn bỏ lỡ.
+- **Đăng nhập từ một IP đã bị ban**: với action Fail2Ban mà PAMSignal cung cấp sẵn, một lần đăng nhập thành công từ IP mà Fail2Ban đã ban, cùng mọi lần ban và unban được gửi tới webhook của bạn.
 
 Mọi sự kiện đều được ghi vào journal dưới dạng các trường có cấu trúc (`journalctl -t pamsignal`), bất kể bạn gửi gì lên chat. Các entry giả mạo (ví dụ `logger -t sshd`) bị bỏ qua.
 
@@ -114,7 +115,7 @@ Mọi key, kèm khoảng giá trị và ví dụ: [Configuration](configuration.
 ## Dùng cùng hệ thống bạn đang có
 
 - **Custom webhook**: alert dạng ECS JSON cho bất kỳ SIEM hay script nào, có thể kèm bearer token và mTLS. Receiver mẫu bằng [Node.js](examples/nodejs-webhook.md) và [Python](examples/python-webhook.md) lưu mọi sự kiện vào SQLite và cung cấp lại qua cùng một API chỉ đọc.
-- **Fail2ban**: chặn IP brute-force tại firewall dựa trên phát hiện của PAMSignal: [hướng dẫn](examples/fail2ban.md).
+- **Fail2ban**: chặn IP brute-force tại firewall dựa trên phát hiện của PAMSignal ([hướng dẫn](examples/fail2ban.md)), và để PAMSignal báo lại các lần ban của Fail2Ban, đồng thời đánh dấu một lần đăng nhập từ IP đã bị ban ([thiết lập](configuration.md#fail2ban)).
 - **Grafana**: một dashboard cho cả fleet qua Loki và Alloy: [Grafana từ con số 0](grafana-getting-started.md).
 - **who-did-what**: báo cáo chỉ đọc về ai đã đăng nhập, ai đã lên root và họ đã chạy gì: [script](examples/who-did-what.md).
 

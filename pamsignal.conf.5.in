@@ -113,6 +113,42 @@ repeat chat alerts for the same IP are spaced by
 .BR alert_cooldown_sec .
 0 disables the detection. Range: 0\(en10000. Default: 3.
 
+.SH FAIL2BAN
+PAMSignal ships a Fail2Ban action,
+.IR /etc/fail2ban/action.d/pamsignal.conf ,
+that records each ban and unban in the journal. It blocks nothing: add it
+to a jail next to the action that does, for example in
+.IR /etc/fail2ban/jail.d/pamsignal.local :
+.PP
+.EX
+[sshd]
+action = %(action_)s
+         pamsignal
+.EE
+.PP
+Each ban and unban is then an
+.B ip_banned
+or
+.B ip_unbanned
+event, sent to the journal and the custom webhook only, never to chat.
+Only entries written by root
+.RB ( _UID=0 )
+are read. At start the daemon reads the last 30 days of them back from the
+journal, newest first, up to 4096 IPs. With
+.BR "webhook_delivery = direct" ,
+at most 30 bans and unbans a minute are posted; the rest stay in the
+journal.
+.TP
+.B banned_ip_window_sec
+A successful login from an IP that Fail2Ban still bans, or whose ban ended
+at most this many seconds before, is reported as a
+.B LOGIN_FROM_BANNED_IP
+alert (severity 9). The alert is not muted by
+.BR trusted_sources ;
+repeat chat alerts for the same IP are spaced by
+.BR alert_cooldown_sec .
+0 turns the check off. Range: 0\(en2592000. Default: 86400.
+
 .SH TRUSTED SOURCES
 .TP
 .B trusted_sources
@@ -147,15 +183,15 @@ always records every event; this filter only affects Telegram, Slack,
 Teams, WhatsApp, Discord and custom-webhook delivery.
 
 Valid tokens:
-.BR login_success , " " login_failed , " " session_open , " " session_close , " " brute_force , " " login_after_failures , " " sudo_denied , " " secret_on_command_line , " " sudo_log_forged , " " all .
+.BR login_success , " " login_failed , " " session_open , " " session_close , " " brute_force , " " login_after_failures , " " sudo_denied , " " secret_on_command_line , " " sudo_log_forged , " " login_from_banned_ip , " " all .
 
 Unknown tokens, empty values and empty list elements are hard errors.
 The default (or the token
 .BR all )
 means every category. Tokens are case-insensitive. An explicit list must name
-.BR login_after_failures , " " sudo_denied , " " secret_on_command_line
+.BR login_after_failures , " " sudo_denied , " " secret_on_command_line , " " sudo_log_forged
 and
-.B sudo_log_forged
+.B login_from_banned_ip
 to receive those alerts.
 
 The existing per-event suppression for sudo/su

@@ -20,7 +20,7 @@ Các con số đi theo một sự kiện xác thực:
 
 1. Một SSH client, hoặc một user cục bộ chạy `sudo` / `su` / `login`, thực hiện xác thực.
 2. PAM service ghi một dòng log vào journald, journald gắn thêm metadata đáng tin cậy (`_EXE`, `_PID`, `_UID`, `_HOSTNAME`).
-3. Daemon thức dậy khi có sự kiện inotify và đọc entry từ chính file journal mà nó được ghi vào, chỉ giữ các syslog identifier sshd, sshd-session, sudo, su và login, cộng với mọi entry từ `ssh.service` / `sshd.service`.
+3. Daemon thức dậy khi có sự kiện inotify và đọc entry từ chính file journal mà nó được ghi vào, chỉ giữ các syslog identifier sshd, sshd-session, sudo, su và login, cộng với mọi entry từ `ssh.service` / `sshd.service` và các entry của [action Fail2Ban](configuration.md#fail2ban) (`pamsignal-fail2ban`).
 4. `utils.c` phân tích message thành một sự kiện có cấu trúc.
 5. `journal_watch.c` ghi sự kiện có cấu trúc trở lại journal (xem [Các trường journal có cấu trúc](#các-trường-journal-có-cấu-trúc)).
 6. `notify.c` quyết định sự kiện có cần cảnh báo hay không và định dạng nó.
@@ -33,9 +33,10 @@ Các con số đi theo một sự kiện xác thực:
 | `main.c` | Phân tích CLI (`--check-config`, `--test-alert`, ...), từ chối chạy bằng root, kiểm tra quyền đọc journal, thứ tự khởi động, `PR_SET_NO_NEW_PRIVS`, giới hạn `RLIMIT_NPROC` cho các tiến trình con curl |
 | `init.c` | Signal handler (cờ atomic), tự động thu hồi các tiến trình con curl, PID file |
 | `config.c` | Bộ phân tích INI, kiểm tra hợp lệ, `trusted_sources`, reload bằng SIGHUP vào một struct tạm |
-| `journal_watch.c` | Đọc journal (mỗi file journal đang ghi một reader riêng), cổng kiểm tra lúc khởi động, vòng lặp sự kiện, kiểm tra giả mạo `_EXE`, ghi journal có cấu trúc, theo dõi brute-force và login-after-failures |
+| `journal_watch.c` | Đọc journal (mỗi file journal đang ghi một reader riêng), cổng kiểm tra lúc khởi động, vòng lặp sự kiện, kiểm tra giả mạo `_EXE`, ghi journal có cấu trúc, theo dõi brute-force, login-after-failures và IP đã bị ban |
 | `utils.c` | Các bộ phân tích PAM message neo theo tiền tố, kiểm tra IP (`inet_pton`), làm sạch log |
 | `sudo_cmd.c` | Dòng lệnh của chính sudo: bộ phân tích, kiểm tra dòng giả mạo, ghép các dòng sudo đã cắt, quy tắc bí mật, các mức chi tiết |
+| `fail2ban.c` | Các entry của action Fail2Ban: bộ phân tích, kiểm tra jail và IP, bảng các lần ban gần đây làm nền cho `login_from_banned_ip` |
 | `notify.c` | Lọc theo loại thông báo và cooldown, văn bản chat (compact / pretty), ECS JSON, config curl qua memfd, gửi bằng fork+exec |
 
 ### Luồng sự kiện
@@ -45,6 +46,8 @@ Các con số đi theo một sự kiện xác thực:
 Bản ghi journal luôn được ghi trước khi thử gửi bất kỳ cảnh báo nào. Entry không khớp mẫu PAM nào, hoặc có `_EXE` bị thiếu hay không phải binary đáng tin cậy, sẽ bị bỏ qua. Đáng tin cậy nghĩa là đường dẫn nằm dưới `/usr/`, `/bin/`, `/sbin/`, `/lib/`, `/lib64/` hoặc `/opt/` và có basename là `sshd`, `sshd-session`, `sudo`, `su`, `login` hoặc `systemd-logind`. Cảnh báo chat theo từng sự kiện không được gửi cho các lần sudo/su thất bại (những trường hợp này chỉ cảnh báo dưới dạng brute force) và cho các nguồn nằm trong `trusted_sources`; bộ theo dõi brute-force và login-after-failures vẫn thấy mọi sự kiện.
 
 Dòng lệnh của chính sudo (`alice : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=...`) đi theo một đường riêng qua `sudo_cmd.c`, trước các bộ phân tích PAM. sudo cắt một dòng dài hơn khoảng 960 byte thành nhiều entry, các entry sau bắt đầu bằng `(command continued)`, và riêng mảnh đầu có thể trông như một dòng hoàn chỉnh, vô hại. Vì vậy các mảnh được ghép theo từng tiến trình sudo (bốn dòng cùng lúc, mỗi dòng tối đa 16 KB), và một dòng chỉ được phân tích khi đã đủ: khi cùng tiến trình đó ghi bất cứ thứ gì khác, thường là dòng session của pam_unix, hoặc sau một giây không có mảnh nào nữa. Một mảnh đến sau khi dòng của nó đã được xử lý mà có chứa trường sẽ bị báo là `sudo_log_forged`. Lệnh bị từ chối không có dòng session, nên được báo khi một giây đó trôi qua. Một entry sudo phải đến từ một binary `sudo` tin cậy, hoặc, vì sudo thường thoát trước khi journald đọc được executable của nó, không có `_EXE` và có `_COMM` là `sudo`. Cả hai đều được đọc từ `/proc` sau khi dòng đến, nên một chương trình có thể gửi một dòng rồi exec sudo để mượn chúng; vì vậy dòng đó còn phải nêu đúng tên tài khoản của `_UID` mà kernel gắn vào, trừ khi đó là root (xem [Configuration → Lệnh sudo](configuration.md#lệnh-sudo)). sudo ghi `TTY=`, `CHROOT=` (với `-R`) và `PWD=` trước `USER=`; một dòng nêu một user và một lệnh nhưng các trường sai thứ tự đó sẽ bị báo là `sudo_log_forged`. Giới hạn tốc độ (rate limit) của journald có thể làm rơi các mảnh của một dòng bị cắt khi log dồn dập; dòng đó khi ấy được đọc từ những mảnh đã đến, nên một đợt flood canh đúng lúc với một lệnh sudo dài có thể chỉ để lại mảnh đầu trông vô hại.
+
+[Action Fail2Ban](configuration.md#fail2ban) ghi các entry của nó bằng `logger --journald`, lệnh này thường thoát trước khi journald đọc được entry `/proc` của nó, nên không có `_EXE` để kiểm tra. Fail2Ban chạy các action của nó bằng root, và chỉ các entry có `_UID=0` mới được đọc; mọi bên ghi khác dùng identifier `pamsignal-fail2ban` đều bị bỏ qua. Jail phải gồm 1 đến 63 chữ cái, chữ số, `-`, `_` hoặc `.`, và IP phải phân tích được bằng `inet_pton`; IP được lưu ở dạng chuẩn tắc, nên `2001:DB8::1` và `2001:db8::1` là cùng một địa chỉ, và địa chỉ IPv4-mapped `::ffff:192.0.2.1` được coi là `192.0.2.1`. Mỗi lần ban và unban được ghi vào một bảng 4096 IP, giữ riêng lần ban cuối và lần unban cuối, nên các entry đọc sai thứ tự vẫn cho cùng một kết quả; khi bảng đầy, IP có lần ban kết thúc sớm nhất bị loại bỏ (lần ban vĩnh viễn bị loại sau cùng), kèm một cảnh báo nếu lần ban đó vẫn còn tính trong `banned_ip_window_sec`. Lúc khởi động, daemon đọc lại từ journal các entry của action trong 30 ngày gần nhất, cộng thêm `banned_ip_window_sec`, vào bảng đó, từ mới nhất trở về trước, cho tới 16384 entry hoặc 4096 IP. Ở chế độ direct, webhook `ip_banned` và `ip_unbanned` bị giới hạn 30 cái mỗi phút: mỗi cái là một tiến trình con curl, và một lần Fail2Ban khởi động lại sẽ ban lại mọi IP cùng lúc.
 
 ### Vòng đời
 
@@ -128,6 +131,8 @@ Entry login và session dùng `PRIORITY=5` (notice). Các phát hiện do chính
 | sudo từ chối | 4 (warning) | `sudo_denied`, `authentication,intrusion_detection`, `alert`, `failure`, `8` | các trường sudo bên dưới |
 | Bí mật trên dòng lệnh sudo | 4 (warning) | `secret_on_command_line`, `process`, `alert`, `unknown`, `5` | các trường sudo bên dưới |
 | Dòng sudo giả mạo | 4 (warning) | `sudo_log_forged`, `process,intrusion_detection`, `alert`, `unknown`, `8` | các trường sudo bên dưới, tất cả đều rỗng trừ `USER_NAME`, `PROCESS_PID`, `PROCESS_USER_ID` và `PAMSIGNAL_SUDO_DETAIL` |
+| Ban / unban của Fail2Ban | 5 (notice) | `ip_banned` hoặc `ip_unbanned`, `network,intrusion_detection`, `event`, `unknown`, `3` | `SOURCE_IP`, `HOST_HOSTNAME`, `PAMSIGNAL_FAIL2BAN_JAIL`, `PAMSIGNAL_FAIL2BAN_FAILURES` và `PAMSIGNAL_FAIL2BAN_BANTIME_SEC` (rỗng khi không được báo; `-1` = vĩnh viễn), `PAMSIGNAL_FAIL2BAN_RESTORED` |
+| Đăng nhập từ IP đã bị ban | 2 (crit) | `login_from_banned_ip`, `authentication,intrusion_detection`, `alert`, `success`, `9` | `USER_NAME`, `SOURCE_IP`, `SOURCE_PORT`, `SERVICE_NAME`, `HOST_HOSTNAME`, `PROCESS_PID`, `PAMSIGNAL_AUTH_METHOD`, `PAMSIGNAL_SSH_KEY_TYPE`, `PAMSIGNAL_SSH_KEY_FINGERPRINT`, `PAMSIGNAL_FAIL2BAN_JAIL`, `PAMSIGNAL_FAIL2BAN_BANNED_USEC` (0 khi không rõ), `PAMSIGNAL_FAIL2BAN_STILL_BANNED` (`0` hoặc `1`), `PAMSIGNAL_FAIL2BAN_ENDED_USEC` (0 khi vẫn đang bị ban), `PAMSIGNAL_BANNED_IP_WINDOW_SEC` |
 
 Trong một phát hiện, `PROCESS_PID` là PID của lần thử đã vượt ngưỡng (hoặc của lần đăng nhập thành công), `PAMSIGNAL_ATTEMPTS` là số lần thất bại đã vượt ngưỡng, `PAMSIGNAL_FAILURES` là độ dài chuỗi thất bại trước lần đăng nhập thành công, và `PAMSIGNAL_WINDOW_SEC` là giá trị `fail_window_sec` đã cấu hình.
 
@@ -155,7 +160,7 @@ Mọi entry, dù là login, session hay phát hiện, đều có thêm các trư
 
 | Trường | Ví dụ | Mô tả |
 |-------|---------|-------------|
-| `EVENT_ID` | `0102...0f10-0000000000001f3b` | ID ổn định của sự kiện, gửi đi dưới dạng ECS `event.id`. Được tạo từ sequence number ID và sequence number trong journal của entry PAM gốc, nên cùng một entry đọc hai lần cho ra cùng một ID. Các phát hiện thêm `-bf` (brute force) hoặc `-laf` (đăng nhập sau nhiều lần thất bại) vào ID của entry đã kích hoạt chúng. Nếu không đọc được vị trí của entry gốc thì ID là ngẫu nhiên |
+| `EVENT_ID` | `0102...0f10-0000000000001f3b` | ID ổn định của sự kiện, gửi đi dưới dạng ECS `event.id`. Được tạo từ sequence number ID và sequence number trong journal của entry PAM gốc, nên cùng một entry đọc hai lần cho ra cùng một ID. Các phát hiện thêm `-bf` (brute force), `-laf` (đăng nhập sau nhiều lần thất bại) hoặc `-ban` (đăng nhập từ IP đã bị ban) vào ID của entry đã kích hoạt chúng; một lần ban hoặc unban của Fail2Ban lấy ID của entry do action ghi. Nếu không đọc được vị trí của entry gốc thì ID là ngẫu nhiên |
 | `PAMSIGNAL_STREAM` | `5f0c...9a21` | 32 chữ số hex, chọn ngẫu nhiên mỗi lần daemon khởi động (dùng invocation ID của systemd nếu không lấy được byte ngẫu nhiên) |
 | `EVENT_SEQUENCE` | `42` | 1, 2, 3, ... trong stream. Thiếu một số nghĩa là mất một entry; stream mới nghĩa là daemon vừa restart |
 | `PAMSIGNAL_TIMESTAMP_USEC` | `1774794181000000` | Thời điểm entry PAM gốc được ghi, tính bằng micro giây từ epoch (là `@timestamp` của webhook). `__REALTIME_TIMESTAMP` của chính entry này muộn hơn một chút |
@@ -191,6 +196,10 @@ journalctl -t pamsignal EVENT_ACTION=brute_force_detected
 
 # Logins that succeeded right after a run of failures
 journalctl -t pamsignal EVENT_ACTION=login_after_failures
+
+# Fail2Ban bans, and logins from banned IPs
+journalctl -t pamsignal EVENT_ACTION=ip_banned
+journalctl -t pamsignal EVENT_ACTION=login_from_banned_ip
 
 # Commands alice ran with sudo, and the ones sudo refused
 journalctl -t pamsignal EVENT_ACTION=sudo_command USER_NAME=alice

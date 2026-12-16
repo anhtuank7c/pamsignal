@@ -424,7 +424,8 @@ static void test_notify_type_all_categories(void **state) {
     write_tmp_config("enable_notification_type = login_success,login_failed,"
                      "session_open,session_close,brute_force,"
                      "login_after_failures,sudo_denied,"
-                     "secret_on_command_line,sudo_log_forged\n");
+                     "secret_on_command_line,sudo_log_forged,"
+                     "login_from_banned_ip\n");
     ps_config_t cfg;
     int ret = ps_config_load(tmp_path, &cfg);
     assert_int_equal(ret, PS_OK);
@@ -443,6 +444,18 @@ static void test_notify_type_old_list_leaves_sudo_off(void **state) {
     assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_SUDO_DENIED, 0);
     assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_SECRET, 0);
     assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_SUDO_FORGED, 0);
+    assert_int_equal(cfg.enable_notification_type & PS_NOTIFY_BANNED_IP_LOGIN,
+                     0);
+    cleanup_tmp();
+}
+
+static void test_notify_type_banned_ip_token(void **state) {
+    (void)state;
+    write_tmp_config("enable_notification_type = login_from_banned_ip\n");
+    ps_config_t cfg;
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.enable_notification_type, PS_NOTIFY_BANNED_IP_LOGIN);
+    assert_true(PS_NOTIFY_ALL & PS_NOTIFY_BANNED_IP_LOGIN);
     cleanup_tmp();
 }
 
@@ -568,6 +581,44 @@ static void test_success_after_fail_threshold_out_of_range(void **state) {
     assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
     cleanup_tmp();
     write_tmp_config("success_after_fail_threshold = 10001\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
+    cleanup_tmp();
+}
+
+// --- banned_ip_window_sec ---
+
+static void test_banned_ip_window_default(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    ps_config_defaults(&cfg);
+    assert_int_equal(cfg.banned_ip_window_sec, PS_DEFAULT_BANNED_IP_WINDOW_SEC);
+    assert_int_equal(PS_DEFAULT_BANNED_IP_WINDOW_SEC, 86400);
+}
+
+static void test_banned_ip_window_loads(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    write_tmp_config("banned_ip_window_sec = 3600\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.banned_ip_window_sec, 3600);
+    cleanup_tmp();
+    write_tmp_config("banned_ip_window_sec = 0\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.banned_ip_window_sec, 0);
+    cleanup_tmp();
+    write_tmp_config("banned_ip_window_sec = 2592000\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_OK);
+    assert_int_equal(cfg.banned_ip_window_sec, PS_MAX_BANNED_IP_WINDOW_SEC);
+    cleanup_tmp();
+}
+
+static void test_banned_ip_window_out_of_range(void **state) {
+    (void)state;
+    ps_config_t cfg;
+    write_tmp_config("banned_ip_window_sec = -1\n");
+    assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
+    cleanup_tmp();
+    write_tmp_config("banned_ip_window_sec = 2592001\n");
     assert_int_equal(ps_config_load(tmp_path, &cfg), PS_ERR_CONFIG);
     cleanup_tmp();
 }
@@ -1393,6 +1444,7 @@ int main(void) {
         cmocka_unit_test(test_notify_type_whitespace_and_case),
         cmocka_unit_test(test_notify_type_all_categories),
         cmocka_unit_test(test_notify_type_old_list_leaves_sudo_off),
+        cmocka_unit_test(test_notify_type_banned_ip_token),
         cmocka_unit_test(test_sudo_command_detail_default),
         cmocka_unit_test(test_sudo_command_detail_values),
         cmocka_unit_test(test_sudo_command_detail_rejects_unknown),
@@ -1404,6 +1456,9 @@ int main(void) {
         cmocka_unit_test(test_success_after_fail_threshold_loads),
         cmocka_unit_test(test_success_after_fail_threshold_zero_disables),
         cmocka_unit_test(test_success_after_fail_threshold_out_of_range),
+        cmocka_unit_test(test_banned_ip_window_default),
+        cmocka_unit_test(test_banned_ip_window_loads),
+        cmocka_unit_test(test_banned_ip_window_out_of_range),
         cmocka_unit_test(test_trusted_sources_default_empty),
         cmocka_unit_test(test_trusted_sources_ipv4_cidr_and_host),
         cmocka_unit_test(test_trusted_sources_non_octet_prefix),

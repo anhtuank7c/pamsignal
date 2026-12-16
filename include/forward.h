@@ -7,6 +7,7 @@
 #include <systemd/sd-id128.h>
 
 #include "config.h"
+#include "fail2ban.h"
 #include "pam_event.h"
 #include "sudo_cmd.h"
 #include "utils.h"
@@ -38,6 +39,8 @@ typedef enum {
     PS_FWD_HEARTBEAT,      // heartbeat
     PS_FWD_GAP,            // delivery_gap, made by the forwarder itself
     PS_FWD_SUDO,           // sudo_command, sudo_denied, ... (see sudo_kind)
+    PS_FWD_FAIL2BAN,       // ip_banned, ip_unbanned
+    PS_FWD_BANNED_LOGIN,   // login_from_banned_ip
 } ps_fwd_kind_t;
 
 // One entry to forward, rebuilt from the journal fields.
@@ -50,7 +53,8 @@ typedef struct ps_fwd_entry_s {
     ps_pam_event_t ev;
     int attempts;   // brute force
     int failures;   // login_after_failures
-    int window_sec; // brute force, login_after_failures
+    int window_sec; // brute force, login_after_failures,
+                    // login_from_banned_ip
     // The daemon's stream ID (32 hex digits) and sequence number. Every
     // kind but a gap has a stream; heartbeats have no sequence of their own.
     char stream[SD_ID128_STRING_MAX];
@@ -75,6 +79,10 @@ typedef struct ps_fwd_entry_s {
     // timestamp and event ID copied from ev.
     ps_sudo_event_t sudo_kind;
     ps_sudo_cmd_t sudo;
+    // ip_banned / ip_unbanned (ip is ev.source_ip, normalized).
+    ps_f2b_event_t f2b;
+    // login_from_banned_ip.
+    ps_f2b_ban_info_t ban;
 } ps_fwd_entry_t;
 
 // Reads one journal field into buf. Returns 0 when the field is present and

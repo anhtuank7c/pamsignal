@@ -295,6 +295,40 @@ sudo fail2ban-client set pamsignal unbanip 203.0.113.99
 
 ---
 
+## Step 7 (optional): Let PAMSignal report Fail2ban's bans
+
+So far the signal goes one way: PAMSignal detects, Fail2ban bans. PAMSignal can also read Fail2ban's bans back, through an action it installs at `/etc/fail2ban/action.d/pamsignal.conf` (on a source install, copy it from `fail2ban/action.d/pamsignal.conf` in the repository). You then get:
+
+- every ban and unban as an `ip_banned` / `ip_unbanned` event in the journal and on your webhook (never in chat);
+- a `[CRIT]` `login_from_banned_ip` alert when someone logs in successfully from an IP that Fail2ban banned, during the ban or within `banned_ip_window_sec` (default one day) after it.
+
+The action blocks nothing, so list it after the action that does. For the `pamsignal` jail from this guide and for the stock `sshd` jail:
+
+```bash
+sudo tee /etc/fail2ban/jail.d/pamsignal-report.local >/dev/null <<'CONF'
+[pamsignal]
+action = %(action_)s
+         pamsignal
+
+[sshd]
+action = %(action_)s
+         pamsignal
+CONF
+sudo systemctl reload fail2ban
+```
+
+Leave out the `[sshd]` block if that jail is not enabled on your host. Check that bans arrive:
+
+```bash
+sudo fail2ban-client set pamsignal banip 198.51.100.7
+journalctl -t pamsignal EVENT_ACTION=ip_banned -n 1
+sudo fail2ban-client set pamsignal unbanip 198.51.100.7
+```
+
+See [Configuration → Fail2Ban](../../docs/configuration.md#fail2ban) for the details: what PAMSignal trusts, what happens across restarts, and how to turn it off.
+
+---
+
 ## Tuning
 
 Once the integration is working, you might want to tune behavior. Edit `/etc/fail2ban/jail.d/pamsignal.conf` and run `sudo systemctl reload fail2ban` after changes.
@@ -401,7 +435,7 @@ graph TD
     style netfilter fill:#4a4e69,stroke:#22223b,color:#fff
 ```
 
-The two daemons are completely decoupled: PAMSignal doesn't know Fail2ban exists, and Fail2ban doesn't know PAMSignal exists. They communicate through the structured journal, which is durable, multi-reader-safe, and the canonical event log on systemd Linux. If you uninstall Fail2ban tomorrow, PAMSignal keeps working unchanged.
+The two daemons are completely decoupled: Fail2ban only reads PAMSignal's entries, and PAMSignal only reads the entries of its own Fail2ban action if you added it ([Step 7](#step-7-optional-let-pamsignal-report-fail2bans-bans)). They communicate through the structured journal, which is durable, multi-reader-safe, and the canonical event log on systemd Linux. If you uninstall Fail2ban tomorrow, PAMSignal keeps working unchanged.
 
 ### Why we don't ban local-actor brute-force events
 

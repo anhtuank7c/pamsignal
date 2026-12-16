@@ -42,6 +42,18 @@
 # with a [CRIT] alert. Range 0..10000; 0 disables it.
 # success_after_fail_threshold = 3
 
+# --- Login from an IP Fail2Ban banned ---
+# Needs the Fail2Ban action pamsignal ships, added to a jail, for example in
+# /etc/fail2ban/jail.d/pamsignal.local:
+#   [sshd]
+#   action = %(action_)s
+#            pamsignal
+# A successful login from an IP that Fail2Ban still bans, or whose ban ended
+# at most this many seconds ago, is a CRIT login_from_banned_ip alert. Bans
+# and unbans themselves go to the journal and the webhook, never to chat.
+# 0 turns the check off. Range: 0-2592000 (30 days). Default: 86400.
+# banned_ip_window_sec = 86400
+
 # --- Trusted sources ---
 # Comma-separated IPv4/IPv6 addresses or CIDR networks (office, VPN,
 # bastion; at most 32; prefix length 1 or more) whose routine
@@ -56,9 +68,10 @@
 # Comma-separated list of event categories that fire a chat alert.
 # Valid tokens: login_success, login_failed, session_open, session_close,
 # brute_force, login_after_failures, sudo_denied, secret_on_command_line,
-# sudo_log_forged, all (case-insensitive).
+# sudo_log_forged, login_from_banned_ip, all (case-insensitive).
 # Default: all. An explicit list must name each of the newer categories
-# (login_after_failures and the three sudo ones) to receive those alerts. Filters only the chat channels and the webhook; the local
+# (login_after_failures, the three sudo ones and login_from_banned_ip) to
+# receive those alerts. Filters only the chat channels and the webhook; the local
 # journal (journalctl -t pamsignal) still records every event.
 # Example:
 #   enable_notification_type = login_success,brute_force,login_after_failures

@@ -46,6 +46,7 @@ Severity bracket is fixed-width (8 chars) so columns align in monospace renderin
 [ALERT]  auth.sudo_denied actor=bob target=root reason=not_in_sudoers program=/bin/bash host=web-01 pid=12371 ts=2026-03-29T14:25:02+0000
 [WARN]   auth.secret_on_command_line actor=alice target=root program=/usr/bin/mysql rules=secret_option host=web-01 pid=12375 ts=2026-03-29T14:25:40+0000
 [ALERT]  auth.sudo_log_forged actor=alice host=web-01 pid=12380 ts=2026-03-29T14:26:13+0000
+[CRIT]   auth.login_from_banned_ip user=deploy src=203.0.113.50:40150 jail=sshd banned=2026-03-29T14:20:02+0000 ban_end=active host=web-01 service=sshd auth=password pid=12390 ts=2026-03-29T14:27:30+0000
 ```
 
 On a public key login, `key=` is the fingerprint of the key sshd accepted and `key_type=` its type (`ED25519`, `RSA`, `ECDSA-SK`, `ED25519-CERT` for a certificate, ...). Several people sharing one account (`deploy`, `ubuntu`) each log in with their own key, so the fingerprint says who it was: `ssh-keygen -lf key.pub` prints the fingerprint of a public key to match it against. For a certificate it is the certificate key's own fingerprint. Both are left out when sshd's line names no key.
@@ -54,7 +55,9 @@ The `actor=` / `target=` brute-force line is emitted when a local user (`alice`)
 
 The `[CRIT]` line is the login-after-failures alert: a login **succeeded** from an IP that had just failed `failures` times, which is what a guessed password looks like. It is sent in addition to the normal `auth.login_success` line, and fires even for `trusted_sources`; repeats for the same IP are spaced by `alert_cooldown_sec`. See [Configuration → Login-after-failures detection](./configuration.md#login-after-failures-detection).
 
-The last three lines come from sudo's own log line, not from PAM (see [Configuration → sudo commands](./configuration.md#sudo-commands)). `actor=` is the account that typed `sudo`, `target=` the account it ran as, and `program=` the program only: chat text never carries arguments, the working directory or variables, whatever `sudo_command_detail` says. `reason=` is `not_in_sudoers`, `command_not_allowed` or `not_allowed_on_host`. `rules=` names the secret rules that matched, never the value. `sudo_log_forged` carries only the actor, since nothing else on the line can be trusted. A command sudo ran (`sudo_command`) goes to the journal and the webhook only.
+The `auth.sudo_*` and `auth.secret_on_command_line` lines come from sudo's own log line, not from PAM (see [Configuration → sudo commands](./configuration.md#sudo-commands)). `actor=` is the account that typed `sudo`, `target=` the account it ran as, and `program=` the program only: chat text never carries arguments, the working directory or variables, whatever `sudo_command_detail` says. `reason=` is `not_in_sudoers`, `command_not_allowed` or `not_allowed_on_host`. `rules=` names the secret rules that matched, never the value. `sudo_log_forged` carries only the actor, since nothing else on the line can be trusted. A command sudo ran (`sudo_command`) goes to the journal and the webhook only.
+
+The last line is a login from an IP that [Fail2Ban](./configuration.md#fail2ban) banned. `jail=` is the jail that banned it, `banned=` when the ban began (`unknown` when PAMSignal saw only its end) and `ban_end=` is `active` while the ban still holds, otherwise when it ended. Like login-after-failures, it is sent on top of `auth.login_success`, fires for `trusted_sources` too, and repeats for one IP are spaced by `alert_cooldown_sec`. The bans and unbans themselves (`ip_banned`, `ip_unbanned`) never reach chat.
 
 *(Note: Custom context tags like `provider=aws service_name=web-api` will be appended automatically if configured in `pamsignal.conf`)*
 
@@ -95,6 +98,7 @@ Discord
 | 🚫 Sudo denied | `sudo_denied` | Host, By, Run as, Program, Reason, PID, Time |
 | 🔐 Secret on the command line | `secret_on_command_line` | Host, By, Run as, Program, Rules, PID, Time |
 | ⚠ Forged sudo log line | `sudo_log_forged` | Host, By, PID, Time |
+| 🚨 Login from a banned IP | `login_from_banned_ip` | Host, User, Source, Ban, Auth, Key (public key logins), PID, Time |
 | 🔔 PAMSignal test alert | `pamsignal --test-alert` | Host, Time |
 
 A `sudo` or `su` session is not a login: someone already on the host is acting as another account, so its headline says that instead of "Session opened". "Sudo to root" and "Switched to root" are used when the target is `root`, "Sudo used" and "User switched" for any other account. **By** / **From** is the actor (see the `actor=` notes above) and **Run as** / **Switched to** is the session user. The closing alert of a plain `sudo <command>` arrives right after the command finishes; for `su -`, `sudo -i` or `sudo su` it marks the moment the root shell was left. Only the pretty style changes: the compact line, the event names and the webhook JSON stay the same for every service.
@@ -390,6 +394,63 @@ The same line also gives a `secret_on_command_line` event (`event.kind=alert`, s
 }
 ```
 
+**Fail2Ban ban**: an IP that a jail with the [pamsignal action](./configuration.md#fail2ban) banned, `event.kind=event`, `event.outcome=unknown`, severity 3. Webhook only, never chat. `failures` and `bantime_sec` are left out when Fail2Ban did not report them; `bantime_sec` is `-1` for a permanent ban, and `restored` is `true` when Fail2Ban banned the IP again as it started. With `webhook_delivery = direct` at most 30 bans and unbans a minute are posted; the rest stay in the journal (see [Configuration → Fail2Ban](./configuration.md#fail2ban)). An unban (`ip_unbanned`, `IP_UNBANNED`) has the same shape with only `jail` in `pamsignal.fail2ban`:
+
+```json
+{
+  "@timestamp": "2026-03-29T14:20:02+0000",
+  "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001f80",
+    "action": "ip_banned",
+    "category": ["network", "intrusion_detection"],
+    "kind": "event",
+    "outcome": "unknown",
+    "severity": 3,
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "source": {"ip": "203.0.113.50"},
+  "pamsignal": {
+    "event_type": "IP_BANNED",
+    "fail2ban": {"jail": "sshd", "failures": 5, "bantime_sec": 600, "restored": false}
+  }
+}
+```
+
+**Login from a banned IP**: a remote login that succeeded from an IP Fail2Ban still bans, or banned at most `banned_ip_window_sec` before, `event.kind=alert`, `event.outcome=success`, severity 9. `pamsignal.fail2ban.banned_at` is left out when PAMSignal saw only the end of the ban, and `ended_at` while the ban still holds. `pamsignal.ssh_key` is added for a public key login:
+
+```json
+{
+  "@timestamp": "2026-03-29T14:27:30+0000",
+  "event": {
+    "id": "0102030405060708090a0b0c0d0e0f10-0000000000001fa4-ban",
+    "action": "login_from_banned_ip",
+    "category": ["authentication", "intrusion_detection"],
+    "kind": "alert",
+    "outcome": "success",
+    "severity": 9,
+    "module": "pamsignal",
+    "dataset": "pamsignal.events"
+  },
+  "host": {"hostname": "web-01"},
+  "user": {"name": "deploy"},
+  "service": {"name": "sshd"},
+  "source": {"ip": "203.0.113.50", "port": 40150},
+  "process": {"pid": 12390},
+  "pamsignal": {
+    "event_type": "LOGIN_FROM_BANNED_IP",
+    "auth_method": "password",
+    "fail2ban": {
+      "jail": "sshd",
+      "banned_at": "2026-03-29T14:20:02+0000",
+      "still_banned": true,
+      "window_sec": 86400
+    }
+  }
+}
+```
+
 **Test alert** (`pamsignal --test-alert` only; not a detection):
 
 ```json
@@ -506,6 +567,9 @@ mTLS combines additively with `webhook_auth_header`. Operators with receivers li
 | `sudo_denied` | `SUDO_DENIED` | sudo refused a command | 8 (alert) | `sudo_denied` |
 | `secret_on_command_line` | `SECRET_ON_COMMAND_LINE` | A secret rule matched a sudo command line | 5 (warning) | `secret_on_command_line` |
 | `sudo_log_forged` | `SUDO_LOG_FORGED` | A sudo log line cannot be trusted: a field appears twice | 8 (alert) | `sudo_log_forged` |
+| `ip_banned` | `IP_BANNED` | Fail2Ban banned an IP (needs the [pamsignal action](./configuration.md#fail2ban)). **Webhook only**, never chat | 3 (info) | none (not a chat alert) |
+| `ip_unbanned` | `IP_UNBANNED` | Fail2Ban lifted a ban. **Webhook only**, never chat | 3 (info) | none (not a chat alert) |
+| `login_from_banned_ip` | `LOGIN_FROM_BANNED_IP` | A login succeeds from an IP Fail2Ban still bans, or banned at most `banned_ip_window_sec` before | 9 (critical) | `login_from_banned_ip` |
 
 The last column is the token to list in `enable_notification_type` to receive that category as a chat alert. The default (`all`, or the key omitted) enables every category. The filter gates chat dispatch and, in the default `direct` delivery mode, the custom webhook; `journalctl -t pamsignal` records every event regardless. With `webhook_delivery = journal` the webhook receives every event in this table, including the sudo/su failures that never alert in chat. See [Configuration → Notification-type filter](./configuration.md#notification-type-filter) for the full reference.
 
@@ -564,34 +628,42 @@ When the journal no longer holds the entry the forwarder stopped at (journald ro
 | Path | Type | Present in | Description |
 |---|---|---|---|
 | `@timestamp` | string | All | ISO 8601 with timezone offset |
-| `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force) or `-laf` (login after failures), `secret_on_command_line` in `-sec`. Matches the `EVENT_ID` journal field |
+| `event.id` | string | All except test alert | Stable ID of the event; the same event sent twice has the same ID. Detections end in `-bf` (brute force), `-laf` (login after failures) or `-ban` (login from a banned IP), `secret_on_command_line` in `-sec`. Matches the `EVENT_ID` journal field |
 | `event.sequence` | integer | Journal mode: all except heartbeat and `delivery_gap` | Number of the event in its stream (`pamsignal.stream`), from 1. Matches the `EVENT_SEQUENCE` journal field |
 | `event.action` | string | All | One of the values in the table above, `test_alert`, `heartbeat`, or `delivery_gap` |
-| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat and `delivery_gap` only `"process"`. sudo events: `["process"]` for `sudo_command` and `secret_on_command_line`, `["authentication","intrusion_detection"]` for `sudo_denied`, `["process","intrusion_detection"]` for `sudo_log_forged` |
-| `event.kind` | string | All | `"event"` for observations, `sudo_command` and the test alert, `"alert"` for brute-force, login-after-failures and the other sudo events, `"state"` for the heartbeat and `delivery_gap` |
-| `event.outcome` | string | All except heartbeat and `delivery_gap` | `"success"`, `"failure"`, or `"unknown"` (brute-force) |
+| `event.category` | array&lt;string&gt; | All | `"authentication"` first; sessions add `"session"`, brute-force and login-after-failures add `"intrusion_detection"`. The test alert has only `"configuration"`, the heartbeat and `delivery_gap` only `"process"`. sudo events: `["process"]` for `sudo_command` and `secret_on_command_line`, `["authentication","intrusion_detection"]` for `sudo_denied`, `["process","intrusion_detection"]` for `sudo_log_forged`. Fail2Ban: `["network","intrusion_detection"]` for `ip_banned` and `ip_unbanned`, `["authentication","intrusion_detection"]` for `login_from_banned_ip` |
+| `event.kind` | string | All | `"event"` for observations, `sudo_command`, `ip_banned`, `ip_unbanned` and the test alert, `"alert"` for brute-force, login-after-failures, `login_from_banned_ip` and the other sudo events, `"state"` for the heartbeat and `delivery_gap` |
+| `event.outcome` | string | All except heartbeat and `delivery_gap` | `"success"`, `"failure"`, or `"unknown"` (brute-force, `ip_banned`, `ip_unbanned`) |
 | `event.severity` | integer | All except heartbeat and `delivery_gap` | 3=info, 4=notice, 5=warning, 8=alert, 9=critical |
 | `event.module` | string | All | Always `"pamsignal"` |
 | `event.dataset` | string | All | Always `"pamsignal.events"` |
 | `host.hostname` | string | All | Server hostname |
-| `user.name` | string | All except test alert, heartbeat and `delivery_gap` | Username from the PAM message; for local brute-force, the actor |
+| `user.name` | string | All except test alert, heartbeat, `delivery_gap`, `ip_banned` and `ip_unbanned` | Username from the PAM message; for local brute-force, the actor |
 | `user.target.name` | string | Local brute-force, sudo events except `sudo_log_forged` | The account the actor tried to become, or the account sudo ran the command as |
-| `service.name` | string | Login, session, local brute-force, login-after-failures, sudo events | PAM service: `sshd`, `sudo`, `su`, `login`, `other`; always `sudo` for sudo events |
-| `source.ip` | string | Login + remote brute-force + login-after-failures | Remote IP (validated via `inet_pton`); empty string when the log line had none (e.g. a local `login` failure) |
-| `source.port` | integer | Login + Login-after-failures | Remote port (0 when unknown) |
-| `process.pid` | integer | All except test alert, heartbeat and `delivery_gap` | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
+| `service.name` | string | Login, session, local brute-force, login-after-failures, `login_from_banned_ip`, sudo events | PAM service: `sshd`, `sudo`, `su`, `login`, `other`; always `sudo` for sudo events |
+| `source.ip` | string | Login, remote brute-force, login-after-failures, `ip_banned`, `ip_unbanned`, `login_from_banned_ip` | Remote IP (validated via `inet_pton`); empty string when the log line had none (e.g. a local `login` failure) |
+| `source.port` | integer | Login, login-after-failures, `login_from_banned_ip` | Remote port (0 when unknown) |
+| `process.pid` | integer | All except test alert, heartbeat, `delivery_gap`, `ip_banned` and `ip_unbanned` | Process ID: the live sshd session for `login_success`/`session_opened`, the (already reaped) auth child for failures and brute-force |
 | `process.user.id` | string | Login, session, sudo events | UID of the PAM-handled process; for sudo events, the user who ran sudo |
 | `process.executable` | string | sudo events except `sudo_log_forged` | The program sudo ran or refused, as sudo resolved it (`/usr/bin/apt`) |
 | `process.command_line` | string | sudo events, `sudo_command_detail` `redacted` or `full` | The program and its arguments, with matched secrets replaced by `[REDACTED]` at `redacted` |
 | `process.working_directory` | string | Same as `process.command_line` | sudo's `PWD=` |
 | `pamsignal.event_type` | string | All | Uppercase event name (`SESSION_OPEN`, `LOGIN_FAILED`, `BRUTE_FORCE_DETECTED`, `LOGIN_AFTER_FAILURES`, `TEST_ALERT`, `HEARTBEAT`, `DELIVERY_GAP`, ...). Still sent in every payload |
 | `pamsignal.actor` | string | Session opened (when known) | Account that logged in to the session `sudo`/`su` ran from, usually who ran it (see the chat text format above for the `su` caveat). `user.name` stays the session's user. Absent when it equals `user.name` (an SSH login), for a console login (`LOGIN`), or when pam_unix logs no name |
-| `pamsignal.auth_method` | string | Login + Login-after-failures | `password`, `publickey`, `keyboard-interactive`, or `unknown` |
-| `pamsignal.ssh_key.type` | string | Login, public key, when sshd logged the key | Key type as sshd names it: `ED25519`, `RSA`, `ECDSA`, `ECDSA-SK`, `ED25519-SK`, or the same with `-CERT` for a certificate |
+| `pamsignal.auth_method` | string | Login, login-after-failures, `login_from_banned_ip` | `password`, `publickey`, `keyboard-interactive`, or `unknown` |
+| `pamsignal.ssh_key.type` | string | Login and `login_from_banned_ip`, public key, when sshd logged the key | Key type as sshd names it: `ED25519`, `RSA`, `ECDSA`, `ECDSA-SK`, `ED25519-SK`, or the same with `-CERT` for a certificate |
 | `pamsignal.ssh_key.fingerprint` | string | Same as `pamsignal.ssh_key.type` | `SHA256:` and 43 base64 characters (`MD5:` and hex with `FingerprintHash md5`), as printed by `ssh-keygen -lf` |
 | `pamsignal.attempts` | integer | Brute-force | Number of failed attempts that breached the threshold |
 | `pamsignal.failures` | integer | Login-after-failures | Length of the run of failed attempts that preceded the successful login |
 | `pamsignal.window_sec` | integer | Brute-force + Login-after-failures | Configured time window |
+| `pamsignal.fail2ban.jail` | string | `ip_banned`, `ip_unbanned`, `login_from_banned_ip` | The Fail2Ban jail (letters, digits, `-`, `_`, `.`) |
+| `pamsignal.fail2ban.failures` | integer | `ip_banned`, when reported | Failures Fail2Ban counted before the ban; 0 for a manual `fail2ban-client set <jail> banip` |
+| `pamsignal.fail2ban.bantime_sec` | integer | `ip_banned`, when reported | Ban length in seconds, `-1` for a permanent ban |
+| `pamsignal.fail2ban.restored` | boolean | `ip_banned` | `true` when Fail2Ban banned the IP again as it started |
+| `pamsignal.fail2ban.banned_at` | string | `login_from_banned_ip`, when known | ISO 8601 time the ban began |
+| `pamsignal.fail2ban.still_banned` | boolean | `login_from_banned_ip` | `true` when the ban still held at the login |
+| `pamsignal.fail2ban.ended_at` | string | `login_from_banned_ip`, when the ban had ended | ISO 8601 time of the unban, or of the end of the ban's time |
+| `pamsignal.fail2ban.window_sec` | integer | `login_from_banned_ip` | The `banned_ip_window_sec` in force |
 | `pamsignal.version` | string | Heartbeat | Daemon version |
 | `pamsignal.stream` | string | Heartbeat; journal mode: all except `delivery_gap` | Random ID of the daemon start that wrote the event; a new value means the daemon restarted |
 | `pamsignal.last_sequence` | integer | Heartbeat | Last journal `EVENT_SEQUENCE` handed out in this stream, 0 before the first event |
