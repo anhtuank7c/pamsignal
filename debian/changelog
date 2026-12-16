@@ -1,3 +1,13 @@
+pamsignal (0.11.0-1) unstable; urgency=medium
+
+  * New: Fail2Ban action /etc/fail2ban/action.d/pamsignal.conf. Bans
+    and unbans reach the journal and webhook as ip_banned and
+    ip_unbanned; a login from a banned IP raises the critical alert
+    login_from_banned_ip (new key banned_ip_window_sec).
+  * Fix: a webhook or chat reply no longer lands in the journal.
+
+ -- Tuan Nguyen <anhtuank7c@hotmail.com>  Wed, 16 Dec 2026 12:00:00 +0000
+
 pamsignal (0.10.0-1) unstable; urgency=medium
 
   * New: the SSH key behind a public key login (type and fingerprint)
